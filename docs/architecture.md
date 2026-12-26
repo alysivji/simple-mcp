@@ -297,7 +297,7 @@ Environment overrides: `SIMPLE_MCP_CONFIG` (config path; default `./simple-mcp.j
 ## State
 
 - **On disk:** config, which is user-owned and never written by simple-mcp yet. Tool catalog: one file per profile, mode 0600. Session records and sockets in the runtime directory, which is mode 0700.
-- **In memory, per session:** active profile per server, upstream handles, in-flight counts, backoff state, tracked PIDs.
+- **In memory, per session:** one supervisor actor per server. Its core state (active profile, upstreams by generation, queued calls and switches, backoff) is changed only by `step`. The runtime holds upstream handles, scopes and pending replies. Tracked PIDs.
 - **Not persisted:** profile switches. Each session starts from `default`.
 - **Out of scope:** conversation state; migrating browser or session state between profiles.
 
@@ -315,4 +315,6 @@ Environment overrides: `SIMPLE_MCP_CONFIG` (config path; default `./simple-mcp.j
 - Tools only: resources and prompts are not proxied. Upstreams are stdio only; HTTP upstreams are planned.
 - Argument validation is minimal, not full JSON Schema validation.
 - PID tracking uses POSIX `ps`. On Windows, tree cleanup is a no-op.
+- Session records track PIDs only for the current upstream, so a retiring upstream isn't reaped after a SIGKILL of `serve` mid-switch.
+- `close()` can take up to `startTimeout` when an upstream is stuck starting.
 - Not yet tested in real Claude Code or Codex sessions. See the checklist in [spike-0.3.md](spike-0.3.md).

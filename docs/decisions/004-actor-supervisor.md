@@ -67,5 +67,12 @@ No library makes these bugs go away by itself. XState removes most of the *state
 - One serialized place to reason about every ordering. New interactions get a transition, not a new guard.
 - Races become unit tests: a list of messages and the expected effects.
 - Strict and pragmatic don't differ in external behaviour. Strict means more upfront structure (an effect type and an interpreter) in exchange for testability.
-- Messages add a little indirection compared with direct `await` calls, so debugging means reading message logs. A log of `msg → effects` per transition (to stderr) compensates.
+- Messages add a little indirection compared with direct `await` calls, so debugging means reading message logs. A debug log of `msg → effects` per transition (to stderr) would compensate; it is not built yet.
+- `close()` can take up to `startTimeout` (default 30s) when an upstream is stuck starting: a start can't be interrupted half-way, so the runtime waits for it, then terminates it. That is the price of never leaking a half-started process.
+- A new start waits for an older copy of the **same** profile to finish terminating, since Chrome profile directories, ports and lock files can't be shared. Different profiles still overlap during a switch.
+- Known gap, carried over from the old supervisor: session records track PIDs only for the current upstream. If `serve` is SIGKILLed during a switch, a retiring upstream isn't reaped by the next prune.
+
+## Evidence
+
+See [spike notes](../spike-0.3.md#observed-supervisor-races-and-the-actor-rewrite-adr-004). Summary: old build leaked an orphan 5/5 when quitting mid-switch with an upstream that ignores shutdown, new build 0/5. With real Chrome both builds were clean (Chrome starts lazily and exits on stdin EOF), so that path was safe by accident and is now safe by construction.
 - `upstream.ts` (spawn, process tree, termination) is unchanged. It becomes the effect implementation.

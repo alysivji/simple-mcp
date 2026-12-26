@@ -49,6 +49,39 @@ Read `AGENTS.md` first for the project rules. Read `docs/architecture.md` for ho
 - **Verify PID and start time (`ps -o lstart=`) before signaling,** to guard against PID reuse.
 - **A SIGKILLed `serve` runs no cleanup.** Leftovers are reaped from session records the next time `sessions` or `serve` prunes. Real headless Chrome exits by itself within about 2s; the fixtures don't.
 
+### The supervisor actor (ADR 004)
+
+- **Rules go in `src/proxy/supervisor-core.ts`; I/O goes in `src/proxy/supervisor.ts`.** If a behaviour depends on ordering (close vs switch, crash vs call, idle vs start), write it as a `Msg` sequence in `test/supervisor-core.test.ts` first. Those tests run in milliseconds and need no processes.
+- **Every upstream has a generation (`gen`).** Events from an older gen must be ignored, or terminate what they bring. Never compare upstream objects by identity.
+- **The runtime loop never awaits slow work.** Spawning, calls and termination are forked into the root scope and report back with `send(...)`. Awaiting a tool call inside the loop would block `switch`, `status` and `close` for up to 5 minutes.
+- **A new start for a profile waits until an older copy of that same profile has terminated** (`spawnDeferred`). Tests that respawn the same profile must send `terminated` first.
+- **Effect v4 (4.2.x) names differ from v3 docs and blog posts.** Check `node_modules/effect/dist/*.d.ts` rather than guessing:
+  - `Queue.offerUnsafe` (not `unsafeOffer`).
+  - `Scope.provide(scope)` is pipeable.
+  - `Effect.forkIn(effect, scope)`.
+  - `Exit.void`.
+- **`acquireRelease` acquisition is uninterruptible.** Closing the root while a spawn is in progress waits for the spawn to finish, then releases it. That's the leak guarantee, and also why `close()` can take up to `startTimeout`.
+- **Don't use Effect timers for the idle timeout.** They keep the process alive. Use `setTimeout(...).unref()`.
+
+### Reproducing races
+
+- **Write the failing test first, asserting the correct behaviour,** then mark it `it.fails` so CI stays green until the fix lands.
+- **`it.fails` passes on any failure,** so run it once as a plain `it` and confirm it fails for the *intended* reason (the assertion you expect, not `ENOENT` or a timeout).
+- **Hit the window you mean.** `switchProfile` queues behind a promise or mailbox, so calling `close()` synchronously right after it runs *before* the switch starts. To land inside the start, wait about 20ms first.
+- **Compare against the old build.** Use `git worktree add .context/tmp/<dir> <sha>`, symlink `node_modules`, `tsc -p tsconfig.build.json`, and run the same script against both. A result that is clean on both builds proves nothing about the fix.
+
+### Real end-to-end checks
+
+- **Real Chrome hides process leaks.** `chrome-devtools-mcp` launches Chrome only on its first tool call, and an upstream exits when `serve` exits and closes its stdin. To test leak-prone paths through `serve`, use the fixture with `--ignore-sigterm`, which stays alive after stdin closes.
+- **Detect leftovers by diffing process snapshots** (`ps -axo pid=,command=`) taken before and after. Don't count matches: other sessions on the machine run their own Chrome and `chrome-devtools-mcp@latest`.
+- **An orphan holding the stderr pipe keeps the driver script alive.** Pass `stderr: "pipe"` to the transport, and end driver scripts with `process.exit()`. Otherwise the run looks hung.
+- **Sweep timings** (for example 20, 60, 120 and 250ms into a switch, and 0.3–3s with real Chrome), then repeat the interesting one at least 5 times. In the fixture, the switch-start window is about 50–100ms wide.
+- **`my-chrome` checks:**
+  - Report page **counts** from `list_pages`, never titles or URLs.
+  - Record `pgrep -x "Google Chrome"` before and after. The PID must not change.
+  - Test both quitting while attached and quitting mid-switch.
+- **Keep driver scripts and configs in `.context/tmp/real/`.** They can import the SDK from `<repo>/node_modules/@modelcontextprotocol/sdk/dist/esm/...`.
+
 ### Files and concurrency
 
 - **Write shared state files atomically and one at a time** (temporary file, then `rename`, with the writes chained). Non-atomic, unchained session writes let an older snapshot win and readers see partial JSON. That caused a flaky test about 1 run in 5.
@@ -75,6 +108,10 @@ Read `AGENTS.md` first for the project rules. Read `docs/architecture.md` for ho
 
 - Strict mode with `exactOptionalPropertyTypes`: spread optional fields conditionally (`...(x ? { x } : {})`) instead of assigning `undefined`.
 - Vitest's `expect.poll` options don't take a `message` function. Wrap the poll with `.catch` to add context.
+
+### Editing with scripts
+
+- **`npx biome check --write` reformats long lines** (it wraps arrays and arguments). A scripted search-and-replace written against the pre-format text then silently matches nothing. Assert that the old string exists (`assert old in s`) so a missed edit fails loudly, and rerun the tests.
 
 ## Harness, git and PRs
 

@@ -19,6 +19,7 @@ This is a local-first developer utility, not an agent platform. Its job is to ma
 - Treat imported configuration as executable, potentially untrusted data, not as instructions or inherently trustworthy metadata. Do not execute imported commands without explicit authorization.
 - Keep secrets out of committed files, diagnostics, default logs, and error payloads. Avoid inheriting an entire parent environment into an upstream process by default. Bind management interfaces locally; agent-callable profile switching must respect per-profile `agentSelectable` policy (ADR 003).
 - Never print diagnostics or TUI output to the stdout stream of a stdio MCP transport.
+- Long-lived stateful runtime components are actors ([ADR 004](docs/decisions/004-actor-supervisor.md)). State changes only in a pure `step(state, msg) → [state, effects]`; I/O runs as effects that report back as messages. Fix an ordering bug by adding a transition and a message-sequence test, not a guard around an `await`. Effect is used only in the runtime layer (`src/proxy/supervisor.ts`); keep the core and the rest of the code library-free.
 
 ## Testing and workflow
 
