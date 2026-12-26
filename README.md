@@ -98,4 +98,4 @@ npm link                  # optional: put `simple-mcp` on your PATH
 
 Start with the [architecture](docs/architecture.md), [roadmap](docs/roadmap.md), and decisions ([stack](docs/decisions/001-technology-stack.md), [gateway](docs/decisions/003-gateway-with-tool-search.md)). The [research notes](docs/research.md) contain prior art and links to the relevant documentation.
 
-Repository conventions for coding agents are in [AGENTS.md](AGENTS.md). Local development tips and known pitfalls are in the [simple-mcp-local-dev skill](.claude/skills/simple-mcp-local-dev/SKILL.md).
+Repository conventions for coding agents are in [AGENTS.md](AGENTS.md). Local development tips and known pitfalls are in the [simple-mcp-local-dev skill](.agents/skills/simple-mcp-local-dev/SKILL.md).

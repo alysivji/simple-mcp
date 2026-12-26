@@ -69,7 +69,7 @@ Read `AGENTS.md` first for the project rules. Read `docs/architecture.md` for ho
 - **Upstreams get `getDefaultEnvironment()` plus the profile's `env`,** never the whole `process.env`.
 
 ### Tooling
-- **Biome also formats Markdown,** except in `docs/` and `.claude/`, which `biome.json` excludes. It would insert a blank line inside skill frontmatter and break it. Run `npm run format` after editing README or other root-level Markdown.
+- **Biome also formats Markdown,** except in `docs/`, `.agents/` and `.claude/` (Biome follows the symlink), which `biome.json` excludes. It would insert a blank line inside skill frontmatter and break it. Run `npm run format` after editing README or other root-level Markdown.
 
 ### TypeScript
 
@@ -82,6 +82,9 @@ Read `AGENTS.md` first for the project rules. Read `docs/architecture.md` for ho
 - **The harness PR tool pushes to an existing PR but does not change its title or description.** Update those with `gh pr edit <n> --title … --body-file …`. Never run `git push` or `gh pr create` directly.
 - **Look up CI status by commit SHA.** A failure on an older SHA isn't a failure of the latest push.
 - **Delegated sessions start without context.** Give them file paths, decisions already made, scope limits and "commit in small steps". Then review their work yourself: rerun `npm run check` several times, read the critical code, and check their claims.
+
+## Where skills live
+- Skills go in `.agents/skills/<name>/SKILL.md`, which isn't tied to one tool. `.claude/skills` is a symlink to `../.agents/skills`, so Claude Code discovers them; other agents are pointed here from AGENTS.md. Don't create a second copy under `.claude/`.
 
 ## Before you finish
 

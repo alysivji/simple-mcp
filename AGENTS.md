@@ -22,7 +22,7 @@ This is a local-first developer utility, not an agent platform. Its job is to ma
 
 ## Testing and workflow
 
-- For local setup, running fixtures and Chrome, flaky-test hunting, and the harness/PR workflow, read [.claude/skills/simple-mcp-local-dev/SKILL.md](.claude/skills/simple-mcp-local-dev/SKILL.md). It records pitfalls already hit in this repo. Add new ones there when you solve them.
+- For local setup, running fixtures and Chrome, flaky-test hunting, and the harness/PR workflow, read [.agents/skills/simple-mcp-local-dev/SKILL.md](.agents/skills/simple-mcp-local-dev/SKILL.md). It records pitfalls already hit in this repo. Add new ones there when you solve them. Skills live in `.agents/skills/<name>/SKILL.md`, which is tool-neutral. `.claude/skills` is a symlink to it so Claude Code discovers them too. Add new skills under `.agents/skills/`.
 - Keep [docs/architecture.md](docs/architecture.md) and its Mermaid diagrams in sync with the code.
 
 - Prefer behavior-driven unit tests and deterministic integration fixtures for realistic boundaries over extensive mocks and brittle implementation assertions.
