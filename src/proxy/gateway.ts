@@ -68,12 +68,12 @@ const GATEWAY_TOOLS: Tool[] = [
   {
     name: "use_profile",
     description:
-      "Switch a server to another configured profile (if that profile allows agent selection).",
+      "Switch an MCP server's active profile. Call status() first to see available server profiles and which ones allow agent selection.",
     inputSchema: {
       type: "object",
       properties: {
-        server: { type: "string", description: "Logical server name." },
-        profile: { type: "string", description: "Profile name to activate." },
+        server: { type: "string", description: "Logical MCP server name." },
+        profile: { type: "string", description: "Server profile name to activate." },
       },
       required: ["server", "profile"],
     },
@@ -95,9 +95,8 @@ export function buildInstructions(config: Config): string {
     "Configured servers:",
   ];
   for (const [name, srv] of Object.entries(config.servers)) {
-    const profiles = Object.keys(srv.profiles).join(", ");
     const desc = srv.description ? `: ${srv.description}` : "";
-    lines.push(`- ${name}${desc} (default: ${srv.default}; profiles: ${profiles})`);
+    lines.push(`- ${name}${desc}`);
   }
   return lines.join("\n");
 }
