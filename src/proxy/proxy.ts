@@ -1,8 +1,3 @@
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import {
-  getDefaultEnvironment,
-  StdioClientTransport,
-} from "@modelcontextprotocol/sdk/client/stdio.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
@@ -12,28 +7,9 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import type { Profile, ServerConfig } from "../config/config.js";
 import { version } from "../version.js";
-
-type Upstream = { profile: string; client: Client; inFlight: number; retired: boolean };
+import { closeWhenIdle, connectUpstream, terminateUpstream, type Upstream } from "./upstream.js";
 
 const log = (msg: string) => process.stderr.write(`[simple-mcp] ${msg}\n`);
-
-async function connectUpstream(name: string, profile: Profile): Promise<Upstream> {
-  const transport = new StdioClientTransport({
-    command: profile.command,
-    args: profile.args,
-    // Only a safe default environment plus explicitly configured variables.
-    env: { ...getDefaultEnvironment(), ...profile.env },
-    stderr: "inherit",
-  });
-  const client = new Client({ name: "simple-mcp", version });
-  await client.connect(transport);
-  return { profile: name, client, inFlight: 0, retired: false };
-}
-
-async function closeWhenIdle(upstream: Upstream) {
-  upstream.retired = true;
-  if (upstream.inFlight === 0) await upstream.client.close().catch(() => {});
-}
 
 /**
  * A client-facing MCP server whose tools are forwarded to one upstream
@@ -41,7 +17,10 @@ async function closeWhenIdle(upstream: Upstream) {
  * anything except a tools/list_changed notification.
  */
 export async function createProxy(serverName: string, config: ServerConfig) {
-  let current = await connectUpstream(config.default, getProfile(config, config.default));
+  const defaultProfile = getProfile(config, config.default);
+  let current = await connectUpstream(config.default, defaultProfile, {
+    ...(config.shutdownGraceMs !== undefined ? { shutdownGraceMs: config.shutdownGraceMs } : {}),
+  });
   let switching: Promise<unknown> = Promise.resolve();
 
   const server = new Server(
@@ -77,7 +56,11 @@ export async function createProxy(serverName: string, config: ServerConfig) {
   function switchProfile(profileName: string): Promise<{ from: string; to: string }> {
     const run = switching.then(async () => {
       const profile = getProfile(config, profileName);
-      const next = await connectUpstream(profileName, profile);
+      const next = await connectUpstream(profileName, profile, {
+        ...(config.shutdownGraceMs !== undefined
+          ? { shutdownGraceMs: config.shutdownGraceMs }
+          : {}),
+      });
       const previous = current;
       current = next;
       watchUpstreamTools(next);
@@ -101,7 +84,7 @@ export async function createProxy(serverName: string, config: ServerConfig) {
     }),
     close: async () => {
       await server.close().catch(() => {});
-      await current.client.close().catch(() => {});
+      await terminateUpstream(current);
     },
   };
 }

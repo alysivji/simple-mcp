@@ -8,11 +8,19 @@ export const ProfileSchema = z.object({
   args: z.array(z.string()).default([]),
   env: z.record(z.string(), z.string()).optional(),
   description: z.string().optional(),
+  usage: z.string().optional(),
+  agentSelectable: z.boolean().default(true),
+  shutdownGraceMs: z.number().int().positive().optional(),
 });
 
 export const ServerSchema = z
   .object({
     default: z.string().min(1),
+    description: z.string().optional(),
+    usage: z.string().optional(),
+    startTimeout: z.number().int().positive().optional(),
+    idleTimeout: z.number().int().positive().optional(),
+    shutdownGraceMs: z.number().int().positive().optional(),
     profiles: z.record(z.string(), ProfileSchema),
   })
   .refine((s) => s.default in s.profiles, {
@@ -57,7 +65,12 @@ export function getServer(config: Config, name: string): ServerConfig {
   return server;
 }
 
-/** Directory for runtime sockets. Override with $SIMPLE_MCP_RUNTIME_DIR. */
+/** Directory for runtime sockets and session files. Override with $SIMPLE_MCP_RUNTIME_DIR. */
 export function runtimeDir(): string {
   return process.env.SIMPLE_MCP_RUNTIME_DIR ?? join(homedir(), ".simple-mcp", "run");
+}
+
+/** Directory for cached tool catalogs. Override with $SIMPLE_MCP_CACHE_DIR. */
+export function cacheDir(): string {
+  return process.env.SIMPLE_MCP_CACHE_DIR ?? join(homedir(), ".simple-mcp", "cache");
 }

@@ -23,12 +23,25 @@ This is the highest-risk work. Build the smallest proof of behavior, not a gener
 - [x] Implement a minimal MCP-to-MCP proxy with a stable client-facing identity. Connect a test client, enumerate tools and invoke the fixture.
 - [x] Switch the same logical server from profile A to profile B without restarting or reconnecting the downstream agent/client. Verify the same tool invokes B.
 - [x] Trigger failed initialization and verify the old target remains usable; exercise a call in flight during a switch. Verify upstream process cleanup.
-- [ ] Inspect actual Claude Code and Codex behavior: stable tool identity, inventory refresh when tool sets differ, changes at turn boundaries, cancellation, and any client-specific limitations. Record tested client/SDK versions and protocol revisions.
-- [ ] Try the real Chrome DevTools MCP server with headless and desktop browser configurations; remotely connected browser if available. Verify the user can keep the same agent conversation and select the next browser without assuming tab or session state transfers. Do not require a live browser for normal CI.
-- [ ] Try a minimal Vercel TUI list and profile selector (no runtime duplication).
+- [ ] (Folded into 0.3) Inspect actual Claude Code and Codex behavior: stable tool identity, inventory refresh when tool sets differ, changes at turn boundaries, cancellation, and any client-specific limitations. Record tested client/SDK versions and protocol revisions.
+- [x] Try the real Chrome DevTools MCP server with headless and desktop browser configurations; remotely connected browser if available. Verify the user can keep the same agent conversation and select the next browser without assuming tab or session state transfers. Do not require a live browser for normal CI.
+- [ ] (Deferred to P2) Try a minimal Vercel TUI list and profile selector (no runtime duplication).
 - [ ] Time-box scriptc feasibility: independently check TUI, CLI, SDK, and subprocess/IPC dependencies; record supported/unsupported components, package size, and startup/idle measurements if easily obtainable.
 
 **Done when:** automated fixture demonstrates successful switching, failed-switch recovery, and stable client identity; observed behavior against real clients and the browser is recorded, or blockers are explicitly documented. Decide transport and lifecycle contracts from the evidence before proceeding.
+
+### 0.3 — Gateway spike
+
+Validate [ADR 003](decisions/003-gateway-with-tool-search.md) before building it out. Keep it small and throwaway-friendly. Progress: [spike notes](spike-0.3.md).
+
+- [x] Gateway `serve` (no server argument) exposing `search_tools`, `describe_tool`, `call_tool`, `use_profile`, and `status` over two fixture servers plus Chrome.
+- [x] On-disk tool catalog; search must not start upstreams.
+- [x] Lazy start with a minimal supervisor (start on first call, shared concurrent start, kill on exit); idle timeout optional.
+- [x] Generated `instructions` and per-server `usage` notes in search results.
+- [x] Session registration plus `simple-mcp sessions` and `switch --session`.
+- [ ] Run Claude Code (and Codex if available) on a fixed task set. Record whether it follows search → describe → call, extra round trips, behavior on `tools/list_changed`, and initial tool-context size with and without the gateway. (Initial tool-context size recorded in [spike notes](spike-0.3.md); live Claude Code / Codex runs pending.)
+
+**Done when:** the measurements are recorded, and ADR 003 is accepted, revised, or rejected based on them.
 
 ## P1 — v0.1: minimal usable runtime
 
@@ -41,8 +54,9 @@ This is the highest-risk work. Build the smallest proof of behavior, not a gener
 
 ### 1.2 — Runtime and management
 
-- [ ] Implement lifecycle/route-switch state, per-server serialized changes, call pinning and bounded cleanup based on spike results.
-- [ ] Provide multiple logical servers with independent profile choices. Avoid tool-name collisions; preserve logical identity.
+- [x] Implement the upstream supervisor (lazy start, idle stop, crash restart with backoff), per-server serialized switches, call pinning and bounded cleanup.
+- [ ] Enforce gateway policy: `agentSelectable` profiles, argument validation against cached schemas, per-server/tool allow rules as needed.
+- [ ] Provide multiple logical servers behind one gateway endpoint with independent profile choices. Namespace tools as `server.tool`; support pinned servers.
 - [ ] Support the necessary stdio/HTTP upstream transports; scope client-facing transport support to verified needs.
 - [ ] Define the local management interface for list, profiles, status, switch, and shutdown. Keep it private to the workspace.
 - [ ] Keep upstream sessions and resources isolated; clearly document whether multiple clients share an upstream or have separate connections.
@@ -51,13 +65,13 @@ This is the highest-risk work. Build the smallest proof of behavior, not a gener
 
 ### 1.3 — CLI and dogfooding
 
-- [ ] Wire Citty commands for serve, list, profiles, switch, status and doctor; include useful errors and machine-readable status/output.
-- [ ] Document configuration for Claude Code and Codex using one stable MCP endpoint per logical server.
+- [ ] Wire Citty commands for serve, add, list, sessions, profiles, switch, status, index and doctor; include useful errors and machine-readable status/output.
+- [ ] Add `import` and `install` for Claude Code and Codex (diff, dry run, preserve unrelated settings).
 - [ ] Dogfood headless/local/remote Chrome profiles on a developer machine and a disposable isolated workspace.
 - [ ] Verify a harness can provision and operate the runtime programmatically via CLI without knowing its internal architecture.
 - [ ] Record startup, idle memory, and dependency/install footprint; use observations to prioritize improvements.
 
-**Release criterion:** a developer can configure Chrome once in an MCP client, choose headless or desktop/remote launch settings from the CLI, and continue the same conversation with predictable behavior. An automation can do the same non-interactively. No TUI or shared registry is required for this release.
+**Release criterion:** a developer can add one simple-mcp entry to an MCP client, reach Chrome and other servers through search, choose headless or desktop/remote launch settings from the CLI, and continue the same conversation with predictable behavior. An automation can do the same non-interactively. No TUI or shared registry is required for this release.
 
 ## P2 — v0.2: usable interactive experience
 
@@ -85,7 +99,8 @@ This is the highest-risk work. Build the smallest proof of behavior, not a gener
 
 - Repository-scoped definitions and user/org/repo/runtime overrides with a clear trust and precedence model.
 - More upstream auth/transport/protocol capabilities as real use cases require them.
-- Automatic server discovery and progressive tool discovery when the number of tools justifies it.
+- Semantic (embedding) search if keyword search proves insufficient.
+- A shared HTTP daemon if sharing upstreams across agent sessions becomes necessary.
 - Additional agent-client adapters and native distribution targets.
 - Improved health, reconnect, observability and diagnostics; no forced body capture.
 - Workspace-level user approval/authorization enhancements as needed.

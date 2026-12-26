@@ -4,7 +4,7 @@
 
 Read [README.md](README.md), [docs/architecture.md](docs/architecture.md), and [docs/roadmap.md](docs/roadmap.md) before implementation. [docs/decisions/001-technology-stack.md](docs/decisions/001-technology-stack.md) captures the selected stack and rationale; [docs/research.md](docs/research.md) captures prior art.
 
-This is a local-first developer utility, not an agent platform. Its primary job is to keep a stable logical MCP server identity while allowing its underlying configuration to change. The first real user workflow is switching Chrome DevTools MCP between headless, desktop, and remote configurations. It must be independently usable without any particular agent harness.
+This is a local-first developer utility, not an agent platform. Its job is to make MCP simple. It is a small local gateway: one MCP entry per agent, tool discovery through search, lazily started upstreams, generated instructions, and runtime profile switching behind stable tool identities (see [ADR 003](docs/decisions/003-gateway-with-tool-search.md)). The first real user workflow is switching Chrome DevTools MCP between headless, desktop, and remote configurations. It must be independently usable without any particular agent harness.
 
 ## Engineering conventions
 
@@ -17,10 +17,13 @@ This is a local-first developer utility, not an agent platform. Its primary job 
 - Keep dependencies and startup overhead small. Lazy-load interactive rendering; keep native compilation exploratory and do not introduce a second implementation.
 - Every interactive management action should eventually have a non-interactive CLI equivalent. Machine-readable status should be available without prompts or color escape sequences.
 - Treat imported configuration as executable, potentially untrusted data, not as instructions or inherently trustworthy metadata. Do not execute imported commands without explicit authorization.
-- Keep secrets out of committed files, diagnostics, default logs, and error payloads. Avoid inheriting an entire parent environment into an upstream process by default. Bind management interfaces locally; do not expose profile changes as agent-callable tools initially.
+- Keep secrets out of committed files, diagnostics, default logs, and error payloads. Avoid inheriting an entire parent environment into an upstream process by default. Bind management interfaces locally; agent-callable profile switching must respect per-profile `agentSelectable` policy (ADR 003).
 - Never print diagnostics or TUI output to the stdout stream of a stdio MCP transport.
 
 ## Testing and workflow
+
+- For local setup, running fixtures and Chrome, flaky-test hunting, and the harness/PR workflow, read [.agents/skills/simple-mcp-local-dev/SKILL.md](.agents/skills/simple-mcp-local-dev/SKILL.md). It records pitfalls already hit in this repo. Add new ones there when you solve them. Skills live in `.agents/skills/<name>/SKILL.md`, which is tool-neutral. `.claude/skills` is a symlink to it so Claude Code discovers them too. Add new skills under `.agents/skills/`.
+- Keep [docs/architecture.md](docs/architecture.md) and its Mermaid diagrams in sync with the code.
 
 - Prefer behavior-driven unit tests and deterministic integration fixtures for realistic boundaries over extensive mocks and brittle implementation assertions.
 - Cover configuration rejection, tool routing, connection failures, profile-switch rollback, concurrent switches, in-flight calls, process cleanup, and workspace/session isolation.

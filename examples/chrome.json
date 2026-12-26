@@ -6,6 +6,7 @@
       "profiles": {
         "headless": {
           "description": "Throwaway headless Chrome",
+          "shutdownGraceMs": 3000,
           "command": "npx",
           "args": [
             "-y",

@@ -1,8 +1,8 @@
 # simple-mcp
 
-Configure MCP servers once, use them from different agents, and switch their configuration without restarting the agent.
+Make MCP simple: configure servers once, add one entry to each agent, and let simple-mcp handle tool discovery, instructions, profiles, and processes.
 
-**Status:** proof of concept. `serve`, `profiles`, `status`, and `switch` work for one logical server per `serve` process; see [Try it](#try-it).
+**Status:** spike (roadmap 0.3). The gateway works locally: one MCP entry, tool search, lazy upstreams, runtime profile switching and per-session state. It has not yet been validated in real agent sessions. See [Try it](#try-it) and the [architecture](docs/architecture.md).
 
 ## Why?
 
@@ -10,57 +10,63 @@ MCP makes tools portable across agents, but configuring those tools is still ted
 
 A concrete example: while working with Chrome DevTools MCP, a developer might want to start with a headless browser, switch to a desktop browser for manual inspection, and later connect to a remote browser. The agent should keep using the same logical Chrome MCP server.
 
-`simple-mcp` is a small, local configuration and runtime layer that makes that possible.
+There is also a cost to every MCP server you add: its whole tool list goes into the model's context at the start of every session, and its process is started whether or not it's used.
+
+`simple-mcp` is a small, local gateway that fixes both. Agents see one MCP server with a few tools (search, describe, call, and profile selection). Upstream servers start only when called, and the instructions the model sees are generated from your config.
 
 ## Intended experience
 
-Configure a logical server with multiple named profiles:
+```sh
+simple-mcp add chrome -- npx chrome-devtools-mcp --headless --isolated
+simple-mcp import claude      # bring over servers you already configured
+simple-mcp install claude     # replace them with one simple-mcp entry
+```
+
+The agent sees a few gateway tools instead of hundreds of upstream ones:
 
 ```text
-chrome
-  headless       active
-  local-browser
-  remote-browser
+search_tools("open a web page")  ->  chrome.new_page, chrome.navigate_page  (chrome: headless active)
+describe_tool("chrome.new_page") ->  input schema
+call_tool("chrome.new_page", {...})  ->  starts chrome on first use, forwards the call
+use_profile("chrome", "my-chrome")   ->  if that profile allows agent selection
 ```
 
-Use the CLI or TUI to switch the configuration:
+Profiles are ambient: the model calls the same tool, and the gateway routes it to the active profile. Each agent session has its own active profiles and upstream processes. Humans can inspect and switch any session from the CLI:
 
 ```sh
-# In one terminal
-simple-mcp serve
-
-# In another terminal
-simple-mcp list
-simple-mcp profiles chrome
-simple-mcp switch chrome local-browser
-simple-mcp tui
+simple-mcp sessions
+simple-mcp switch chrome my-chrome --session 7f3a
 ```
 
-The client points at a stable MCP endpoint. The runtime manages the connection to the selected upstream server instance. A switch changes the backend, not the client's configuration. Browser state such as open tabs and page handles does not transfer automatically.
+Browser state such as open tabs does not transfer between profiles.
 
-Longer term, a team could share approved server definitions in a Git repository, and developers could import them into their local runtime rather than manually configuring each agent.
+Longer term, a team could share approved server definitions in a Git repository, and developers could import them in## Try it
 
-## Try it
-
-Switch Chrome DevTools MCP between a headless browser and your own Chrome without restarting the agent. First enable remote debugging in your Chrome at `chrome://inspect/#remote-debugging` (Chrome 144+).
+Reach Chrome DevTools MCP through the gateway, and switch between a headless browser and your own Chrome without restarting the agent. For `my-chrome`, first enable remote debugging at `chrome://inspect/#remote-debugging` (Chrome 144+).
 
 ```sh
-npm ci && npm run build && npm link   # puts `simple-mcp` on your PATH
+npm ci && npm run build && npm link          # puts `simple-mcp` on your PATH
+simple-mcp index --config "$PWD/examples/chrome.json"   # optional: serve also indexes in the background
 
-# Register it with your agent (Claude Code shown), one stable endpoint:
-claude mcp add chrome -- simple-mcp serve chrome --config "$PWD/examples/chrome.json"
+# One MCP entry for the agent (Claude Code shown):
+claude mcp add simple-mcp -- simple-mcp serve --config "$PWD/examples/chrome.json"
 
-# Then, from another terminal, while the agent is running:
-simple-mcp profiles chrome --config examples/chrome.json
-simple-mcp status chrome
-simple-mcp switch chrome my-chrome
+# From another terminal, while the agent is running:
+simple-mcp sessions
+simple-mcp status
+simple-mcp switch chrome my-chrome            # add --session <id> if several are running
 simple-mcp switch chrome headless
 ```
 
-A switch starts the new upstream first and swaps only if it initializes. Calls already in progress finish on the old one. Tab and page state does not carry over.
+The agent sees five tools (`search_tools`, `describe_tool`, `call_tool`, `use_profile`, `status`) instead of Chrome's 38. Chrome starts on the first call. A switch starts the new upstream first and swaps only if it initializes, and calls already in progress finish on the old one. Tab and page state does not carry over. simple-mcp only cleans up processes it started, so your own Chrome is never touched.
+
+Tab and page state does not carry over.
 
 ## Goals
 
+- One MCP entry per agent. Tools are discovered through search, not loaded into context up front.
+- Upstream servers start on demand and stop when idle.
+- Model-facing instructions generated from short descriptions in the config.
 - Named profiles per logical MCP server, including different launch arguments, environments, or remote endpoints.
 - Switch profiles at runtime, with explicit connection status and predictable failure behavior.
 - Work with MCP servers written in any language, not just TypeScript.
@@ -75,7 +81,7 @@ A switch starts the new upstream first and swaps only if it initializes. Calls a
 - A public server marketplace, hosted control plane, enterprise identity platform, or container orchestrator.
 - Migrating browser sessions or application state between unrelated upstream servers.
 - Reimplementing the MCP protocol.
-- Competing on feature count with existing MCP gateways.
+- Competing on feature count with existing MCP gateways. This is a small local gateway focused on simplicity.
 
 ## Development
 
@@ -90,6 +96,6 @@ npm run main -- version
 npm link                  # optional: put `simple-mcp` on your PATH
 ```
 
-Start with the [architecture](docs/architecture.md), [roadmap](docs/roadmap.md), and [technology decisions](docs/decisions/001-technology-stack.md). The [research notes](docs/research.md) contain prior art and links to the relevant documentation.
+Start with the [architecture](docs/architecture.md), [roadmap](docs/roadmap.md), and decisions ([stack](docs/decisions/001-technology-stack.md), [gateway](docs/decisions/003-gateway-with-tool-search.md)). The [research notes](docs/research.md) contain prior art and links to the relevant documentation.
 
-The initial implementation is intentionally a technical spike around one browser MCP server and two configurations. Repository conventions for coding agents are in [AGENTS.md](AGENTS.md).
+Repository conventions for coding agents are in [AGENTS.md](AGENTS.md). Local development tips and known pitfalls are in the [simple-mcp-local-dev skill](.agents/skills/simple-mcp-local-dev/SKILL.md).
