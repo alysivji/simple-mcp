@@ -14,6 +14,8 @@ const flagValue = (prefix: string) =>
 if (hasFlag("--fail")) process.exit(3);
 if (hasFlag("--ignore-sigterm")) {
   process.on("SIGTERM", () => {});
+  // Stay alive even after stdin closes so shutdown must wait for the grace period and SIGKILL.
+  setInterval(() => {}, 60_000);
 }
 
 const grandchildPidFile = flagValue("--spawn-grandchild");

@@ -1,6 +1,13 @@
 import { writeCachedTools } from "../catalog/catalog.js";
 import type { Profile, ServerConfig } from "../config/config.js";
-import { closeWhenIdle, connectUpstream, terminateUpstream, type Upstream } from "./upstream.js";
+import {
+  closeWhenIdle,
+  connectUpstream,
+  DEFAULT_SHUTDOWN_GRACE_MS,
+  refreshTrackedProcesses,
+  terminateUpstream,
+  type Upstream,
+} from "./upstream.js";
 
 export type ServerState = "stopped" | "starting" | "ready" | "stopping" | "failed";
 
@@ -43,7 +50,8 @@ export function createServerSupervisor(
   opts?: SupervisorOptions,
 ) {
   const now = opts?.now ?? Date.now;
-  const shutdownGraceMs = opts?.shutdownGraceMs ?? 500;
+  const defaultShutdownGraceMs =
+    config.shutdownGraceMs ?? opts?.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
   const startTimeoutMs = config.startTimeout ?? DEFAULT_START_TIMEOUT_MS;
 
   let activeProfile = config.default;
@@ -87,7 +95,7 @@ export function createServerSupervisor(
     current = null;
     state = "stopping";
     log(`stopping idle ${serverName} (${target.profile})`);
-    const p = terminateUpstream(target, shutdownGraceMs).finally(() => {
+    const p = terminateUpstream(target).finally(() => {
       stoppingPromise = null;
       if (!current && !starting && state === "stopping") {
         state = "stopped";
@@ -139,8 +147,8 @@ export function createServerSupervisor(
         rejectors.clear();
       }
 
-      // Ensure no orphaned grandchildren remain after a crash.
-      void terminateUpstream(upstream, shutdownGraceMs).catch(() => {});
+      // Ensure no orphaned grandchildren remain after a crash (tree mode only).
+      void terminateUpstream(upstream).catch(() => {});
     };
   }
 
@@ -148,7 +156,7 @@ export function createServerSupervisor(
     const profile = getProfile(config, profileName);
     const upstream = await connectUpstream(profileName, profile, {
       startTimeoutMs,
-      shutdownGraceMs,
+      shutdownGraceMs: profile.shutdownGraceMs ?? defaultShutdownGraceMs,
     });
     watchUpstream(upstream);
     // Refresh on-disk tool catalog in the background if possible.
@@ -180,7 +188,7 @@ export function createServerSupervisor(
       }
       const upstream = await startProfile(targetProfile);
       if (closed) {
-        await terminateUpstream(upstream, shutdownGraceMs);
+        await terminateUpstream(upstream);
         throw new Error(`Server "${serverName}" is closed`);
       }
       current = upstream;
@@ -221,12 +229,15 @@ export function createServerSupervisor(
         crashPromise,
       ]);
       clearFailure();
+      if (upstream.processCleanup === "tree" && !upstream.closed) {
+        await refreshTrackedProcesses(upstream);
+      }
       return result;
     } finally {
       if (rejectOnCrash) rejectors?.delete(rejectOnCrash);
       upstream.inFlight--;
       if (upstream.retired && upstream.inFlight === 0) {
-        await closeWhenIdle(upstream, shutdownGraceMs);
+        await closeWhenIdle(upstream);
       } else if (upstream === current && upstream.inFlight === 0) {
         scheduleIdleTimer();
       }
@@ -267,7 +278,7 @@ export function createServerSupervisor(
       state = "ready";
       scheduleIdleTimer();
       log(`switched ${serverName}: ${from} -> ${profileName}`);
-      if (previous) await closeWhenIdle(previous, shutdownGraceMs);
+      if (previous) await closeWhenIdle(previous);
       return { from, to: profileName };
     });
     switching = run.catch(() => {});
@@ -315,10 +326,10 @@ export function createServerSupervisor(
     }
     if (pending) {
       const up = await pending.catch(() => null);
-      if (up) await terminateUpstream(up, shutdownGraceMs);
+      if (up) await terminateUpstream(up);
     }
     if (active) {
-      await terminateUpstream(active, shutdownGraceMs);
+      await terminateUpstream(active);
     }
     state = "stopped";
   }

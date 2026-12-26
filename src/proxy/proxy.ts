@@ -17,7 +17,10 @@ const log = (msg: string) => process.stderr.write(`[simple-mcp] ${msg}\n`);
  * anything except a tools/list_changed notification.
  */
 export async function createProxy(serverName: string, config: ServerConfig) {
-  let current = await connectUpstream(config.default, getProfile(config, config.default));
+  const defaultProfile = getProfile(config, config.default);
+  let current = await connectUpstream(config.default, defaultProfile, {
+    ...(config.shutdownGraceMs !== undefined ? { shutdownGraceMs: config.shutdownGraceMs } : {}),
+  });
   let switching: Promise<unknown> = Promise.resolve();
 
   const server = new Server(
@@ -53,7 +56,11 @@ export async function createProxy(serverName: string, config: ServerConfig) {
   function switchProfile(profileName: string): Promise<{ from: string; to: string }> {
     const run = switching.then(async () => {
       const profile = getProfile(config, profileName);
-      const next = await connectUpstream(profileName, profile);
+      const next = await connectUpstream(profileName, profile, {
+        ...(config.shutdownGraceMs !== undefined
+          ? { shutdownGraceMs: config.shutdownGraceMs }
+          : {}),
+      });
       const previous = current;
       current = next;
       watchUpstreamTools(next);

@@ -3,6 +3,9 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 
+export const ProcessCleanupSchema = z.enum(["tree", "child"]);
+export type ProcessCleanup = z.infer<typeof ProcessCleanupSchema>;
+
 export const ProfileSchema = z.object({
   command: z.string().min(1),
   args: z.array(z.string()).default([]),
@@ -10,6 +13,8 @@ export const ProfileSchema = z.object({
   description: z.string().optional(),
   usage: z.string().optional(),
   agentSelectable: z.boolean().default(true),
+  processCleanup: ProcessCleanupSchema.default("tree"),
+  shutdownGraceMs: z.number().int().positive().optional(),
 });
 
 export const ServerSchema = z
@@ -19,6 +24,7 @@ export const ServerSchema = z
     usage: z.string().optional(),
     startTimeout: z.number().int().positive().optional(),
     idleTimeout: z.number().int().positive().optional(),
+    shutdownGraceMs: z.number().int().positive().optional(),
     profiles: z.record(z.string(), ProfileSchema),
   })
   .refine((s) => s.default in s.profiles, {
