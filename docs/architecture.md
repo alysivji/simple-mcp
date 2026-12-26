@@ -1,71 +1,265 @@
 # Architecture
 
-> **Update:** [ADR 003](decisions/003-gateway-with-tool-search.md) proposes a single gateway endpoint with tool search, lazy upstreams, and generated instructions. Where this document assumes one client-facing endpoint per logical server, ADR 003 takes precedence once accepted.
+**Status:** describes what is built as of the 0.3 gateway spike. The design itself is in [ADR 003](decisions/003-gateway-with-tool-search.md), which is still *proposed* until it has been validated with real agents ([checklist](spike-0.3.md)). Items marked *planned* do not exist yet.
 
-**Status:** proposed design; validate the protocol and process model in the initial spike before committing to public interfaces.
+simple-mcp is a small local MCP gateway. An agent adds **one** MCP entry. simple-mcp discovers tools through search, starts upstream servers only when they are called, routes each call to the server's active profile, and cleans up the processes it started.
 
-## Core abstraction
+## Core concepts
 
-A **logical server** has a stable name and one active **profile**. Each profile describes how to connect to an upstream MCP server. Profiles can change the command, arguments, environment, transport, endpoint, working directory, or other launch settings without changing the logical name.
+| Concept | Meaning |
+| --- | --- |
+| **Logical server** | A stable name, such as `chrome`, for one kind of MCP server. The model sees its tools as `chrome.<tool>`. |
+| **Profile** | One way to launch that server: command, arguments and environment. Examples: `headless`, or `my-chrome` (attach to your browser). Exactly one profile is active per server, per session. |
+| **Upstream** | A running MCP server process started from a profile. simple-mcp acts as an MCP *client* to it. |
+| **Gateway** | The MCP *server* the agent talks to. It exposes 5 tools instead of every upstream tool. |
+| **Session** | One `simple-mcp serve` process. Agents spawn one per conversation, so each agent session has its own active profiles and upstreams. |
+| **Catalog** | An on-disk cache of each profile's tool list, so search works without starting anything. |
 
-A profile is not a collection of unrelated MCP servers. Each logical server has its own independently switchable profiles.
+Profiles are *ambient*. The model never passes a profile to get a function: it calls `chrome.new_page`, and the gateway routes the call to whichever `chrome` profile is active.
+
+## Components
 
 ```mermaid
 flowchart LR
-    A[Agent / MCP client] --> P[Stable MCP endpoint]
-    P --> R[Logical server router]
-    R --> H[Headless Chrome]
-    R -. inactive .-> L[Desktop Chrome]
-    R -. inactive .-> B[Remote Chrome]
-    C[CLI] --> M[Local management interface]
-    T[TUI] --> M
-    M --> R
-    F[Configuration files] --> M
+    subgraph Agent["Agent session (Claude Code, Codex, ...)"]
+        M[Model]
+    end
+
+    subgraph Serve["simple-mcp serve (one per agent session)"]
+        G["Gateway MCP server<br/>src/proxy/gateway.ts"]
+        S1["Supervisor: chrome<br/>src/proxy/supervisor.ts"]
+        S2["Supervisor: other server"]
+        C["Control socket<br/>src/runtime/control.ts"]
+        R["Session record<br/>src/runtime/sessions.ts"]
+    end
+
+    subgraph Disk["~/.simple-mcp/"]
+        CFG[(simple-mcp.json<br/>config)]
+        CAT[(cache/*.json<br/>tool catalog)]
+        RUN[(run/session-*.json<br/>run/*.sock)]
+    end
+
+    U1["Upstream: chrome-devtools-mcp<br/>(active profile)"]
+    U2["Upstream: other MCP server"]
+    CLI["simple-mcp CLI<br/>sessions / status / switch / index"]
+
+    M <-- "stdio JSON-RPC<br/>5 gateway tools" --> G
+    G --> S1 & S2
+    G -. search / describe .-> CAT
+    S1 <-- "stdio, started on first call" --> U1
+    S2 <-- stdio --> U2
+    S1 -. refresh after ready .-> CAT
+    CLI <-- "JSON over Unix socket" --> C
+    C --> G
+    R --> RUN
+    CLI -. reads / prunes .-> RUN
+    CFG --> G
 ```
 
-The gateway is an MCP server to its clients and an MCP client to each upstream. The agent does not need to know how the selected upstream was launched. The gateway is not responsible for prompts, model inference, conversation history, or agent orchestration.
+| Module | Responsibility |
+| --- | --- |
+| `src/config/config.ts` | Zod schema for config (`version: 1`, servers and profiles), config path resolution, runtime and cache directories. |
+| `src/catalog/catalog.ts` | Per-profile tool cache, keyed by a hash of `{command, args, env}`. Keyword search. Minimal argument validation (required fields, basic types, enums). |
+| `src/proxy/gateway.ts` | The 5 gateway tools, generated `instructions`, `server.tool` namespacing. |
+| `src/proxy/supervisor.ts` | Per-server lifecycle: lazy start, crash detection, backoff, timeouts, profile switch, status. |
+| `src/proxy/upstream.ts` | Starting an upstream through the SDK's `StdioClientTransport`; process-tree tracking and bounded termination. |
+| `src/proxy/proxy.ts` | The 0.2 single-server proxy (`serve <server>`), kept for comparison. |
+| `src/runtime/serve.ts` | Wires everything together. Background indexing on first run. Signal handling. |
+| `src/runtime/sessions.ts` | Session records, `sessions` listing, pruning dead sessions and reaping their leftovers. |
+| `src/runtime/control.ts` | Local management channel: one JSON request per connection over a Unix socket. |
+| `src/cli/main.ts` | Citty commands. Each command lazy-loads its module, so `--help` stays fast. |
 
-## Scope and boundaries
+### Gateway tools
 
-- **Configuration:** validate versioned server definitions and profiles; resolve per-installation settings and credential references.
-- **Runtime:** initialize, monitor, replace, and shut down upstream connections and owned processes.
-- **Proxy:** advertise the active upstream's supported protocol capabilities and route requests/responses using the stable logical server identity.
-- **Management:** expose local status, configuration validation, and profile switching; no management tools available to the agent by default.
-- **CLI and TUI:** separate views over the same management interface. UI logic must not own subprocesses or implement switching independently.
+| Tool | What it does | Starts an upstream? |
+| --- | --- | --- |
+| `search_tools(query)` | Keyword search over the catalog. Returns `server.tool`, a summary, the active profile and `usage` notes. | No |
+| `describe_tool(name)` | Full input schema for one tool. | No |
+| `call_tool(name, arguments)` | Validate the arguments, then forward to the active profile. | Yes, on first use |
+| `use_profile(server, profile)` | Switch profile. Refused if the profile has `agentSelectable: false`. | Only if the server is already running |
+| `status()` | State, active profile, profiles, failure reason. | No |
 
-A single local runtime per workspace or installation is the proposed initial deployment model. Each isolated agent workspace can have its own runtime and config; there is no shared cross-tenant service. Do not assume a loopback address in a micro-VM refers to the host computer.
+## Process model
 
-Prefer one stable endpoint per logical server (e.g. an HTTP route such as `/mcp/chrome`), rather than requiring a global aggregate namespace. A stdio entry point or bridge is useful for clients that need it. Decide the exact transport and process layout during the spike after testing real clients. In particular, a TUI must be able to manage a server already running for an agent without attaching to its stdio streams.
+Agents launch stdio MCP servers as child processes when a session starts. simple-mcp replaces *N* such servers with one, and starts each upstream only when it is first called.
 
-## Example configuration (illustrative, not finalized)
+```mermaid
+flowchart TB
+    L["launchd / init (PID 1)"]
+    L --> YC["Your Chrome<br/>(you started it)"]
+    L --> A["Agent session"]
+    A --> SV["simple-mcp serve"]
+    SV --> H["npx chrome-devtools-mcp --headless"]
+    H --> HC["Headless Chrome<br/>(started by the upstream)"]
+    SV --> AC["npx chrome-devtools-mcp --autoConnect"]
+    AC -. "connects over CDP,<br/>not a child" .-> YC
 
-JSON is the proposed baseline because existing MCP configuration is JSON-centric and it adds no parsing dependency. A shared template contains definitions and safe default settings; local configuration can contain selected profiles and references to credentials. Consider YAML later if it provides enough value.
+    classDef ours fill:#e8f0fe,stroke:#4a6fa5
+    classDef yours fill:#fdecea,stroke:#b3261e
+    class SV,H,HC,AC ours
+    class YC yours
+```
+
+**Cleanup rule:** simple-mcp only ever signals the process it spawned and that process's descendants, which it tracks when the upstream becomes ready and after each tool call. It never matches processes by name. A browser that an upstream merely *connects to* is not a descendant (its parent is launchd), so it is never touched. Before any signal, each PID is checked against its recorded start time, to guard against PID reuse.
+
+## Upstream lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> stopped
+    stopped --> starting: first call_tool
+    starting --> ready: MCP initialize ok
+    starting --> failed: error / startTimeout (default 30s)
+    ready --> stopping: idleTimeout / switch retires it / shutdown
+    ready --> failed: process exited or transport error
+    stopping --> stopped: close, then SIGTERM, then SIGKILL after shutdownGraceMs
+    failed --> starting: next call, after backoff (0.5s, 1s, 2s ... max 30s)
+    stopped --> stopped: use_profile while stopped (just changes the active profile)
+```
+
+- **Concurrent first calls share one start.** There's never a duplicate spawn.
+- **During backoff, calls fail fast** with `"<server> is restarting, retry in Ns"`. The backoff resets after a successful call.
+- **On a crash, in-flight calls fail immediately** instead of hanging, and the tracked descendants (for example a headless Chrome) are reaped.
+- **`status` shows the reason**, for example `failed: exited unexpectedly (2 restarts)`.
+
+## Key flows
+
+### Discover and call a tool (cold start)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant M as Model / agent
+    participant G as Gateway
+    participant Cat as Catalog (disk)
+    participant S as Supervisor (chrome)
+    participant U as Upstream chrome-devtools-mcp
+
+    M->>G: initialize
+    G-->>M: serverInfo + instructions (one line per server)
+    M->>G: tools/list
+    G-->>M: 5 gateway tools (~500 tokens, vs ~9.5k for direct tool lists)
+    M->>G: search_tools("open a page")
+    G->>Cat: read chrome:headless
+    Cat-->>G: cached tools
+    G-->>M: chrome.new_page, chrome.navigate_page (+ usage, active profile)
+    M->>G: describe_tool("chrome.new_page")
+    G-->>M: input schema
+    M->>G: call_tool("chrome.new_page", {url})
+    G->>G: validate arguments against cached schema
+    G->>S: callTool
+    S->>U: spawn + initialize (first call only)
+    S->>Cat: refresh tool list
+    S->>U: tools/call new_page
+    U-->>S: result
+    S->>S: snapshot descendant PIDs
+    S-->>G: result
+    G-->>M: result
+```
+
+If a server hasn't been indexed yet, `serve` indexes it in the background on startup, and `search_tools` reports it as `indexing` until that finishes. The index can also be filled ahead of time with `simple-mcp index`.
+
+### Switch profile mid-session
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor H as Human (CLI)
+    participant C as Control socket
+    participant S as Supervisor (chrome)
+    participant Old as Upstream (headless)
+    participant New as Upstream (my-chrome)
+
+    H->>C: simple-mcp switch chrome my-chrome --session 7f3a
+    C->>S: switchProfile("my-chrome")
+    Note over S: switches are serialized per server
+    alt server is running
+        S->>New: spawn + initialize
+        alt start fails
+            New--xS: error
+            S-->>C: error (headless stays active)
+        else start ok
+            S->>S: active = my-chrome
+            S->>Old: retire (wait for in-flight calls to drain)
+            S->>Old: close, then SIGTERM, then SIGKILL (its tree only)
+            S-->>C: {from: headless, to: my-chrome}
+        end
+    else server is stopped
+        S->>S: active = my-chrome (nothing started)
+        S-->>C: {from: headless, to: my-chrome}
+    end
+```
+
+The agent can do the same thing with `use_profile`, unless the target profile sets `agentSelectable: false`. A call already in progress finishes on the upstream it started on. Browser state (tabs, pages) does not carry over between profiles.
+
+### Sessions and targeting
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A1 as Agent A
+    participant S1 as serve (session 7f3a)
+    participant A2 as Agent B
+    participant S2 as serve (session b21c)
+    participant Run as ~/.simple-mcp/run
+    actor H as Human (CLI)
+
+    A1->>S1: spawn (stdio)
+    S1->>Run: session-7f3a.json + 7f3a.sock
+    A2->>S2: spawn (stdio)
+    S2->>Run: session-b21c.json + b21c.sock
+    S1->>Run: update clientName from initialize, tracked PIDs
+    H->>Run: simple-mcp sessions
+    Run-->>H: [7f3a claude-code, b21c codex]
+    H->>S2: switch chrome my-chrome --session b21c
+    Note over S1: unaffected: each session has its own active profiles and upstreams
+```
+
+Session records are written one at a time and atomically (temporary file, then rename), so a concurrent update can't land out of order and a reader never sees a half-written file.
+
+### Recovering from a hard kill of `serve`
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant S as serve (session 7f3a)
+    participant Run as session-7f3a.json
+    participant U as Upstream + descendants
+    actor H as Next `sessions` or `serve`
+
+    S->>Run: tracked [{pid, startTime}, ...]
+    Note over S: SIGKILL: no cleanup code runs
+    H->>Run: read records, is serve's PID still alive?
+    H->>U: for each tracked PID whose start time still matches: SIGTERM, then SIGKILL
+    H->>Run: delete record + socket
+```
+
+Observed: real headless Chrome exits by itself within about 2s when `serve` is SIGKILLed. Reaping covers upstreams that don't.
+
+## Configuration
 
 ```json
 {
-  "schemaVersion": 1,
+  "version": 1,
   "servers": {
     "chrome": {
-      "defaultProfile": "headless",
+      "default": "headless",
+      "description": "Browser automation",
+      "usage": "Open a fresh page per task; tabs don't persist across profiles.",
+      "startTimeout": 30000,
+      "idleTimeout": 600000,
       "profiles": {
         "headless": {
-          "transport": "stdio",
+          "description": "Throwaway headless Chrome",
+          "shutdownGraceMs": 3000,
           "command": "npx",
-          "args": ["-y", "chrome-devtools-mcp@<pinned-version>", "--headless"]
+          "args": ["-y", "chrome-devtools-mcp@1.17.0", "--headless", "--isolated", "--no-usage-statistics"]
         },
-        "local-browser": {
-          "transport": "stdio",
+        "my-chrome": {
+          "description": "Your running Chrome (enable chrome://inspect/#remote-debugging first)",
+          "agentSelectable": false,
           "command": "npx",
-          "args": ["-y", "chrome-devtools-mcp@<pinned-version>", "--auto-connect"]
-        },
-        "remote-browser": {
-          "transport": "stdio",
-          "command": "npx",
-          "args": [
-            "-y",
-            "chrome-devtools-mcp@<pinned-version>",
-            "--browser-url=http://127.0.0.1:9222"
-          ]
+          "args": ["-y", "chrome-devtools-mcp@1.17.0", "--autoConnect", "--no-usage-statistics"]
         }
       }
     }
@@ -73,61 +267,49 @@ JSON is the proposed baseline because existing MCP configuration is JSON-centric
 }
 ```
 
-Replace the version placeholder with a tested release. These are launch profiles for the same server type, not Chrome user-data profiles. Chrome's automatic connection has browser-version and remote-debugging prerequisites; see [the upstream configuration docs](https://developer.chrome.com/docs/devtools/agents/get-started/configuration/). A remote browser should be reached through an authorized private connection or tunnel, not a public unauthenticated debugging port. The loopback endpoint above could be the local end of such a tunnel.
+| Field | Level | Default | Purpose |
+| --- | --- | --- | --- |
+| `default` | server | required | The profile each session starts on. |
+| `description`, `usage` | server, profile | none | Become the model-facing `instructions` and the notes shown with search results. |
+| `startTimeout` | server | 30000 ms | Kill and fail an upstream that hasn't initialized in time. |
+| `idleTimeout` | server | off | Stop an idle upstream; the next call cold-starts it. |
+| `shutdownGraceMs` | server, profile | 500 ms | Time between close, SIGTERM and SIGKILL. Use about 3000 for Chrome. |
+| `agentSelectable` | profile | `true` | Whether `use_profile` (the agent) may switch to it. The CLI always can. |
+| `env` | profile | none | The only variables added on top of the SDK's safe default environment. |
 
-Plan for standard stdio launch definitions and Streamable HTTP URLs; do not hardcode special handling for npm, Python, Chrome, or any single MCP server. A command may be a native binary, `npx`, `uvx`, or another executable that is installed in the workspace.
+Environment overrides: `SIMPLE_MCP_CONFIG` (config path; default `./simple-mcp.json`), `SIMPLE_MCP_RUNTIME_DIR` (default `~/.simple-mcp/run`), `SIMPLE_MCP_CACHE_DIR` (default `~/.simple-mcp/cache`).
 
-Investigate whether the [official MCP registry's server.json format](https://github.com/modelcontextprotocol/registry) can be imported or reused for server descriptions, launch arguments, and environment metadata. It does not replace the need for our per-server profile selection model.
+## CLI
 
-## Runtime profile switching
-
-A switch changes the target of future calls while preserving the client-facing logical server.
-
-Proposed behavior:
-1. Validate the requested profile and resolve inputs without exposing secrets.
-2. Serialize switches for a logical server; publish a switching state.
-3. Start and initialize a replacement upstream connection, check its capability/tool inventory, and keep the old connection available while doing so where possible.
-4. Atomically publish the new routing target only when initialization succeeds; update the selected profile and notify interested management clients.
-5. If supported and necessary, propagate tool inventory change notifications according to the negotiated MCP protocol revision and client capabilities.
-6. Let calls already pinned to the previous connection complete within a bounded timeout, then close that connection and stop only the processes the runtime owns.
-7. If the replacement cannot initialize, retain the previous usable target and report the failure. If a backend cannot coexist with its replacement (e.g. exclusive resources), fail clearly rather than silently promising atomic switching; a disruptive switch mode can be evaluated later.
-
-New calls during preparation should still use the old usable target. Each call must be routed exactly once; never automatically retry a potentially side-effecting tool call on a different profile. Coordinate concurrent switches and shutdown, bound resource use, and cover cancellation and cleanup.
-
-MCP tools/list and tools/call are the initial spike surface. Inventory changes, resources, prompts, logging, progress, sampling, elicitation, roots, authentication, and other protocol extensions require explicit support/relay decisions. Advertise only capabilities we actually implement and do not fabricate success for unsupported methods. Verify the SDK and target host behavior for the negotiated MCP revision; clients may cache tool schemas and refresh only at a turn boundary. Stable identity does not guarantee immediate tool-discovery refresh in every host.
-
-### State and isolation
-
-- **Durable:** server definitions, profile defaults, local selected-profile overrides; files with restrictive permissions and atomic writes. No database.
-- **Ephemeral:** process handles, connection objects, observed health, per-server switch generations, in-flight call tracking, and session mappings.
-- **Out of scope:** conversation state, browser/session migration, persistent request/response archives.
-
-Do not reuse upstream connection or browser state across unrelated clients unless that sharing is explicitly intended. In the first spike, scope the runtime to a single workspace and a known client session; test isolation before claiming multi-client support. A profile switch is deliberately operator-controlled and workspace-scoped, not a silently global change across unrelated workspaces. Browser tabs, page IDs, handles, login state, and similar upstream objects are not portable across profiles. Notify the operator of the change, and require the agent to rediscover state.
-
-## Interfaces
-
-Initial CLI direction (commands are proposals):
-
-| Command | Responsibility |
+| Command | Status |
 | --- | --- |
-| `simple-mcp serve` | Run the local MCP proxy and management listener. |
-| `simple-mcp list` | List logical servers and active profiles. |
-| `simple-mcp profiles chrome` | List profiles for one server. |
-| `simple-mcp switch chrome headless` | Request a runtime switch; return meaningful success/failure. |
-| `simple-mcp status --json` | Machine-readable runtime health and selected profile. |
-| `simple-mcp doctor` | Diagnose config, missing commands, permissions, and connectivity without launching untrusted commands. |
-| `simple-mcp tui` | Human-facing server/profile management. |
+| `simple-mcp serve [server] [--config]` | Built. With no server it runs the gateway; with a server name it runs the 0.2 single-server proxy. |
+| `simple-mcp index [--config]` | Built. Fills the tool catalog. |
+| `simple-mcp sessions` | Built (JSON). Also prunes dead sessions and reaps their leftovers. |
+| `simple-mcp status [--session]` | Built (JSON). |
+| `simple-mcp switch <server> <profile> [--session]` | Built. |
+| `simple-mcp profiles <server> [--config]` | Built. |
+| `simple-mcp add`, `import`, `install`, `doctor`, `tui` | Planned (ADR 003, roadmap P1–P3). |
 
-Prefer a small local management IPC interface (Unix domain socket on Unix, evaluate named pipes or another local-only option on Windows later). The CLI and TUI are clients of this interface; an isolated agent harness can invoke the CLI without taking on this state or implementation. The spike may start simpler and define IPC only when the workflow requires it.
+## State
 
-Distinguish selected configuration from observed connection state: disconnected, connecting, ready, switching, failed, shutting down. Return useful errors and status, but never include secret values. The CLI must support non-interactive operation; the TUI is optional for headless workflows.
+- **On disk:** config, which is user-owned and never written by simple-mcp yet. Tool catalog: one file per profile, mode 0600. Session records and sockets in the runtime directory, which is mode 0700.
+- **In memory, per session:** active profile per server, upstream handles, in-flight counts, backoff state, tracked PIDs.
+- **Not persisted:** profile switches. Each session starts from `default`.
+- **Out of scope:** conversation state; migrating browser or session state between profiles.
 
 ## Security and trust
 
-- Bind management endpoints only locally with OS access controls. Never expose a profile switch as an unrestricted network endpoint.
-- Restrict access to the MCP endpoint itself to the intended client/workspace. Prefer local IPC or loopback with an appropriate trust/authentication boundary; loopback alone does not isolate users sharing a machine.
-- Use argument arrays and direct process spawning; avoid shell evaluation. Treat server launch definitions as executable code.
-- Keep authentication/credential references out of shared config values and redact sensitive inputs, headers, env values, and errors. Resolve secrets from explicitly approved sources at launch; do not persist or log their values. Protect config files containing local sensitive values.
-- Profile switching can change privileges or data access. Keep management separate from agent-visible tools and require explicit operator authorization for sensitive configuration changes.
-- Shared configuration import must be explicitly trusted before executing commands, with version pins and a reviewable diff. Repository-specific auto-discovery is a future feature, not permission to execute arbitrary repo contents.
-- Do not build another sandbox: the environment's isolation and permissions are the security boundary for launched processes. Avoid inheriting unrelated credentials or host filesystem access into an upstream.
+- **stdout is the MCP transport.** All diagnostics go to stderr.
+- **Upstreams don't inherit the full parent environment:** they get the SDK's safe default environment plus the profile's `env`.
+- **Management is local and separate from the agent:** the Unix socket lives in a 0700 directory. Agents can change profiles only through `use_profile`, gated by `agentSelectable`.
+- **Commands run as argument arrays,** never through a shell. Treat config, and any future imported config, as executable code that needs explicit trust.
+- **Process signals** go only to verified descendants of processes simple-mcp started.
+- **A generic `call_tool` collapses client-side per-tool approvals,** so the gateway is the place to enforce policy (ADR 003).
+
+## Limitations (as of 0.3)
+
+- Tools only: resources and prompts are not proxied. Upstreams are stdio only; HTTP upstreams are planned.
+- Argument validation is minimal, not full JSON Schema validation.
+- PID tracking uses POSIX `ps`. On Windows, tree cleanup is a no-op.
+- Not yet tested in real Claude Code or Codex sessions. See the checklist in [spike-0.3.md](spike-0.3.md).

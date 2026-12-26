@@ -2,7 +2,7 @@
 
 Make MCP simple: configure servers once, add one entry to each agent, and let simple-mcp handle tool discovery, instructions, profiles, and processes.
 
-**Status:** proof of concept. Today `serve` proxies one logical server with runtime profile switching (see [Try it](#try-it)). The gateway design below is [proposed](docs/decisions/003-gateway-with-tool-search.md) and not built yet.
+**Status:** spike (roadmap 0.3). The gateway works locally: one MCP entry, tool search, lazy upstreams, runtime profile switching and per-session state. It has not yet been validated in real agent sessions. See [Try it](#try-it) and the [architecture](docs/architecture.md).
 
 ## Why?
 
@@ -40,26 +40,27 @@ simple-mcp switch chrome my-chrome --session 7f3a
 
 Browser state such as open tabs does not transfer between profiles.
 
-Longer term, a team could share approved server definitions in a Git repository, and developers could import them instead of configuring each agent by hand.
+Longer term, a team could share approved server definitions in a Git repository, and developers could import them in## Try it
 
-## Try it
-
-Switch Chrome DevTools MCP between a headless browser and your own Chrome without restarting the agent. First enable remote debugging in your Chrome at `chrome://inspect/#remote-debugging` (Chrome 144+).
+Reach Chrome DevTools MCP through the gateway, and switch between a headless browser and your own Chrome without restarting the agent. For `my-chrome`, first enable remote debugging at `chrome://inspect/#remote-debugging` (Chrome 144+).
 
 ```sh
-npm ci && npm run build && npm link   # puts `simple-mcp` on your PATH
+npm ci && npm run build && npm link          # puts `simple-mcp` on your PATH
+simple-mcp index --config "$PWD/examples/chrome.json"   # optional: serve also indexes in the background
 
-# Register it with your agent (Claude Code shown), one stable endpoint:
-claude mcp add chrome -- simple-mcp serve chrome --config "$PWD/examples/chrome.json"
+# One MCP entry for the agent (Claude Code shown):
+claude mcp add simple-mcp -- simple-mcp serve --config "$PWD/examples/chrome.json"
 
-# Then, from another terminal, while the agent is running:
-simple-mcp profiles chrome --config examples/chrome.json
-simple-mcp status chrome
-simple-mcp switch chrome my-chrome
+# From another terminal, while the agent is running:
+simple-mcp sessions
+simple-mcp status
+simple-mcp switch chrome my-chrome            # add --session <id> if several are running
 simple-mcp switch chrome headless
 ```
 
-A switch starts the new upstream first and swaps only if it initializes. Calls already in progress finish on the old one. Tab and page state does not carry over.
+The agent sees five tools (`search_tools`, `describe_tool`, `call_tool`, `use_profile`, `status`) instead of Chrome's 38. Chrome starts on the first call. A switch starts the new upstream first and swaps only if it initializes, and calls already in progress finish on the old one. Tab and page state does not carry over. simple-mcp only cleans up processes it started, so your own Chrome is never touched.
+
+ Tab and page state does not carry over.
 
 ## Goals
 
@@ -97,4 +98,4 @@ npm link                  # optional: put `simple-mcp` on your PATH
 
 Start with the [architecture](docs/architecture.md), [roadmap](docs/roadmap.md), and decisions ([stack](docs/decisions/001-technology-stack.md), [gateway](docs/decisions/003-gateway-with-tool-search.md)). The [research notes](docs/research.md) contain prior art and links to the relevant documentation.
 
-The initial implementation is intentionally a technical spike around one browser MCP server and two configurations. Repository conventions for coding agents are in [AGENTS.md](AGENTS.md).
+Repository conventions for coding agents are in [AGENTS.md](AGENTS.md). Local development tips and known pitfalls are in the [simple-mcp-local-dev skill](.claude/skills/simple-mcp-local-dev/SKILL.md).

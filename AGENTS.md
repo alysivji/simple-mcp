@@ -22,6 +22,9 @@ This is a local-first developer utility, not an agent platform. Its job is to ma
 
 ## Testing and workflow
 
+- For local setup, running fixtures and Chrome, flaky-test hunting, and the harness/PR workflow, read [.claude/skills/simple-mcp-local-dev/SKILL.md](.claude/skills/simple-mcp-local-dev/SKILL.md). It records pitfalls already hit in this repo. Add new ones there when you solve them.
+- Keep [docs/architecture.md](docs/architecture.md) and its Mermaid diagrams in sync with the code.
+
 - Prefer behavior-driven unit tests and deterministic integration fixtures for realistic boundaries over extensive mocks and brittle implementation assertions.
 - Cover configuration rejection, tool routing, connection failures, profile-switch rollback, concurrent switches, in-flight calls, process cleanup, and workspace/session isolation.
 - Automated tests must not rely on external services, real credentials, a running personal browser, or downloading packages on every run. Add clearly documented opt-in real-browser smoke tests.
