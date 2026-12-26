@@ -309,6 +309,12 @@ describe("gateway spike (0.3)", () => {
       }),
     );
 
+    // Index up front so serve doesn't background-index: indexing launches its own
+    // fixture instance, which would overwrite the grandchild PID files below.
+    await cli("index", "--config", killConfigPath);
+    await rm(treeGcFile, { force: true });
+    await rm(childGcFile, { force: true });
+
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [bin, "serve", "--config", killConfigPath],
@@ -341,16 +347,24 @@ describe("gateway spike (0.3)", () => {
       // Wait until the session record has persisted both upstreams AND the
       // tree-mode grandchild (it is picked up by the post-call refresh, which
       // can land after the upstream entry itself).
+      let lastTracked = "";
       await expect
-        .poll(async () => {
-          const sessions = JSON.parse((await cli("sessions")).stdout) as {
-            trackedUpstreams?: Record<string, unknown>;
-          }[];
-          const tracked = sessions[0]?.trackedUpstreams ?? {};
-          const hasGc = JSON.stringify(tracked).includes(`"pid":${treeGcPid}`);
-          return Object.keys(tracked).length === 2 && hasGc;
-        })
-        .toBe(true);
+        .poll(
+          async () => {
+            const sessions = JSON.parse((await cli("sessions")).stdout) as {
+              trackedUpstreams?: Record<string, unknown>;
+            }[];
+            const tracked = sessions[0]?.trackedUpstreams ?? {};
+            lastTracked = JSON.stringify(tracked);
+            const hasGc = lastTracked.includes(`"pid":${treeGcPid}`);
+            return Object.keys(tracked).length === 2 && hasGc;
+          },
+          { timeout: 10_000, interval: 100 },
+        )
+        .toBe(true)
+        .catch((err: unknown) => {
+          throw new Error(`grandchild never tracked; last record: ${lastTracked}`, { cause: err });
+        });
 
       // Hard-kill serve.
       if (servePid) process.kill(servePid, "SIGKILL");
@@ -371,5 +385,5 @@ describe("gateway spike (0.3)", () => {
       forceKill(childChildPid);
       forceKill(childGcPid);
     }
-  });
+  }, 20_000);
 });
