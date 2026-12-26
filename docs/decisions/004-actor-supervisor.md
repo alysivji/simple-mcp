@@ -1,6 +1,6 @@
 # ADR 004: Each server supervisor is an actor
 
-**Status:** proposed. The library choice (hand-rolled, XState or Effect) is still open; see [Options](#options).
+**Status:** proposed. Layer 1 (the pure core) is built in `src/proxy/supervisor-core.ts`. Layer 2 (the runtime) is next, with Effect as the leading candidate; see [Options](#options).
 
 ## Context
 
@@ -37,7 +37,16 @@ The public `ServerSupervisor` interface (`callTool`, `switchProfile`, `status`, 
 - **Maybe later:** the session-record writer, which is already serialized and could reuse the mailbox.
 - **Out:** the gateway and the control socket. They are stateless routers that send messages to supervisors.
 
+### Two layers
+
+1. **The pure actor core (the brain)**, `src/proxy/supervisor-core.ts`: `step(state, msg, config, {now}) → [state, effects]`. It owns every rule: backoff, queuing, switch serialization, generations, close. It has no I/O and no promises. Races are unit tests in `test/supervisor-core.test.ts`.
+2. **The runtime (the hands)**: owns the mailbox, feeds messages to `step` one at a time, and runs the effects (`spawn`, `terminate`, `forward`, `resolve`/`reject`, idle timer). The runtime guarantees cleanup. The core guarantees correct decisions.
+
+These are two independent protections against leaks. The core never adopts an upstream after `close`, and the runtime ties every spawned process to a scope that is always released.
+
 ## Options
+
+These options are for layer 2, the runtime.
 
 The actor model is the decision. How to build it is open:
 
@@ -48,6 +57,8 @@ The actor model is the decision. How to build it is open:
 | What it doesn't solve | Discipline is on us. Interruption and cleanup are manual | Promises can't be cancelled: stopping a `fromPromise` actor doesn't kill a half-started process. Async resource cleanup remains our code | Doesn't decide the state machine for us. We still model states |
 | Cost | Nothing new to learn | A moderate dependency and concepts. Fits the "state machine" half well | A large dependency and a new programming style (generators, the `Effect` type). It spreads beyond the supervisor if we let it |
 | Testing | Pure function, fast | Model-based tests, simulated clock | `TestClock`, deterministic interruption |
+
+**Leaning toward Effect for layer 2, kept inside the supervisor.** The pure core stays library-free either way, so trying Effect costs little: if the Effect runtime isn't clearly simpler, the same core runs on a hand-rolled interpreter.
 
 No library makes these bugs go away by itself. XState removes most of the *state bookkeeping* (`starting`, `switching`, flags). Effect removes most of the *resource bookkeeping*, the part that actually leaked: who must terminate a process when an operation is interrupted. The hand-rolled version makes both explicit but provides neither.
 

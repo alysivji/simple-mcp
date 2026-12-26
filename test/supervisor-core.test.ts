@@ -1,0 +1,256 @@
+import { describe, expect, it } from "vitest";
+import {
+  type CoreConfig,
+  type CoreState,
+  type Effect,
+  initialState,
+  type Msg,
+  serverState,
+  step,
+} from "../src/proxy/supervisor-core.js";
+
+const config: CoreConfig = {
+  serverName: "fx",
+  defaultProfile: "a",
+  profiles: {
+    a: { agentSelectable: true },
+    b: { agentSelectable: true },
+    mine: { agentSelectable: false },
+  },
+};
+
+/** Feed messages one at a time, like the runtime's mailbox does. */
+function actor(cfg: CoreConfig = config) {
+  let state: CoreState = initialState(cfg);
+  let now = 10_000;
+  return {
+    send(...msgs: Msg[]): Effect[] {
+      const all: Effect[] = [];
+      for (const msg of msgs) {
+        const [next, fx] = step(state, msg, cfg, { now });
+        state = next;
+        all.push(...fx);
+      }
+      return all.filter((e) => e.type !== "log");
+    },
+    advance(ms: number) {
+      now += ms;
+    },
+    get state() {
+      return state;
+    },
+  };
+}
+
+/** Effects other than idle-timer bookkeeping, for compact assertions. */
+const main = (fx: Effect[]) =>
+  fx.filter((e) => e.type !== "clearIdleTimer" && e.type !== "setIdleTimer");
+
+describe("supervisor core", () => {
+  it("lazy-starts on the first call and shares one start across concurrent calls", () => {
+    const a = actor();
+    expect(main(a.send({ type: "call", id: "c1" }, { type: "call", id: "c2" }))).toEqual([
+      { type: "spawn", gen: 1, profile: "a" },
+    ]);
+    expect(serverState(a.state)).toBe("starting");
+    expect(main(a.send({ type: "started", gen: 1 }))).toEqual([
+      { type: "forward", id: "c1", gen: 1 },
+      { type: "forward", id: "c2", gen: 1 },
+    ]);
+    expect(serverState(a.state)).toBe("ready");
+  });
+
+  it("fails in-flight calls on crash, backs off, then restarts with a new gen", () => {
+    const a = actor();
+    a.send({ type: "call", id: "c1" }, { type: "started", gen: 1 });
+    expect(main(a.send({ type: "exited", gen: 1, reason: "boom" }))).toEqual([
+      { type: "reject", id: "c1", error: 'Upstream "fx" (a) crashed: boom' },
+      { type: "terminate", gen: 1 },
+    ]);
+    expect(serverState(a.state)).toBe("failed");
+    expect(a.state.restarts).toBe(1);
+
+    expect(main(a.send({ type: "call", id: "c2" }))).toEqual([
+      { type: "reject", id: "c2", error: "fx is restarting, retry in 1s" },
+    ]);
+    a.advance(500);
+    expect(main(a.send({ type: "call", id: "c3" }))).toEqual([
+      { type: "spawn", gen: 2, profile: "a" },
+    ]);
+  });
+
+  it("doubles the backoff on consecutive failures and resets after a successful call", () => {
+    const a = actor();
+    a.send({ type: "call", id: "c1" }, { type: "startFailed", gen: 1, error: "e" });
+    expect(a.state.retryAt).toBe(10_500);
+    a.advance(500);
+    a.send({ type: "call", id: "c2" }, { type: "startFailed", gen: 2, error: "e" });
+    expect(a.state.retryAt).toBe(11_500);
+    a.advance(1000);
+    a.send(
+      { type: "call", id: "c3" },
+      { type: "started", gen: 3 },
+      { type: "callDone", gen: 3, id: "c3", ok: true },
+    );
+    expect(a.state.consecutiveFailures).toBe(0);
+    expect(a.state.retryAt).toBeNull();
+  });
+
+  it("switches while running: start new, then retire old once its calls drain", () => {
+    const a = actor();
+    a.send({ type: "call", id: "c1" }, { type: "started", gen: 1 });
+    expect(main(a.send({ type: "switch", id: "s1", profile: "b" }))).toEqual([
+      { type: "spawn", gen: 2, profile: "b" },
+    ]);
+    // Calls during the switch still go to the old upstream.
+    expect(main(a.send({ type: "call", id: "c2" }))).toEqual([
+      { type: "forward", id: "c2", gen: 1 },
+    ]);
+    expect(main(a.send({ type: "started", gen: 2 }))).toEqual([
+      { type: "resolve", id: "s1", value: { from: "a", to: "b" } },
+    ]);
+    expect(a.state.upstreams[1]?.status).toBe("retiring");
+    a.send({ type: "callDone", gen: 1, id: "c1", ok: true });
+    expect(main(a.send({ type: "callDone", gen: 1, id: "c2", ok: true }))).toEqual([
+      { type: "terminate", gen: 1 },
+    ]);
+  });
+
+  it("keeps the old profile when the switch target fails to start", () => {
+    const a = actor();
+    a.send(
+      { type: "call", id: "c1" },
+      { type: "started", gen: 1 },
+      { type: "switch", id: "s1", profile: "b" },
+    );
+    expect(main(a.send({ type: "startFailed", gen: 2, error: "nope" }))).toEqual([
+      { type: "reject", id: "s1", error: "nope" },
+    ]);
+    expect(a.state.active).toBe("a");
+    expect(a.state.current).toBe(1);
+  });
+
+  it("switches lazily when stopped, and enforces agentSelectable", () => {
+    const a = actor();
+    expect(main(a.send({ type: "switch", id: "s1", profile: "mine", fromAgent: true }))).toEqual([
+      { type: "reject", id: "s1", error: 'Profile "mine" on server "fx" is not agent-selectable' },
+    ]);
+    expect(main(a.send({ type: "switch", id: "s2", profile: "b" }))).toEqual([
+      { type: "resolve", id: "s2", value: { from: "a", to: "b" } },
+    ]);
+    expect(main(a.send({ type: "call", id: "c1" }))).toEqual([
+      { type: "spawn", gen: 1, profile: "b" },
+    ]);
+  });
+
+  it("queues a switch requested during a lazy start until the start settles", () => {
+    const a = actor();
+    a.send({ type: "call", id: "c1" });
+    expect(main(a.send({ type: "switch", id: "s1", profile: "b" }))).toEqual([]);
+    expect(main(a.send({ type: "started", gen: 1 }))).toEqual([
+      { type: "forward", id: "c1", gen: 1 },
+      { type: "spawn", gen: 2, profile: "b" },
+    ]);
+  });
+
+  it("stops an idle upstream and cold-starts on the next call", () => {
+    const a = actor({ ...config, idleTimeoutMs: 1000 });
+    const fx = a.send(
+      { type: "call", id: "c1" },
+      { type: "started", gen: 1 },
+      { type: "callDone", gen: 1, id: "c1", ok: true },
+    );
+    expect(fx).toContainEqual({ type: "setIdleTimer", gen: 1, ms: 1000 });
+    expect(main(a.send({ type: "idleTimeout", gen: 1 }))).toEqual([{ type: "terminate", gen: 1 }]);
+    expect(main(a.send({ type: "call", id: "c2" }))).toEqual([
+      { type: "spawn", gen: 2, profile: "a" },
+    ]);
+  });
+
+  it("ignores a stale idle timeout from a replaced upstream", () => {
+    const a = actor({ ...config, idleTimeoutMs: 1000 });
+    a.send(
+      { type: "call", id: "c1" },
+      { type: "started", gen: 1 },
+      { type: "callDone", gen: 1, id: "c1", ok: true },
+    );
+    a.send({ type: "switch", id: "s1", profile: "b" }, { type: "started", gen: 2 });
+    expect(main(a.send({ type: "idleTimeout", gen: 1 }))).toEqual([]);
+    expect(a.state.current).toBe(2);
+  });
+
+  describe("races (see test/supervisor-races.test.ts)", () => {
+    it("close() during a switch terminates the new upstream when it finishes starting", () => {
+      const a = actor();
+      a.send(
+        { type: "call", id: "c1" },
+        { type: "started", gen: 1 },
+        { type: "callDone", gen: 1, id: "c1", ok: true },
+      );
+      a.send({ type: "switch", id: "s1", profile: "b" });
+
+      expect(main(a.send({ type: "close", id: "x" }))).toEqual([
+        { type: "reject", id: "s1", error: 'Server "fx" is closed' },
+        { type: "terminate", gen: 1 },
+      ]);
+      expect(main(a.send({ type: "terminated", gen: 1 }))).toEqual([]); // gen 2 still starting
+
+      // The late `started` from the switch target: terminate, don't adopt.
+      expect(main(a.send({ type: "started", gen: 2 }))).toEqual([{ type: "terminate", gen: 2 }]);
+      expect(serverState(a.state)).toBe("stopping");
+      expect(main(a.send({ type: "terminated", gen: 2 }))).toEqual([
+        { type: "resolve", id: "x", value: undefined },
+      ]);
+      expect(serverState(a.state)).toBe("stopped");
+    });
+
+    it("rejects a switch after close()", () => {
+      const a = actor();
+      a.send({ type: "close", id: "x" });
+      expect(main(a.send({ type: "switch", id: "s1", profile: "b" }))).toEqual([
+        { type: "reject", id: "s1", error: 'Server "fx" is closed' },
+      ]);
+      expect(a.state.active).toBe("a");
+    });
+
+    it("close() during a lazy start rejects queued calls and terminates the upstream once started", () => {
+      const a = actor();
+      a.send({ type: "call", id: "c1" });
+      expect(main(a.send({ type: "close", id: "x" }))).toEqual([
+        { type: "reject", id: "c1", error: 'Server "fx" is closed' },
+      ]);
+      expect(main(a.send({ type: "started", gen: 1 }))).toEqual([{ type: "terminate", gen: 1 }]);
+      expect(main(a.send({ type: "terminated", gen: 1 }))).toEqual([
+        { type: "resolve", id: "x", value: undefined },
+      ]);
+    });
+
+    it("a crash during a switch fails the old upstream's calls but the switch still completes", () => {
+      const a = actor();
+      a.send(
+        { type: "call", id: "c1" },
+        { type: "started", gen: 1 },
+        { type: "switch", id: "s1", profile: "b" },
+      );
+      expect(main(a.send({ type: "exited", gen: 1, reason: "boom" }))).toEqual([
+        { type: "reject", id: "c1", error: 'Upstream "fx" (a) crashed: boom' },
+        { type: "terminate", gen: 1 },
+      ]);
+      expect(main(a.send({ type: "started", gen: 2 }))).toEqual([
+        { type: "resolve", id: "s1", value: { from: "a", to: "b" } },
+      ]);
+      expect(serverState(a.state)).toBe("ready");
+    });
+
+    it("a late callDone after a crash already rejected the call is ignored", () => {
+      const a = actor();
+      a.send(
+        { type: "call", id: "c1" },
+        { type: "started", gen: 1 },
+        { type: "exited", gen: 1, reason: "boom" },
+      );
+      expect(a.send({ type: "callDone", gen: 1, id: "c1", ok: true })).toEqual([]);
+      expect(a.state.consecutiveFailures).toBe(1); // a stale success doesn't reset backoff
+    });
+  });
+});
