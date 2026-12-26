@@ -32,14 +32,14 @@ This is the highest-risk work. Build the smallest proof of behavior, not a gener
 
 ### 0.3 — Gateway spike
 
-Validate [ADR 003](decisions/003-gateway-with-tool-search.md) before building it out. Keep it small and throwaway-friendly.
+Validate [ADR 003](decisions/003-gateway-with-tool-search.md) before building it out. Keep it small and throwaway-friendly. Progress: [spike notes](spike-0.3.md).
 
-- [ ] Gateway `serve` (no server argument) exposing `search_tools`, `describe_tool`, `call_tool`, `use_profile`, and `status` over two fixture servers plus Chrome.
-- [ ] On-disk tool catalog; search must not start upstreams.
-- [ ] Lazy start with a minimal supervisor (start on first call, shared concurrent start, kill on exit); idle timeout optional.
-- [ ] Generated `instructions` and per-server `usage` notes in search results.
-- [ ] Session registration plus `simple-mcp sessions` and `switch --session`.
-- [ ] Run Claude Code (and Codex if available) on a fixed task set. Record whether it follows search → describe → call, extra round trips, behavior on `tools/list_changed`, and initial tool-context size with and without the gateway.
+- [x] Gateway `serve` (no server argument) exposing `search_tools`, `describe_tool`, `call_tool`, `use_profile`, and `status` over two fixture servers plus Chrome.
+- [x] On-disk tool catalog; search must not start upstreams.
+- [x] Lazy start with a minimal supervisor (start on first call, shared concurrent start, kill on exit); idle timeout optional.
+- [x] Generated `instructions` and per-server `usage` notes in search results.
+- [x] Session registration plus `simple-mcp sessions` and `switch --session`.
+- [ ] Run Claude Code (and Codex if available) on a fixed task set. Record whether it follows search → describe → call, extra round trips, behavior on `tools/list_changed`, and initial tool-context size with and without the gateway. (Initial tool-context size recorded in [spike notes](spike-0.3.md); live Claude Code / Codex runs pending.)
 
 **Done when:** the measurements are recorded, and ADR 003 is accepted, revised, or rejected based on them.
 
