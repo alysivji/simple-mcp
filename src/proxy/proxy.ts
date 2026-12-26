@@ -7,7 +7,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import type { Profile, ServerConfig } from "../config/config.js";
 import { version } from "../version.js";
-import { closeWhenIdle, connectUpstream, type Upstream } from "./upstream.js";
+import { closeWhenIdle, connectUpstream, terminateUpstream, type Upstream } from "./upstream.js";
 
 const log = (msg: string) => process.stderr.write(`[simple-mcp] ${msg}\n`);
 
@@ -77,7 +77,7 @@ export async function createProxy(serverName: string, config: ServerConfig) {
     }),
     close: async () => {
       await server.close().catch(() => {});
-      await current.client.close().catch(() => {});
+      await terminateUpstream(current);
     },
   };
 }

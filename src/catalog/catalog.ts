@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { type Config, cacheDir, type Profile } from "../config/config.js";
-import { connectUpstream } from "../proxy/upstream.js";
+import { connectUpstream, terminateUpstream } from "../proxy/upstream.js";
 
 export type CachedCatalog = {
   key: string;
@@ -67,7 +67,7 @@ export async function indexProfile(name: string, profile: Profile): Promise<Tool
     await writeCachedTools(profile, tools);
     return tools;
   } finally {
-    await upstream.client.close().catch(() => {});
+    await terminateUpstream(upstream);
   }
 }
 
