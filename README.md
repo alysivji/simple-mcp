@@ -60,7 +60,7 @@ simple-mcp switch chrome headless
 
 The agent sees five tools (`search_tools`, `describe_tool`, `call_tool`, `use_profile`, `status`) instead of Chrome's 38. Chrome starts on the first call. A switch starts the new upstream first and swaps only if it initializes, and calls already in progress finish on the old one. Tab and page state does not carry over. simple-mcp only cleans up processes it started, so your own Chrome is never touched.
 
- Tab and page state does not carry over.
+Tab and page state does not carry over.
 
 ## Goals
 
