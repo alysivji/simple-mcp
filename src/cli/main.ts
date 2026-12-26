@@ -8,6 +8,19 @@ const configArg = {
 const serverArg = {
   server: { type: "positional", required: true, description: "Logical server name" },
 } as const;
+const optionalServerArg = {
+  server: {
+    type: "positional",
+    required: false,
+    description: "Logical server name (omit for gateway mode)",
+  },
+} as const;
+const sessionArg = {
+  session: {
+    type: "string",
+    description: "Target session ID (optional when only one session is running)",
+  },
+} as const;
 
 export const main = defineCommand({
   meta: {
@@ -23,11 +36,35 @@ export const main = defineCommand({
       },
     }),
     serve: defineCommand({
-      meta: { description: "Run a logical MCP server over stdio (point your agent at this)" },
-      args: { ...serverArg, ...configArg },
+      meta: {
+        description: "Run the MCP gateway (no server arg) or a single logical server over stdio",
+      },
+      args: { ...optionalServerArg, ...configArg },
       async run({ args }) {
-        const { serveServer } = await import("../runtime/serve.js");
-        await serveServer(args.server, args.config);
+        const { serveGateway, serveServer } = await import("../runtime/serve.js");
+        if (args.server) {
+          await serveServer(args.server, args.config);
+        } else {
+          await serveGateway(args.config);
+        }
+      },
+    }),
+    index: defineCommand({
+      meta: { description: "Populate the on-disk tool catalog for configured servers" },
+      args: { ...optionalServerArg, ...configArg },
+      async run({ args }) {
+        const { loadConfig, resolveConfigPath } = await import("../config/config.js");
+        const { indexConfig } = await import("../catalog/catalog.js");
+        const config = await loadConfig(resolveConfigPath(args.config));
+        const summary = await indexConfig(config, args.server);
+        console.log(JSON.stringify(summary));
+      },
+    }),
+    sessions: defineCommand({
+      meta: { description: "List active simple-mcp serve sessions (JSON)" },
+      async run() {
+        const { listSessions } = await import("../runtime/sessions.js");
+        console.log(JSON.stringify(await listSessions()));
       },
     }),
     profiles: defineCommand({
@@ -43,20 +80,29 @@ export const main = defineCommand({
       },
     }),
     status: defineCommand({
-      meta: { description: "Show the active profile of a running server (JSON)" },
-      args: serverArg,
+      meta: { description: "Show the active profile(s) of a running session (JSON)" },
+      args: { ...optionalServerArg, ...sessionArg },
       async run({ args }) {
-        await control(args.server, { op: "status" });
+        await control(
+          args.server,
+          { op: "status", ...(args.server ? { server: args.server } : {}) },
+          args.session,
+        );
       },
     }),
     switch: defineCommand({
-      meta: { description: "Switch a running server to another profile" },
+      meta: { description: "Switch a running session's server to another profile" },
       args: {
         ...serverArg,
         profile: { type: "positional", required: true, description: "Profile name" },
+        ...sessionArg,
       },
       async run({ args }) {
-        await control(args.server, { op: "switch", profile: args.profile });
+        await control(
+          args.server,
+          { op: "switch", server: args.server, profile: args.profile },
+          args.session,
+        );
       },
     }),
   },
