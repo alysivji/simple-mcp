@@ -20,7 +20,8 @@
     "test": "vitest run",
     "lint": "biome check .",
     "format": "biome check --write .",
-    "check": "npm run lint && npm run typecheck && npm run build && npm test"
+    "check": "npm run lint && npm run typecheck && npm run build && npm test",
+    "main": "npm run build --silent && node dist/cli/main.js"
   },
   "dependencies": {
     "citty": "0.2.2"
@@ -30,5 +31,6 @@
     "@types/node": "24.19.5",
     "typescript": "7.1.2",
     "vitest": "5.1.2"
-  }
+  },
+  "license": "MIT"
 }

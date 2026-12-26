@@ -66,7 +66,9 @@ Requires Node.js 24 (see `.nvmrc`).
 npm ci
 npm run check      # lint, typecheck, build, test
 npm run format     # apply Biome formatting and fixes
-node dist/cli/main.js --help
+npm run main -- --help   # build, then run the CLI
+npm run main -- version
+npm link                  # optional: put `simple-mcp` on your PATH
 ```
 
 Start with the [architecture](docs/architecture.md), [roadmap](docs/roadmap.md), and [technology decisions](docs/decisions/001-technology-stack.md). The [research notes](docs/research.md) contain prior art and links to the relevant documentation.

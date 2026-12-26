@@ -23,5 +23,5 @@ All versions are pinned exactly in `package.json`.
 ## Deviations and open items
 
 - The MCP SDK, Zod, and Vercel TUI are **not** installed yet. 0.1 doesn't use them, and AGENTS.md says to add dependencies only when a milestone needs them. They arrive with 0.2.
-- The package is `"private": true` with the unscoped name `simple-mcp`, so it can't be published by accident. The license and npm namespace (for example `@alysivji/simple-mcp`) still need the maintainer to confirm them. That roadmap item stays open.
+- License: MIT (confirmed by the maintainer). Working name `simple-mcp` is confirmed; an npm scope will be chosen before the first publish. Until then the package stays `"private": true`.
 - TypeScript 7 (the native compiler) was the current release at bootstrap. If an SDK or tool turns out to be incompatible with it in 0.2, pin TypeScript 5.x and record the change here.

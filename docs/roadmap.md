@@ -9,9 +9,9 @@ Work through small PRs. This Markdown backlog is the planning source of truth fo
 - [x] Set up a minimal TypeScript/Node project, strict compiler settings, pinned supported Node version, package manager lockfile, build/test/typecheck scripts, formatting/lint conventions, and a fast CI workflow.
 - [x] Define the CLI entry point and smoke-test the package's executable locally.
 - [x] Establish an uncomplicated source layout (config, runtime, proxy, CLI, TUI; create directories when needed).
-- [ ] Confirm license and npm namespace with the maintainer before publishing; no release is needed for the spike.
+- [x] Confirm license and npm namespace with the maintainer before publishing; no release is needed for the spike. (MIT confirmed; scope deferred until first publish.)
 
-See [ADR 002](decisions/002-bootstrap-tooling.md) for the tooling choices. License and npm namespace are still open.
+See [ADR 002](decisions/002-bootstrap-tooling.md) for the tooling choices. License is MIT; npm scope is deferred until publishing.
 
 **Done when:** a clean checkout can install reproducibly, typecheck, build, run tests, and execute a basic CLI command. No production logic or registry integration needed.
 
