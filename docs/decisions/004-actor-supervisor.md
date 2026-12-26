@@ -1,0 +1,60 @@
+# ADR 004: Each server supervisor is an actor
+
+**Status:** proposed. The library choice (hand-rolled, XState or Effect) is still open; see [Options](#options).
+
+## Context
+
+The supervisor (`src/proxy/supervisor.ts`) owns the lifecycle of one logical server: lazy start, crash detection, backoff, idle stop, profile switch and close. Its state is a set of mutable variables (`current`, `starting`, `stoppingPromise`, `switching`, `idleTimer`, `state`, `closed`, the backoff fields) shared by several async functions.
+
+Node runs on one thread, but every `await` is a point where another operation can run. Each function reads the shared variables, awaits, then writes them back as if nothing changed in between. The code coordinates case by case: a promise chain serializes switches, `starting` deduplicates concurrent starts, and `upstream !== current` checks discard stale crash events. Each new interaction needs its own guard, and the guards are easy to miss.
+
+Two missed guards are reproduced in `test/supervisor-races.test.ts`:
+
+1. **`close()` during a switch leaks the new upstream.** `switchProfile` awaits `startProfile(b)`. Meanwhile `close()` terminates the old upstream and sets `closed`. The switch then resumes and sets `current = b` without checking `closed`. The supervisor reports `ready` after `close()` resolves, and b's process tree is still alive 2s later.
+2. **A closed supervisor accepts a switch.** `switchProfile` called right after `close()` resolves with `{from: "a", to: "b"}` instead of rejecting.
+
+Both are real resource leaks for `serve`: a headless Chrome left behind after shutdown.
+
+## Decision
+
+Model each server supervisor as an **actor**, the part of goroutines-and-channels that carries over to TypeScript:
+
+- **One owner per piece of state.** Only the actor's message loop reads or changes the supervisor's state. Nothing else holds a reference to it.
+- **A mailbox, processed one message at a time.** The gateway, the control socket and the supervisor's own side effects all communicate by sending messages:
+  - *Requests:* `call`, `switch`, `close`, each with a reply.
+  - *Events:* `started`, `startFailed`, `exited`, `callDone`, `idleTick`, `terminated`.
+- **The loop never awaits slow work.** Spawning, tool calls and termination run as effects that send an event back when they finish. Tool calls still run concurrently. A 5-minute tool call never blocks a `switch` or `close`.
+- **State is a discriminated union**, not flags: `stopped | starting{gen, queued calls} | ready{gen, upstream, inFlight} | switching{…} | failed{reason, retryAt} | closed`. Impossible combinations, such as ready with no upstream or closed but still running, can't be represented.
+- **Generations replace identity checks.** Each spawned upstream gets an increasing `gen`. Events carry their `gen`, and the actor ignores stale ones, or terminates them if they bring a live upstream (`started` in `closed` state means terminate it).
+- **Strict: the core is a pure transition function** `(state, msg, now) → [state, effects]`, plus a small interpreter that runs effects (spawn, call, terminate, set timer, reply). Transitions are tested without processes or real time. Every reordering we care about is a sequence of messages.
+- **`status()` reads a snapshot** of the last state. It doesn't go through the mailbox.
+
+The public `ServerSupervisor` interface (`callTool`, `switchProfile`, `status`, `close`, `getActiveProfile`) stays the same, so the gateway, control socket and existing tests are unchanged. The existing supervisor tests are the behavioural contract. The race tests flip from `it.fails` to `it`.
+
+### Scope
+
+- **In:** the server supervisor.
+- **Maybe later:** the session-record writer, which is already serialized and could reuse the mailbox.
+- **Out:** the gateway and the control socket. They are stateless routers that send messages to supervisors.
+
+## Options
+
+The actor model is the decision. How to build it is open:
+
+| | Hand-rolled reducer + mailbox | XState v5 | Effect |
+| --- | --- | --- | --- |
+| What it gives | Exactly the design above, about 150 lines of core code | Actors, statecharts, invoked/spawned child actors, visualizer, `@xstate/test` | Fibers (closest to goroutines), structured concurrency, interruption, `Scope`/`acquireRelease`, `Queue`, `Schedule` for backoff, `TestClock` |
+| Fixes leak 1 | By design: `started` in `closed` state → terminate | When a state exits, its invoked actors are stopped. A `fromCallback` cleanup must still terminate the process | **Structurally:** an upstream acquired in a scope is released when the scope closes, even if close interrupts the start mid-way |
+| What it doesn't solve | Discipline is on us. Interruption and cleanup are manual | Promises can't be cancelled: stopping a `fromPromise` actor doesn't kill a half-started process. Async resource cleanup remains our code | Doesn't decide the state machine for us. We still model states |
+| Cost | Nothing new to learn | A moderate dependency and concepts. Fits the "state machine" half well | A large dependency and a new programming style (generators, the `Effect` type). It spreads beyond the supervisor if we let it |
+| Testing | Pure function, fast | Model-based tests, simulated clock | `TestClock`, deterministic interruption |
+
+No library makes these bugs go away by itself. XState removes most of the *state bookkeeping* (`starting`, `switching`, flags). Effect removes most of the *resource bookkeeping*, the part that actually leaked: who must terminate a process when an operation is interrupted. The hand-rolled version makes both explicit but provides neither.
+
+## Consequences
+
+- One serialized place to reason about every ordering. New interactions get a transition, not a new guard.
+- Races become unit tests: a list of messages and the expected effects.
+- Strict and pragmatic don't differ in external behaviour. Strict means more upfront structure (an effect type and an interpreter) in exchange for testability.
+- Messages add a little indirection compared with direct `await` calls, so debugging means reading message logs. A log of `msg → effects` per transition (to stderr) compensates.
+- `upstream.ts` (spawn, process tree, termination) is unchanged. It becomes the effect implementation.
