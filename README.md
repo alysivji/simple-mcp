@@ -2,7 +2,7 @@
 
 Configure MCP servers once, use them from different agents, and switch their configuration without restarting the agent.
 
-**Status:** design stage. The examples below describe the intended experience, not commands that are available today.
+**Status:** proof of concept. `serve`, `profiles`, `status`, and `switch` work for one logical server per `serve` process; see [Try it](#try-it).
 
 ## Why?
 
@@ -39,6 +39,25 @@ simple-mcp tui
 The client points at a stable MCP endpoint. The runtime manages the connection to the selected upstream server instance. A switch changes the backend, not the client's configuration. Browser state such as open tabs and page handles does not transfer automatically.
 
 Longer term, a team could share approved server definitions in a Git repository, and developers could import them into their local runtime rather than manually configuring each agent.
+
+## Try it
+
+Switch Chrome DevTools MCP between a headless browser and your own Chrome without restarting the agent. First enable remote debugging in your Chrome at `chrome://inspect/#remote-debugging` (Chrome 144+).
+
+```sh
+npm ci && npm run build && npm link   # puts `simple-mcp` on your PATH
+
+# Register it with your agent (Claude Code shown), one stable endpoint:
+claude mcp add chrome -- simple-mcp serve chrome --config "$PWD/examples/chrome.json"
+
+# Then, from another terminal, while the agent is running:
+simple-mcp profiles chrome --config examples/chrome.json
+simple-mcp status chrome
+simple-mcp switch chrome my-chrome
+simple-mcp switch chrome headless
+```
+
+A switch starts the new upstream first and swaps only if it initializes. Calls already in progress finish on the old one. Tab and page state does not carry over.
 
 ## Goals
 

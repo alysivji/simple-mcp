@@ -17,12 +17,12 @@ See [ADR 002](decisions/002-bootstrap-tooling.md) for the tooling choices. Licen
 
 ### 0.2 — Bounded protocol and switching spike
 
-This is the highest-risk work. Build the smallest proof of behavior, not a generic platform.
+This is the highest-risk work. Build the smallest proof of behavior, not a generic platform. Progress: [spike notes](spike-0.2.md).
 
-- [ ] Create a deterministic fixture MCP server that exposes a tool returning its configured profile identifier. Run it as a child process using the official SDK.
-- [ ] Implement a minimal MCP-to-MCP proxy with a stable client-facing identity. Connect a test client, enumerate tools and invoke the fixture.
-- [ ] Switch the same logical server from profile A to profile B without restarting or reconnecting the downstream agent/client. Verify the same tool invokes B.
-- [ ] Trigger failed initialization and verify the old target remains usable; exercise a call in flight during a switch. Verify upstream process cleanup.
+- [x] Create a deterministic fixture MCP server that exposes a tool returning its configured profile identifier. Run it as a child process using the official SDK.
+- [x] Implement a minimal MCP-to-MCP proxy with a stable client-facing identity. Connect a test client, enumerate tools and invoke the fixture.
+- [x] Switch the same logical server from profile A to profile B without restarting or reconnecting the downstream agent/client. Verify the same tool invokes B.
+- [x] Trigger failed initialization and verify the old target remains usable; exercise a call in flight during a switch. Verify upstream process cleanup.
 - [ ] Inspect actual Claude Code and Codex behavior: stable tool identity, inventory refresh when tool sets differ, changes at turn boundaries, cancellation, and any client-specific limitations. Record tested client/SDK versions and protocol revisions.
 - [ ] Try the real Chrome DevTools MCP server with headless and desktop browser configurations; remotely connected browser if available. Verify the user can keep the same agent conversation and select the next browser without assuming tab or session state transfers. Do not require a live browser for normal CI.
 - [ ] Try a minimal Vercel TUI list and profile selector (no runtime duplication).

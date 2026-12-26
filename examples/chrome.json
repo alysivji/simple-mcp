@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "servers": {
+    "chrome": {
+      "default": "headless",
+      "profiles": {
+        "headless": {
+          "description": "Throwaway headless Chrome",
+          "command": "npx",
+          "args": [
+            "-y",
+            "chrome-devtools-mcp@1.17.0",
+            "--headless",
+            "--isolated",
+            "--no-usage-statistics"
+          ]
+        },
+        "my-chrome": {
+          "description": "Your running Chrome (enable chrome://inspect/#remote-debugging first)",
+          "command": "npx",
+          "args": ["-y", "chrome-devtools-mcp@1.17.0", "--autoConnect", "--no-usage-statistics"]
+        }
+      }
+    }
+  }
+}
