@@ -26,8 +26,8 @@ export const main = defineCommand({
       meta: { description: "Run a logical MCP server over stdio (point your agent at this)" },
       args: { ...serverArg, ...configArg },
       async run({ args }) {
-        const { serve } = await import("../runtime/serve.js");
-        await serve(args.server, args.config);
+        const { serveServer } = await import("../runtime/serve.js");
+        await serveServer(args.server, args.config);
       },
     }),
     profiles: defineCommand({
@@ -63,11 +63,14 @@ export const main = defineCommand({
 });
 
 async function control(
-  server: string,
+  server: string | undefined,
   req: import("../runtime/control.js").ControlRequest,
+  sessionId?: string,
 ): Promise<void> {
-  const { sendControl } = await import("../runtime/control.js");
-  const res = await sendControl(server, req);
+  const { resolveSession } = await import("../runtime/sessions.js");
+  const { sendControlToSocket } = await import("../runtime/control.js");
+  const session = await resolveSession({ sessionId, server });
+  const res = await sendControlToSocket(session.socketPath, req);
   if (!res.ok) {
     console.error(`error: ${res.error}`);
     process.exitCode = 1;
