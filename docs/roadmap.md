@@ -1,0 +1,93 @@
+# Roadmap
+
+Work through small PRs. This Markdown backlog is the planning source of truth for now; no separate GitHub issues are required. Do not treat estimates or the example commands as commitments to unimplemented interfaces.
+
+## P0 — Bootstrap and feasibility
+
+### 0.1 — Repository bootstrap
+
+- [ ] Set up a minimal TypeScript/Node project, strict compiler settings, pinned supported Node version, package manager lockfile, build/test/typecheck scripts, formatting/lint conventions, and a fast CI workflow.
+- [ ] Define the CLI entry point and smoke-test the package's executable locally.
+- [ ] Establish an uncomplicated source layout (config, runtime, proxy, CLI, TUI; create directories when needed).
+- [ ] Confirm license and npm namespace with the maintainer before publishing; no release is needed for the spike.
+
+**Done when:** a clean checkout can install reproducibly, typecheck, build, run tests, and execute a basic CLI command. No production logic or registry integration needed.
+
+### 0.2 — Bounded protocol and switching spike
+
+This is the highest-risk work. Build the smallest proof of behavior, not a generic platform.
+
+- [ ] Create a deterministic fixture MCP server that exposes a tool returning its configured profile identifier. Run it as a child process using the official SDK.
+- [ ] Implement a minimal MCP-to-MCP proxy with a stable client-facing identity. Connect a test client, enumerate tools and invoke the fixture.
+- [ ] Switch the same logical server from profile A to profile B without restarting or reconnecting the downstream agent/client. Verify the same tool invokes B.
+- [ ] Trigger failed initialization and verify the old target remains usable; exercise a call in flight during a switch. Verify upstream process cleanup.
+- [ ] Inspect actual Claude Code and Codex behavior: stable tool identity, inventory refresh when tool sets differ, changes at turn boundaries, cancellation, and any client-specific limitations. Record tested client/SDK versions and protocol revisions.
+- [ ] Try the real Chrome DevTools MCP server with headless and desktop browser configurations; remotely connected browser if available. Verify the user can keep the same agent conversation and select the next browser without assuming tab or session state transfers. Do not require a live browser for normal CI.
+- [ ] Try a minimal Vercel TUI list and profile selector (no runtime duplication).
+- [ ] Time-box scriptc feasibility: independently check TUI, CLI, SDK, and subprocess/IPC dependencies; record supported/unsupported components, package size, and startup/idle measurements if easily obtainable.
+
+**Done when:** automated fixture demonstrates successful switching, failed-switch recovery, and stable client identity; observed behavior against real clients and the browser is recorded, or blockers are explicitly documented. Decide transport and lifecycle contracts from the evidence before proceeding.
+
+## P1 — v0.1: minimal usable runtime
+
+### 1.1 — Config and profile model
+
+- [ ] Define a versioned Zod schema for named logical servers, profiles, stdio commands/argument arrays, remote connection definitions, and defaults.
+- [ ] Specify durable defaults vs local selected-profile overrides and validation errors.
+- [ ] Add env/credential references, safe redaction, file permissions and atomic config updates; don't build a secrets vault.
+- [ ] Test malformed inputs, unknown server/profile, missing inputs, missing executables, and profile independence.
+
+### 1.2 — Runtime and management
+
+- [ ] Implement lifecycle/route-switch state, per-server serialized changes, call pinning and bounded cleanup based on spike results.
+- [ ] Provide multiple logical servers with independent profile choices. Avoid tool-name collisions; preserve logical identity.
+- [ ] Support the necessary stdio/HTTP upstream transports; scope client-facing transport support to verified needs.
+- [ ] Define the local management interface for list, profiles, status, switch, and shutdown. Keep it private to the workspace.
+- [ ] Keep upstream sessions and resources isolated; clearly document whether multiple clients share an upstream or have separate connections.
+- [ ] Handle SIGINT/SIGTERM and process/connection failures without orphaning owned subprocesses.
+- [ ] Only advertise protocol capabilities we implement and validate. Do not silently change in-flight targets.
+
+### 1.3 — CLI and dogfooding
+
+- [ ] Wire Citty commands for serve, list, profiles, switch, status and doctor; include useful errors and machine-readable status/output.
+- [ ] Document configuration for Claude Code and Codex using one stable MCP endpoint per logical server.
+- [ ] Dogfood headless/local/remote Chrome profiles on a developer machine and a disposable isolated workspace.
+- [ ] Verify a harness can provision and operate the runtime programmatically via CLI without knowing its internal architecture.
+- [ ] Record startup, idle memory, and dependency/install footprint; use observations to prioritize improvements.
+
+**Release criterion:** a developer can configure Chrome once in an MCP client, choose headless or desktop/remote launch settings from the CLI, and continue the same conversation with predictable behavior. An automation can do the same non-interactively. No TUI or shared registry is required for this release.
+
+## P2 — v0.2: usable interactive experience
+
+- [ ] Add Vercel TUI with logical server list, profile list, active selection, observed status, and explicit switch actions.
+- [ ] Add simple create/edit profile forms and connection error/diagnostic views; redact secrets.
+- [ ] Use tui/prompt for small interactive flows where needed.
+- [ ] Keep CLI and TUI operations consistent, lazy-load UI dependencies; add headless UI tests.
+- [ ] Document keyboard shortcuts and usage, verify terminal resize behavior, and ensure non-TTY commands do not require prompts.
+
+**Done when:** a developer can switch and configure profiles without editing files manually, and the same operations remain scriptable.
+
+## P3 — v0.3: sharing and easy distribution
+
+- [ ] Add configuration import/export with a reviewable preview and explicit trust gate before executing imported launch commands.
+- [ ] Investigate reuse/import of the MCP Registry's server.json metadata, including descriptions, typed argument/env requirements, choices and secrets.
+- [ ] Add reusable documented server templates and locally supplied parameter values; avoid maintaining a giant server catalog.
+- [ ] Support explicit Git-based team config import pinned to a tag or commit; no credentials in shared repo configs.
+- [ ] Provide guided setup for selected agent clients. Show a diff and preserve unrelated client settings; support dry run and idempotent updates.
+- [ ] Publish an owned npm package with an npx-friendly entry point, or document a direct installation path. Verify a packed install on a fresh supported environment; confirm package name and license before publishing.
+- [ ] If feasible, add native release artifacts without introducing duplicate implementations; do not block npm distribution.
+
+**Done when:** a new developer can adopt an approved shared config, supply their own credentials, and connect an agent using minimal setup.
+
+## Later / not committed
+
+- Repository-scoped definitions and user/org/repo/runtime overrides with a clear trust and precedence model.
+- More upstream auth/transport/protocol capabilities as real use cases require them.
+- Automatic server discovery and progressive tool discovery when the number of tools justifies it.
+- Additional agent-client adapters and native distribution targets.
+- Improved health, reconnect, observability and diagnostics; no forced body capture.
+- Workspace-level user approval/authorization enhancements as needed.
+
+## Explicitly defer
+
+Public marketplaces, a hosted SaaS control plane, database-backed configuration, distributed routing, container orchestration, full agent management, and wholesale rewrites. This project is meant to be a small utility that works for us, not an attempt to replace every other MCP gateway.
