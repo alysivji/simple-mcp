@@ -1,0 +1,63 @@
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { z } from "zod";
+
+export const ProfileSchema = z.object({
+  command: z.string().min(1),
+  args: z.array(z.string()).default([]),
+  env: z.record(z.string(), z.string()).optional(),
+  description: z.string().optional(),
+});
+
+export const ServerSchema = z
+  .object({
+    default: z.string().min(1),
+    profiles: z.record(z.string(), ProfileSchema),
+  })
+  .refine((s) => s.default in s.profiles, {
+    message: "default must name one of the profiles",
+    path: ["default"],
+  });
+
+export const ConfigSchema = z.object({
+  version: z.literal(1),
+  servers: z.record(z.string(), ServerSchema),
+});
+
+export type Profile = z.infer<typeof ProfileSchema>;
+export type ServerConfig = z.infer<typeof ServerSchema>;
+export type Config = z.infer<typeof ConfigSchema>;
+
+/** Explicit path, then $SIMPLE_MCP_CONFIG, then ./simple-mcp.json. */
+export function resolveConfigPath(explicit?: string): string {
+  return resolve(explicit ?? process.env.SIMPLE_MCP_CONFIG ?? "simple-mcp.json");
+}
+
+export async function loadConfig(path: string): Promise<Config> {
+  let raw: string;
+  try {
+    raw = await readFile(path, "utf8");
+  } catch {
+    throw new Error(`Config file not found: ${path}`);
+  }
+  const result = ConfigSchema.safeParse(JSON.parse(raw));
+  if (!result.success) {
+    throw new Error(`Invalid config ${path}:\n${z.prettifyError(result.error)}`);
+  }
+  return result.data;
+}
+
+export function getServer(config: Config, name: string): ServerConfig {
+  const server = config.servers[name];
+  if (!server) {
+    const known = Object.keys(config.servers).join(", ") || "(none)";
+    throw new Error(`Unknown server "${name}". Known servers: ${known}`);
+  }
+  return server;
+}
+
+/** Directory for runtime sockets. Override with $SIMPLE_MCP_RUNTIME_DIR. */
+export function runtimeDir(): string {
+  return process.env.SIMPLE_MCP_RUNTIME_DIR ?? join(homedir(), ".simple-mcp", "run");
+}
