@@ -43,8 +43,12 @@ export async function serveServer(serverName: string, configPath?: string): Prom
 /** Gateway mode: one MCP server exposing search, describe, call, use_profile, status. */
 export async function serveGateway(configPath?: string): Promise<void> {
   const config = await loadConfig(resolveConfigPath(configPath));
-  const gateway = createGateway(config);
   const session = await registerSession({ mode: "gateway" });
+  const gateway = createGateway(config, {
+    onTrackedProcessesChange: (upstreams) => {
+      void session.updateTrackedUpstreams(upstreams);
+    },
+  });
 
   gateway.server.oninitialized = () => {
     const client = gateway.server.getClientVersion();

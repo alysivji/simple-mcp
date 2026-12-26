@@ -13,6 +13,7 @@ import {
   validateToolArguments,
 } from "../catalog/catalog.js";
 import type { Config } from "../config/config.js";
+import type { SessionTrackedUpstream } from "../runtime/sessions.js";
 import { version } from "../version.js";
 import { createServerSupervisor, type ServerSupervisor } from "./supervisor.js";
 
@@ -118,10 +119,27 @@ function errorText(message: string) {
   return { isError: true, content: [{ type: "text" as const, text: message }] };
 }
 
-export function createGateway(config: Config) {
+export type GatewayOptions = {
+  onTrackedProcessesChange?: (upstreams: Record<string, SessionTrackedUpstream>) => void;
+};
+
+export function createGateway(config: Config, opts?: GatewayOptions) {
+  const trackedUpstreams: Record<string, SessionTrackedUpstream> = {};
   const supervisors = new Map<string, ServerSupervisor>();
   for (const [name, srvConfig] of Object.entries(config.servers)) {
-    supervisors.set(name, createServerSupervisor(name, srvConfig));
+    supervisors.set(
+      name,
+      createServerSupervisor(name, srvConfig, {
+        onTrackedProcessesChange: (tracked) => {
+          if (tracked && tracked.processes.length > 0) {
+            trackedUpstreams[name] = tracked;
+          } else {
+            delete trackedUpstreams[name];
+          }
+          opts?.onTrackedProcessesChange?.({ ...trackedUpstreams });
+        },
+      }),
+    );
   }
 
   const indexing = new Set<string>();

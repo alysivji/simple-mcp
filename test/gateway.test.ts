@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -274,5 +274,98 @@ describe("gateway spike (0.3)", () => {
         { timeout: 5000 },
       )
       .toBe(1);
+  });
+
+  it("reaps tree-mode leftovers but never child-mode processes when pruning a SIGKILLed session", async () => {
+    const treeGcFile = join(dir, "tree-gc.pid");
+    const childGcFile = join(dir, "child-gc.pid");
+    const killConfigPath = join(dir, "kill-config.json");
+    await writeFile(
+      killConfigPath,
+      JSON.stringify({
+        version: 1,
+        servers: {
+          treeSrv: {
+            default: "a",
+            profiles: {
+              a: {
+                command: process.execPath,
+                args: [profileFixture, "TREE", `--spawn-grandchild=${treeGcFile}`],
+                processCleanup: "tree",
+              },
+            },
+          },
+          childSrv: {
+            default: "a",
+            profiles: {
+              a: {
+                command: process.execPath,
+                args: [profileFixture, "CHILD", `--spawn-grandchild=${childGcFile}`],
+                processCleanup: "child",
+              },
+            },
+          },
+        },
+      }),
+    );
+
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [bin, "serve", "--config", killConfigPath],
+      env,
+      stderr: "pipe",
+    });
+    const client = new Client({ name: "sigkill-agent", version: "1.0.0" });
+    await client.connect(transport);
+    const servePid = transport.pid;
+    expect(servePid).toBeGreaterThan(0);
+
+    const treeChildPid = Number(
+      (await callGateway(client, "call_tool", { name: "treeSrv.pid" })).text,
+    );
+    const childChildPid = Number(
+      (await callGateway(client, "call_tool", { name: "childSrv.pid" })).text,
+    );
+    const treeGcPid = Number((await readFile(treeGcFile, "utf8")).trim());
+    const childGcPid = Number((await readFile(childGcFile, "utf8")).trim());
+
+    const forceKill = (pid: number) => {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    };
+
+    try {
+      // Wait until the session record has persisted trackedUpstreams.
+      await expect
+        .poll(async () => {
+          const sessions = JSON.parse((await cli("sessions")).stdout) as {
+            trackedUpstreams?: Record<string, unknown>;
+          }[];
+          return Object.keys(sessions[0]?.trackedUpstreams ?? {}).length;
+        })
+        .toBe(2);
+
+      // Hard-kill serve.
+      if (servePid) process.kill(servePid, "SIGKILL");
+      await expect.poll(() => (servePid ? isPidAlive(servePid) : false)).toBe(false);
+
+      // Running `sessions` prunes the dead session and reaps tree-mode leftovers.
+      const remaining = JSON.parse((await cli("sessions")).stdout) as unknown[];
+      expect(remaining).toEqual([]);
+      expect(isPidAlive(treeChildPid)).toBe(false);
+      expect(isPidAlive(treeGcPid)).toBe(false);
+
+      // Child-mode processes must never be reaped by session pruning.
+      expect(isPidAlive(childGcPid)).toBe(true);
+    } finally {
+      await client.close().catch(() => {});
+      forceKill(treeChildPid);
+      forceKill(treeGcPid);
+      forceKill(childChildPid);
+      forceKill(childGcPid);
+    }
   });
 });

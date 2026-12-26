@@ -1,7 +1,13 @@
 import { randomBytes } from "node:crypto";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { runtimeDir } from "../config/config.js";
+import { type ProcessCleanup, runtimeDir } from "../config/config.js";
+import { reapTrackedProcesses, type TrackedProcess } from "../proxy/upstream.js";
+
+export type SessionTrackedUpstream = {
+  processCleanup: ProcessCleanup;
+  processes: TrackedProcess[];
+};
 
 export type SessionRecord = {
   id: string;
@@ -13,11 +19,13 @@ export type SessionRecord = {
   clientVersion?: string;
   startedAt: string;
   socketPath: string;
+  trackedUpstreams?: Record<string, SessionTrackedUpstream>;
 };
 
 export type RegisteredSession = {
   record: SessionRecord;
   updateClient: (name?: string, version?: string) => Promise<void>;
+  updateTrackedUpstreams: (upstreams: Record<string, SessionTrackedUpstream>) => Promise<void>;
   cleanup: () => Promise<void>;
 };
 
@@ -45,6 +53,8 @@ export async function registerSession(opts: {
 }): Promise<RegisteredSession> {
   const dir = runtimeDir();
   await mkdir(dir, { recursive: true, mode: 0o700 });
+  // Prune any dead sessions and reap their leftover tree-mode processes on startup.
+  await listSessions().catch(() => {});
 
   const id = randomBytes(3).toString("hex");
   const record: SessionRecord = {
@@ -68,6 +78,14 @@ export async function registerSession(opts: {
       if (version) record.clientVersion = version;
       await save().catch(() => {});
     },
+    updateTrackedUpstreams: async (upstreams: Record<string, SessionTrackedUpstream>) => {
+      if (Object.keys(upstreams).length > 0) {
+        record.trackedUpstreams = upstreams;
+      } else {
+        delete record.trackedUpstreams;
+      }
+      await save().catch(() => {});
+    },
     cleanup: async () => {
       await rm(metaPath, { force: true }).catch(() => {});
       await rm(record.socketPath, { force: true }).catch(() => {});
@@ -75,7 +93,7 @@ export async function registerSession(opts: {
   };
 }
 
-/** List all live sessions, pruning entries whose PID is no longer running. */
+/** List all live sessions, pruning dead sessions and reaping their tree-mode processes. */
 export async function listSessions(): Promise<SessionRecord[]> {
   const dir = runtimeDir();
   let entries: string[];
@@ -93,6 +111,13 @@ export async function listSessions(): Promise<SessionRecord[]> {
     try {
       const record = JSON.parse(await readFile(fullPath, "utf8")) as SessionRecord;
       if (!isPidAlive(record.pid)) {
+        if (record.trackedUpstreams) {
+          for (const entry of Object.values(record.trackedUpstreams)) {
+            if (entry.processCleanup === "tree" && entry.processes.length > 0) {
+              await reapTrackedProcesses(entry.processes).catch(() => {});
+            }
+          }
+        }
         await rm(fullPath, { force: true }).catch(() => {});
         if (record.socketPath) await rm(record.socketPath, { force: true }).catch(() => {});
         continue;

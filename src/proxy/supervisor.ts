@@ -1,10 +1,11 @@
 import { writeCachedTools } from "../catalog/catalog.js";
-import type { Profile, ServerConfig } from "../config/config.js";
+import type { ProcessCleanup, Profile, ServerConfig } from "../config/config.js";
 import {
   closeWhenIdle,
   connectUpstream,
   DEFAULT_SHUTDOWN_GRACE_MS,
   refreshTrackedProcesses,
+  type TrackedProcess,
   terminateUpstream,
   type Upstream,
 } from "./upstream.js";
@@ -24,6 +25,9 @@ export type ServerStatus = {
 export type SupervisorOptions = {
   now?: () => number;
   shutdownGraceMs?: number;
+  onTrackedProcessesChange?: (
+    tracked: { processCleanup: ProcessCleanup; processes: TrackedProcess[] } | null,
+  ) => void;
 };
 
 const DEFAULT_START_TIMEOUT_MS = 30_000;
@@ -89,6 +93,18 @@ export function createServerSupervisor(
     idleTimer.unref();
   }
 
+  function notifyTracked(upstream: Upstream | null) {
+    if (!opts?.onTrackedProcessesChange) return;
+    if (!upstream || upstream.closed) {
+      opts.onTrackedProcessesChange(null);
+      return;
+    }
+    const processes: TrackedProcess[] = [...upstream.trackedProcesses.entries()].map(
+      ([pid, startTime]) => ({ pid, startTime }),
+    );
+    opts.onTrackedProcessesChange({ processCleanup: upstream.processCleanup, processes });
+  }
+
   async function stopCurrentIdle(): Promise<void> {
     if (!current || current.inFlight > 0 || closed) return;
     const target = current;
@@ -96,6 +112,7 @@ export function createServerSupervisor(
     state = "stopping";
     log(`stopping idle ${serverName} (${target.profile})`);
     const p = terminateUpstream(target).finally(() => {
+      notifyTracked(null);
       stoppingPromise = null;
       if (!current && !starting && state === "stopping") {
         state = "stopped";
@@ -148,7 +165,11 @@ export function createServerSupervisor(
       }
 
       // Ensure no orphaned grandchildren remain after a crash (tree mode only).
-      void terminateUpstream(upstream).catch(() => {});
+      void terminateUpstream(upstream)
+        .catch(() => {})
+        .finally(() => {
+          if (!current) notifyTracked(null);
+        });
     };
   }
 
@@ -194,6 +215,7 @@ export function createServerSupervisor(
       current = upstream;
       state = "ready";
       starting = null;
+      notifyTracked(upstream);
       scheduleIdleTimer();
       return upstream;
     })().catch((err) => {
@@ -231,6 +253,7 @@ export function createServerSupervisor(
       clearFailure();
       if (upstream.processCleanup === "tree" && !upstream.closed) {
         await refreshTrackedProcesses(upstream);
+        if (upstream === current) notifyTracked(upstream);
       }
       return result;
     } finally {
@@ -276,6 +299,7 @@ export function createServerSupervisor(
       current = next;
       clearFailure();
       state = "ready";
+      notifyTracked(next);
       scheduleIdleTimer();
       log(`switched ${serverName}: ${from} -> ${profileName}`);
       if (previous) await closeWhenIdle(previous);
@@ -331,6 +355,7 @@ export function createServerSupervisor(
     if (active) {
       await terminateUpstream(active);
     }
+    notifyTracked(null);
     state = "stopped";
   }
 
