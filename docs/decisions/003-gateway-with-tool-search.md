@@ -46,7 +46,7 @@ Per upstream: `stopped → starting → ready → (idle timeout) → stopping �
 - Optional per-server `idleTimeout` stops idle upstreams; the next call cold-starts them.
 - Crash detection clears dead upstreams and fails in-flight calls immediately; restart happens on the next call with exponential backoff (0.5s → 30s, fail-fast during backoff, reset on a successful call).
 - Profile switch keeps the 0.2 semantics: start new, swap, retire the old one once its in-flight calls drain.
-- Bounded process-tree shutdown (close → SIGTERM → SIGKILL) kills all children and grandchildren on exit.
+- Bounded process-tree shutdown (close → SIGTERM → SIGKILL after configurable `shutdownGraceMs`, default 500ms) with per-profile `processCleanup` (`"tree"` default, or `"child"` for profiles attaching to a user-owned process such as `--autoConnect` Chrome). Tracked PIDs are stored with their start time (`ps -o lstart=`) and verified before signaling to guard against PID reuse; `tree` mode refreshes tracked descendants at ready time and after each tool call, and persists them to the session record so dead sessions pruned by `sessions` or `serve` reap leftover `tree`-mode processes (never `child`-mode).
 - `"start": "eager"` is opt-in per server.
 
 ### Search works from a cached catalog

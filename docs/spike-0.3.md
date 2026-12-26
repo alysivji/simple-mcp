@@ -33,11 +33,16 @@ Size is `Buffer.byteLength(JSON.stringify(tools)) + Buffer.byteLength(instructio
 Tested on macOS (Node v24.16.0, `@modelcontextprotocol/sdk` 1.32.3) using `test/fixtures/profile-server.ts --spawn-grandchild=<pidFile>` (simulating `npx` → node → Chrome):
 
 - **Before fix (`StdioClientTransport.close()` alone):** `StdioClientTransport` spawns without `detached: true` (child stays in parent's process group) and `close()` only ends stdin and signals the direct child PID. Result: child exited (`childAlive: false`), **grandchild remained orphaned (`gcAlive: true`)**.
-- **After fix (`terminateProcessTree` in `src/proxy/upstream.ts`):** snapshots descendant PIDs via POSIX `ps -eo pid=,ppid=` before closing the client (preventing reparenting-to-PID-1 races), then runs bounded shutdown (client close → `SIGTERM` → `SIGKILL` after grace period). Result: both child and grandchild exited (`childAlive: false, gcAlive: false`), with zero new dependencies and `StdioClientTransport` retaining spawn ownership.
+- **After fix (`terminateProcessTree` in `src/proxy/upstream.ts`):** snapshots descendant PIDs via POSIX `ps -eo pid=,ppid=,lstart=` before closing the client (preventing reparenting-to-PID-1 races), verifies each PID's recorded `lstart` start time before signaling (guarding against PID reuse), and runs bounded shutdown (client close → `SIGTERM` → `SIGKILL` after configurable `shutdownGraceMs`, default 500ms; 3000ms for `headless` Chrome). Result: both child and grandchild exited (`childAlive: false, gcAlive: false`), with zero new dependencies and `StdioClientTransport` retaining spawn ownership.
+- **Cleanup policy (`processCleanup: "tree" | "child"`):** defaults to `"tree"` (tracks descendants at ready time and after each completed tool call so crashes also clean up reparented grandchildren). Profiles attaching to a user-owned process (such as `my-chrome` with `--autoConnect`) set `"processCleanup": "child"`, which only closes and signals the direct child PID and never signals descendants.
+- **Hard-kill (`SIGKILL`) of `serve`:**
+  - **Fixture (`profile-server.ts --spawn-grandchild`):** `SIGKILL`ing `serve` left both the upstream child and its grandchild alive after 600ms (`serveAlive: false, childAlive: true, gcAlive: true`).
+  - **Real headless Chrome (`chrome-devtools-mcp@1.17.0 --headless --isolated`, cached locally):** before `SIGKILL`, 8 descendant processes were running (`npm exec`, `chrome-devtools-mcp`, `Google Chrome`, and 5 `Google Chrome Helper` processes); 2s after `SIGKILL` of `serve`, all 8 had exited on their own (`0` still alive).
+  - **Dead-session reaping:** because upstreams that do not exit on stdin EOF leave orphans on `SIGKILL`, `serve` persists each upstream's `processCleanup` mode and tracked `{ pid, startTime }` entries in its session record. When `simple-mcp sessions` or a new `serve` prunes a dead session, it reaps leftover `tree`-mode processes using the same PID + start-time check and never reaps `child`-mode processes.
 
 ## Automated verification
 
-`npm run check` (Biome lint, `tsc --noEmit`, `tsc` build, Vitest — 20 tests across 4 suites) passes without network, browser, or `npx` downloads. `test/gateway.test.ts` and `test/supervisor.test.ts` cover:
+`npm run check` (Biome lint, `tsc --noEmit`, `tsc` build, Vitest — 25 tests across 4 suites) passes without network, browser, or `npx` downloads. `test/gateway.test.ts` and `test/supervisor.test.ts` cover:
 - `search_tools` / `describe_tool` do not spawn upstreams
 - first-run background catalog indexing without blocking handshake
 - lazy start with concurrent first calls sharing one upstream PID
@@ -49,7 +54,8 @@ Tested on macOS (Node v24.16.0, `@modelcontextprotocol/sdk` 1.32.3) using `test/
 - `startTimeout` killing a hanging upstream
 - concurrent calls during a restart sharing one start, and profile switch during a restart
 - `idleTimeout` stopping an idle upstream followed by cold start
-- stubborn child ignoring `SIGTERM` killed by `SIGKILL`, and no orphaned grandchildren or stale session records after exit
+- stubborn child ignoring `SIGTERM` killed by `SIGKILL`, longer per-profile `shutdownGraceMs` honored, and no orphaned grandchildren or stale session records after exit
+- crash cleanup in `tree` mode vs leaving grandchildren untouched on close/crash in `child` mode, PID start-time mismatch guard against PID reuse, and dead-session reaping after `SIGKILL` of `serve` (reaping `tree` mode only, never `child` mode)
 
 ## Not yet observed (human checklist: Claude Code & Codex)
 
