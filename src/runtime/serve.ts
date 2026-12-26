@@ -73,6 +73,7 @@ export async function serveGateway(configPath?: string): Promise<void> {
   process.stdin.on("close", stop);
 
   await gateway.connect(new StdioServerTransport());
+  gateway.startBackgroundIndexing();
   const names = Object.keys(config.servers).join(", ") || "(none)";
   process.stderr.write(`[simple-mcp] serving gateway (${names}) [session ${session.record.id}]\n`);
 }

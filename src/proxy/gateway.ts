@@ -6,6 +6,7 @@ import {
   type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import {
+  indexProfile,
   readCachedTools,
   type SearchCandidate,
   searchCatalog,
@@ -123,10 +124,13 @@ export function createGateway(config: Config) {
     supervisors.set(name, createServerSupervisor(name, srvConfig));
   }
 
+  const indexing = new Set<string>();
+  let closed = false;
+
   const instructions = buildInstructions(config);
   const server = new Server(
     { name: "simple-mcp", version },
-    { capabilities: { tools: { listChanged: true } }, instructions },
+    { capabilities: { tools: {} }, instructions },
   );
 
   function getSupervisor(name: string): ServerSupervisor {
@@ -152,12 +156,18 @@ export function createGateway(config: Config) {
           const query = typeof args.query === "string" ? args.query : "";
           const candidates: SearchCandidate[] = [];
           const uncached: string[] = [];
+          const stillIndexing: string[] = [];
 
           for (const [srvName, sup] of supervisors) {
             const { name: profName, profile } = sup.getActiveProfile();
+            const key = `${srvName}:${profName}`;
             const tools = await readCachedTools(profile);
             if (!tools) {
-              uncached.push(`${srvName}:${profName}`);
+              if (indexing.has(key)) {
+                stillIndexing.push(key);
+              } else {
+                uncached.push(key);
+              }
               continue;
             }
             const usage = [sup.config.usage, profile.usage].filter(Boolean).join(" ") || undefined;
@@ -175,6 +185,12 @@ export function createGateway(config: Config) {
           const results = searchCatalog(candidates, query);
           return jsonText({
             results,
+            ...(stillIndexing.length > 0
+              ? {
+                  indexing: stillIndexing,
+                  note: `Catalog is still being indexed for: ${stillIndexing.join(", ")}. Retry search_tools shortly.`,
+                }
+              : {}),
             ...(uncached.length > 0 ? { uncached } : {}),
           });
         }
@@ -186,9 +202,13 @@ export function createGateway(config: Config) {
           const { name: profName, profile } = sup.getActiveProfile();
           const tools = await readCachedTools(profile);
           if (!tools) {
-            return errorText(
-              `No cached tool catalog for ${serverName}:${profName}. Run "simple-mcp index" first.`,
-            );
+            const key = `${serverName}:${profName}`;
+            if (indexing.has(key)) {
+              return errorText(
+                `Tool catalog for ${key} is still being indexed. Retry describe_tool shortly.`,
+              );
+            }
+            return errorText(`No cached tool catalog for ${key}. Run "simple-mcp index" first.`);
           }
           const tool = tools.find((t) => t.name === toolName);
           if (!tool) {
@@ -237,7 +257,6 @@ export function createGateway(config: Config) {
           const profileName = typeof args.profile === "string" ? args.profile : "";
           const sup = getSupervisor(serverName);
           const result = await sup.switchProfile(profileName, { fromAgent: true });
-          await server.sendToolListChanged().catch(() => {});
           return jsonText(result);
         }
 
@@ -266,18 +285,55 @@ export function createGateway(config: Config) {
 
   async function switchProfile(serverName: string, profileName: string) {
     const sup = getSupervisor(serverName);
-    const result = await sup.switchProfile(profileName, { fromAgent: false });
-    await server.sendToolListChanged().catch(() => {});
-    return result;
+    return sup.switchProfile(profileName, { fromAgent: false });
+  }
+
+  /** Index any uncached server/profile in the background without blocking startup. */
+  function startBackgroundIndexing(): void {
+    const targets: {
+      key: string;
+      serverName: string;
+      profileName: string;
+      profile: Config["servers"][string]["profiles"][string];
+    }[] = [];
+    for (const [serverName, srvConfig] of Object.entries(config.servers)) {
+      for (const [profileName, profile] of Object.entries(srvConfig.profiles)) {
+        const key = `${serverName}:${profileName}`;
+        indexing.add(key);
+        targets.push({ key, serverName, profileName, profile });
+      }
+    }
+
+    void (async () => {
+      for (const { key, profileName, profile } of targets) {
+        if (closed) {
+          indexing.delete(key);
+          continue;
+        }
+        try {
+          const cached = await readCachedTools(profile);
+          if (!cached && !closed) {
+            await indexProfile(profileName, profile);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          process.stderr.write(`[simple-mcp] background index failed for ${key}: ${msg}\n`);
+        } finally {
+          indexing.delete(key);
+        }
+      }
+    })();
   }
 
   return {
     server,
     instructions,
     connect: (transport: Transport) => server.connect(transport),
+    startBackgroundIndexing,
     status,
     switchProfile,
     close: async () => {
+      closed = true;
       await server.close().catch(() => {});
       await Promise.all([...supervisors.values()].map((s) => s.close()));
     },
