@@ -61,7 +61,8 @@ flowchart LR
 | `src/config/config.ts` | Zod schema for config (`version: 1`, servers and profiles), config path resolution, runtime and cache directories. |
 | `src/catalog/catalog.ts` | Per-profile tool cache, keyed by a hash of `{command, args, env}`. Keyword search. Minimal argument validation (required fields, basic types, enums). |
 | `src/proxy/gateway.ts` | The 5 gateway tools, generated `instructions`, `server.tool` namespacing. |
-| `src/proxy/supervisor.ts` | Per-server lifecycle: lazy start, crash detection, backoff, timeouts, profile switch, status. |
+| `src/proxy/supervisor-core.ts` | The supervisor actor's brain ([ADR 004](decisions/004-actor-supervisor.md)): a pure `step(state, msg) → [state, effects]` that owns every lifecycle rule (lazy start, backoff, switch, idle stop, close). No I/O. |
+| `src/proxy/supervisor.ts` | The actor's runtime, built on Effect: a mailbox read one message at a time, with effects run as fibers. Each upstream is acquired in its own scope, so closing always terminates its process tree. |
 | `src/proxy/upstream.ts` | Starting an upstream through the SDK's `StdioClientTransport`; process-tree tracking and bounded termination. |
 | `src/proxy/proxy.ts` | The 0.2 single-server proxy (`serve <server>`), kept for comparison. |
 | `src/runtime/serve.ts` | Wires everything together. Background indexing on first run. Signal handling. |
@@ -118,6 +119,8 @@ stateDiagram-v2
 ```
 
 - **Concurrent first calls share one start.** There's never a duplicate spawn.
+- **A new start waits for an older copy of the same profile to finish terminating** (Chrome profile directories, ports and lock files can't be shared). Different profiles overlap freely during a switch.
+- **`close()` wins every race.** An upstream still starting when the supervisor closes is terminated as soon as its start completes, and switches after close are rejected.
 - **During backoff, calls fail fast** with `"<server> is restarting, retry in Ns"`. The backoff resets after a successful call.
 - **On a crash, in-flight calls fail immediately** instead of hanging, and the tracked descendants (for example a headless Chrome) are reaped.
 - **`status` shows the reason**, for example `failed: exited unexpectedly (2 restarts)`.
@@ -172,7 +175,7 @@ sequenceDiagram
 
     H->>C: simple-mcp switch chrome my-chrome --session 7f3a
     C->>S: switchProfile("my-chrome")
-    Note over S: switches are serialized per server
+    Note over S: one mailbox per server: switches, calls, crashes and close are handled one at a time
     alt server is running
         S->>New: spawn + initialize
         alt start fails

@@ -19,8 +19,6 @@ function makeProfile(profileId: string, ...flags: string[]): ServerConfig["profi
 }
 
 // Races between concurrent supervisor operations. See ADR 004.
-// Both are known bugs in the current supervisor and are marked `it.fails`;
-// flip them to `it` when the actor-based supervisor lands.
 describe("supervisor races", () => {
   let dir: string;
   const leaked: number[] = [];
@@ -39,7 +37,7 @@ describe("supervisor races", () => {
     await rm(dir, { recursive: true, force: true });
   });
 
-  it.fails("close() during an in-progress switch does not leak the new upstream", async () => {
+  it("close() during an in-progress switch does not leak the new upstream", async () => {
     const gcFile = join(dir, "b-grandchild.pid");
     const sup = createServerSupervisor(
       "fx",
@@ -64,7 +62,7 @@ describe("supervisor races", () => {
     await expect.poll(() => isPidAlive(gcPid), { timeout: 2000 }).toBe(false);
   });
 
-  it.fails("a switch requested right after close() is rejected", async () => {
+  it("a switch requested right after close() is rejected", async () => {
     const sup = createServerSupervisor("fx", {
       default: "a",
       profiles: { a: makeProfile("A"), b: makeProfile("B") },

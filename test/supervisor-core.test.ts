@@ -73,6 +73,7 @@ describe("supervisor core", () => {
     expect(main(a.send({ type: "call", id: "c2" }))).toEqual([
       { type: "reject", id: "c2", error: "fx is restarting, retry in 1s" },
     ]);
+    a.send({ type: "terminated", gen: 1 }); // crashed tree reaped
     a.advance(500);
     expect(main(a.send({ type: "call", id: "c3" }))).toEqual([
       { type: "spawn", gen: 2, profile: "a" },
@@ -162,8 +163,37 @@ describe("supervisor core", () => {
     );
     expect(fx).toContainEqual({ type: "setIdleTimer", gen: 1, ms: 1000 });
     expect(main(a.send({ type: "idleTimeout", gen: 1 }))).toEqual([{ type: "terminate", gen: 1 }]);
+    a.send({ type: "terminated", gen: 1 });
     expect(main(a.send({ type: "call", id: "c2" }))).toEqual([
       { type: "spawn", gen: 2, profile: "a" },
+    ]);
+  });
+
+  it("waits for an old copy of the same profile to exit before starting a new one", () => {
+    const a = actor({ ...config, idleTimeoutMs: 1000 });
+    a.send(
+      { type: "call", id: "c1" },
+      { type: "started", gen: 1 },
+      { type: "callDone", gen: 1, id: "c1", ok: true },
+    );
+    a.send({ type: "idleTimeout", gen: 1 }); // gen 1 is terminating
+    expect(main(a.send({ type: "call", id: "c2" }))).toEqual([]); // held
+    expect(serverState(a.state)).toBe("starting");
+    expect(main(a.send({ type: "terminated", gen: 1 }))).toEqual([
+      { type: "spawn", gen: 2, profile: "a" },
+    ]);
+  });
+
+  it("does not hold a start for a different profile that is still terminating", () => {
+    const a = actor({ ...config, idleTimeoutMs: 1000 });
+    a.send(
+      { type: "call", id: "c1" },
+      { type: "started", gen: 1 },
+      { type: "callDone", gen: 1, id: "c1", ok: true },
+    );
+    a.send({ type: "idleTimeout", gen: 1 }, { type: "switch", id: "s1", profile: "b" });
+    expect(main(a.send({ type: "call", id: "c2" }))).toEqual([
+      { type: "spawn", gen: 2, profile: "b" },
     ]);
   });
 

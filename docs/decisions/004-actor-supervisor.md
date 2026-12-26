@@ -1,6 +1,6 @@
 # ADR 004: Each server supervisor is an actor
 
-**Status:** proposed. Layer 1 (the pure core) is built in `src/proxy/supervisor-core.ts`. Layer 2 (the runtime) is next, with Effect as the leading candidate; see [Options](#options).
+**Status:** accepted and built. Layer 1 (pure core) is `src/proxy/supervisor-core.ts`. Layer 2 (runtime) uses Effect and is `src/proxy/supervisor.ts`. Both race tests pass against real processes.
 
 ## Context
 

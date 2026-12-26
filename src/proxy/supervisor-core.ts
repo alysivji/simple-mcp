@@ -39,6 +39,8 @@ export type UpstreamEntry = {
   profile: string;
   status: UpstreamStatus;
   inFlight: string[];
+  /** spawn is held until an older copy of the same profile finishes terminating */
+  spawnDeferred?: boolean;
 };
 
 export type PendingSwitch = { id: string; profile: string; fromAgent: boolean };
@@ -331,6 +333,14 @@ class Transition {
 
   private terminated(gen: number) {
     delete this.s.upstreams[gen];
+    for (const [g, up] of this.entries()) {
+      if (up.spawnDeferred && !this.terminatingCopyOf(up.profile)) {
+        delete up.spawnDeferred;
+        if (this.s.closed)
+          delete this.s.upstreams[g]; // never spawned, nothing to stop
+        else this.fx.push({ type: "spawn", gen: g, profile: up.profile });
+      }
+    }
     this.maybeFinishClose();
   }
 
@@ -350,9 +360,22 @@ class Transition {
 
   private spawn(profile: string): number {
     const gen = this.s.nextGen++;
-    this.s.upstreams[gen] = { profile, status: "starting", inFlight: [] };
-    this.fx.push({ type: "spawn", gen, profile });
+    // Two copies of one profile may fight over a resource (a Chrome profile
+    // directory, a port, a lock file), so wait for an older copy to exit.
+    // Different profiles overlap freely; that's how a switch works.
+    if (this.terminatingCopyOf(profile)) {
+      this.s.upstreams[gen] = { profile, status: "starting", inFlight: [], spawnDeferred: true };
+    } else {
+      this.s.upstreams[gen] = { profile, status: "starting", inFlight: [] };
+      this.fx.push({ type: "spawn", gen, profile });
+    }
     return gen;
+  }
+
+  private terminatingCopyOf(profile: string): boolean {
+    return Object.values(this.s.upstreams).some(
+      (u) => u.profile === profile && u.status === "terminating",
+    );
   }
 
   private forward(id: string, gen: number) {

@@ -1,7 +1,29 @@
+/**
+ * Server supervisor: an actor (ADR 004).
+ *
+ * - The brain is `supervisor-core.ts`: a pure `step(state, msg) -> [state, effects]`.
+ * - This file is the hands: an Effect runtime that owns the mailbox, feeds
+ *   messages to `step` one at a time and runs the effects it returns.
+ *
+ * Every upstream is acquired with `acquireRelease` in its own scope, forked
+ * from a root scope. Closing an upstream's scope always terminates its process
+ * tree, and closing the root scope closes every upstream scope and interrupts
+ * every fiber. An upstream that is still starting when the supervisor closes is
+ * terminated as soon as its start completes (acquisition can't be interrupted
+ * half-way), so nothing that was spawned can outlive the supervisor.
+ */
+import { Effect, Exit, type Fiber, Queue, Scope } from "effect";
 import { writeCachedTools } from "../catalog/catalog.js";
 import type { Profile, ServerConfig } from "../config/config.js";
 import {
-  closeWhenIdle,
+  type CoreConfig,
+  type Effect as CoreEffect,
+  initialState,
+  type Msg,
+  serverState,
+  step,
+} from "./supervisor-core.js";
+import {
   connectUpstream,
   DEFAULT_SHUTDOWN_GRACE_MS,
   refreshTrackedProcesses,
@@ -29,23 +51,14 @@ export type SupervisorOptions = {
 };
 
 const DEFAULT_START_TIMEOUT_MS = 30_000;
-const BACKOFF_BASE_MS = 500;
-const BACKOFF_MAX_MS = 30_000;
+const CALL_TIMEOUT_MS = 5 * 60_000;
 
 const log = (msg: string) => process.stderr.write(`[simple-mcp] ${msg}\n`);
 
-function getProfile(config: ServerConfig, name: string): Profile {
-  const profile = config.profiles[name];
-  if (!profile) {
-    throw new Error(`Unknown profile "${name}". Known: ${Object.keys(config.profiles).join(", ")}`);
-  }
-  return profile;
-}
+type Reply = { resolve: (value: unknown) => void; reject: (err: Error) => void };
+type CallRequest = { tool: string; args: Record<string, unknown>; signal?: AbortSignal };
+type Live = { upstream: Upstream; scope: Scope.Closeable };
 
-/**
- * Lazy-start supervisor for a single logical server.
- * States: stopped -> starting -> ready -> stopping -> stopped, plus failed.
- */
 export function createServerSupervisor(
   serverName: string,
   config: ServerConfig,
@@ -56,259 +69,224 @@ export function createServerSupervisor(
     config.shutdownGraceMs ?? opts?.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
   const startTimeoutMs = config.startTimeout ?? DEFAULT_START_TIMEOUT_MS;
 
-  let activeProfile = config.default;
-  let state: ServerState = "stopped";
-  let current: Upstream | null = null;
-  let starting: Promise<Upstream> | null = null;
-  let stoppingPromise: Promise<void> | null = null;
-  let switching: Promise<unknown> = Promise.resolve();
+  const core: CoreConfig = {
+    serverName,
+    defaultProfile: config.default,
+    profiles: Object.fromEntries(
+      Object.entries(config.profiles).map(([name, p]) => [
+        name,
+        { agentSelectable: p.agentSelectable },
+      ]),
+    ),
+    ...(config.idleTimeout ? { idleTimeoutMs: config.idleTimeout } : {}),
+  };
+
+  // Owned by the actor loop. `status()` only reads the latest snapshot.
+  let state = initialState(core);
+  const live = new Map<number, Live>();
+  const replies = new Map<string, Reply>();
+  const calls = new Map<string, CallRequest>();
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
-  let closed = false;
+  let seq = 0;
 
-  let consecutiveFailures = 0;
-  let restarts = 0;
-  let failureReason: string | undefined;
-  let nextRetryAt: number | null = null;
+  const root = Effect.runSync(Scope.make());
+  const mailbox = Effect.runSync(Queue.unbounded<Msg>());
+  const send = (msg: Msg) => {
+    Queue.offerUnsafe(mailbox, msg);
+  };
 
-  const inFlightRejectors = new WeakMap<Upstream, Set<(err: Error) => void>>();
-
-  function clearIdleTimer() {
-    if (idleTimer) {
-      clearTimeout(idleTimer);
-      idleTimer = null;
-    }
+  let shutDown = false;
+  function request<T>(make: (id: string) => Msg): Promise<T> {
+    // After close() the loop is gone; answer here instead of hanging.
+    if (shutDown) return Promise.reject(new Error(`Server "${serverName}" is closed`));
+    const id = `r${++seq}`;
+    return new Promise<T>((resolve, reject) => {
+      replies.set(id, { resolve: resolve as (v: unknown) => void, reject });
+      send(make(id));
+    });
   }
 
-  function scheduleIdleTimer() {
-    clearIdleTimer();
-    const timeoutMs = config.idleTimeout;
-    if (!timeoutMs || closed || !current || current.inFlight > 0) return;
-    idleTimer = setTimeout(() => {
-      idleTimer = null;
-      if (closed || !current || current.inFlight > 0) return;
-      void stopCurrentIdle();
-    }, timeoutMs);
-    idleTimer.unref();
+  function settle(id: string, outcome: { value: unknown } | { error: Error }) {
+    const reply = replies.get(id);
+    if (!reply) return; // already settled (e.g. rejected by a crash)
+    replies.delete(id);
+    calls.delete(id);
+    if ("error" in outcome) reply.reject(outcome.error);
+    else reply.resolve(outcome.value);
   }
 
-  function notifyTracked(upstream: Upstream | null) {
+  function notifyTracked() {
     if (!opts?.onTrackedProcessesChange) return;
-    if (!upstream || upstream.closed) {
+    const up = state.current === null ? undefined : live.get(state.current)?.upstream;
+    if (!up || up.closed) {
       opts.onTrackedProcessesChange(null);
       return;
     }
-    const processes: TrackedProcess[] = [...upstream.trackedProcesses.entries()].map(
-      ([pid, startTime]) => ({ pid, startTime }),
-    );
+    const processes = [...up.trackedProcesses.entries()].map(([pid, startTime]) => ({
+      pid,
+      startTime,
+    }));
     opts.onTrackedProcessesChange({ processes });
   }
 
-  async function stopCurrentIdle(): Promise<void> {
-    if (!current || current.inFlight > 0 || closed) return;
-    const target = current;
-    current = null;
-    state = "stopping";
-    log(`stopping idle ${serverName} (${target.profile})`);
-    const p = terminateUpstream(target).finally(() => {
-      notifyTracked(null);
-      stoppingPromise = null;
-      if (!current && !starting && state === "stopping") {
-        state = "stopped";
+  function getProfile(name: string): Profile {
+    const profile = config.profiles[name];
+    if (!profile) throw new Error(`Unknown profile "${name}"`);
+    return profile;
+  }
+
+  // ---------------------------------------------------------------- effects
+
+  /** Spawn an upstream into its own scope. Release = terminate its process tree. */
+  const spawn = (gen: number, profileName: string) =>
+    Effect.gen(function* () {
+      const profile = getProfile(profileName);
+      const scope = yield* Scope.fork(root);
+      const acquired = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          connectUpstream(profileName, profile, {
+            startTimeoutMs,
+            shutdownGraceMs: profile.shutdownGraceMs ?? defaultShutdownGraceMs,
+          }).then(
+            (upstream) => ({ ok: true as const, upstream }),
+            (err: unknown) => ({
+              ok: false as const,
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          ),
+        ),
+        (result) =>
+          result.ok ? Effect.promise(() => terminateUpstream(result.upstream)) : Effect.void,
+      ).pipe(Scope.provide(scope));
+
+      if (!acquired.ok) {
+        yield* Scope.close(scope, Exit.void);
+        send({ type: "startFailed", gen, error: acquired.error });
+        return;
+      }
+
+      const upstream = acquired.upstream;
+      live.set(gen, { upstream, scope });
+      let lastError: string | undefined;
+      upstream.client.onerror = (err) => {
+        lastError = err.message || String(err);
+      };
+      upstream.client.onclose = () => {
+        // The core ignores exits it caused (terminating/retiring upstreams).
+        send({ type: "exited", gen, reason: lastError ?? "exited unexpectedly" });
+      };
+      // Refresh the on-disk tool catalog in the background.
+      upstream.client
+        .listTools()
+        .then(({ tools }) => writeCachedTools(profile, tools))
+        .catch(() => {});
+      send({ type: "started", gen });
+    });
+
+  const terminate = (gen: number) =>
+    Effect.gen(function* () {
+      const entry = live.get(gen);
+      if (entry) {
+        yield* Scope.close(entry.scope, Exit.void);
+        live.delete(gen);
+      }
+      send({ type: "terminated", gen });
+    });
+
+  const forward = (id: string, gen: number) =>
+    Effect.promise(async (interrupted) => {
+      const req = calls.get(id);
+      const upstream = live.get(gen)?.upstream;
+      if (!req || !upstream) {
+        settle(id, { error: new Error(`Upstream "${serverName}" is not running`) });
+        send({ type: "callDone", gen, id, ok: false });
+        return;
+      }
+      upstream.inFlight++;
+      const signal = req.signal ? AbortSignal.any([req.signal, interrupted]) : interrupted;
+      try {
+        const result = await upstream.client.callTool(
+          { name: req.tool, arguments: req.args },
+          undefined,
+          {
+            signal,
+            timeout: CALL_TIMEOUT_MS,
+          },
+        );
+        if (!upstream.closed) await refreshTrackedProcesses(upstream);
+        settle(id, { value: result });
+        send({ type: "callDone", gen, id, ok: true });
+      } catch (err) {
+        settle(id, { error: err instanceof Error ? err : new Error(String(err)) });
+        send({ type: "callDone", gen, id, ok: false });
+      } finally {
+        upstream.inFlight--;
       }
     });
-    stoppingPromise = p;
-    await p;
-  }
 
-  function recordFailure(reason: string) {
-    consecutiveFailures++;
-    restarts++;
-    failureReason = reason;
-    const delayMs = Math.min(BACKOFF_BASE_MS * 2 ** (consecutiveFailures - 1), BACKOFF_MAX_MS);
-    nextRetryAt = now() + delayMs;
-    state = "failed";
-    log(`server ${serverName} failed: ${reason} (backoff ${delayMs}ms)`);
-  }
-
-  function clearFailure() {
-    consecutiveFailures = 0;
-    failureReason = undefined;
-    nextRetryAt = null;
-  }
-
-  function watchUpstream(upstream: Upstream) {
-    let lastError: string | undefined;
-    inFlightRejectors.set(upstream, new Set());
-
-    upstream.client.onerror = (err) => {
-      lastError = err.message || String(err);
-    };
-
-    upstream.client.onclose = () => {
-      if (upstream.closed || upstream.retired || closed || state === "stopping") return;
-      if (upstream !== current) return;
-
-      current = null;
-      clearIdleTimer();
-      const reason = lastError ?? "exited unexpectedly";
-      recordFailure(reason);
-
-      const rejectors = inFlightRejectors.get(upstream);
-      if (rejectors) {
-        const crashErr = new Error(
-          `Upstream "${serverName}" (${upstream.profile}) crashed: ${reason}`,
-        );
-        for (const reject of rejectors) reject(crashErr);
-        rejectors.clear();
-      }
-
-      // Ensure no orphaned grandchildren remain after a crash (tree mode only).
-      void terminateUpstream(upstream)
-        .catch(() => {})
-        .finally(() => {
-          if (!current) notifyTracked(null);
+  /** Run one effect. Slow work is forked into the root scope, never awaited. */
+  function run(e: CoreEffect): Effect.Effect<unknown> {
+    switch (e.type) {
+      case "spawn":
+        return Effect.forkIn(spawn(e.gen, e.profile), root);
+      case "terminate":
+        return Effect.forkIn(terminate(e.gen), root);
+      case "forward":
+        return Effect.forkIn(forward(e.id, e.gen), root);
+      case "resolve":
+        return Effect.sync(() => settle(e.id, { value: e.value }));
+      case "reject":
+        return Effect.sync(() => settle(e.id, { error: new Error(e.error) }));
+      case "setIdleTimer":
+        return Effect.sync(() => {
+          if (idleTimer) clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => send({ type: "idleTimeout", gen: e.gen }), e.ms);
+          idleTimer.unref();
         });
-    };
-  }
-
-  async function startProfile(profileName: string): Promise<Upstream> {
-    const profile = getProfile(config, profileName);
-    const upstream = await connectUpstream(profileName, profile, {
-      startTimeoutMs,
-      shutdownGraceMs: profile.shutdownGraceMs ?? defaultShutdownGraceMs,
-    });
-    watchUpstream(upstream);
-    // Refresh on-disk tool catalog in the background if possible.
-    upstream.client
-      .listTools()
-      .then(({ tools }) => writeCachedTools(profile, tools))
-      .catch(() => {});
-    return upstream;
-  }
-
-  function ensureStarted(): Promise<Upstream> {
-    if (closed) return Promise.reject(new Error(`Server "${serverName}" is closed`));
-    if (current) return Promise.resolve(current);
-    if (starting) return starting;
-
-    if (nextRetryAt !== null) {
-      const remainingMs = nextRetryAt - now();
-      if (remainingMs > 0) {
-        const retrySec = Math.max(1, Math.ceil(remainingMs / 1000));
-        return Promise.reject(new Error(`${serverName} is restarting, retry in ${retrySec}s`));
-      }
-    }
-
-    const targetProfile = activeProfile;
-    state = "starting";
-    const p = (async () => {
-      if (stoppingPromise) {
-        await stoppingPromise.catch(() => {});
-      }
-      const upstream = await startProfile(targetProfile);
-      if (closed) {
-        await terminateUpstream(upstream);
-        throw new Error(`Server "${serverName}" is closed`);
-      }
-      current = upstream;
-      state = "ready";
-      starting = null;
-      notifyTracked(upstream);
-      scheduleIdleTimer();
-      return upstream;
-    })().catch((err) => {
-      starting = null;
-      if (!closed && !current) {
-        const msg = err instanceof Error ? err.message : String(err);
-        recordFailure(msg);
-      }
-      throw err;
-    });
-    starting = p;
-    return p;
-  }
-
-  async function callTool(toolName: string, args: Record<string, unknown>, signal?: AbortSignal) {
-    const upstream = await ensureStarted();
-    clearIdleTimer();
-    upstream.inFlight++;
-
-    const rejectors = inFlightRejectors.get(upstream);
-    let rejectOnCrash: ((err: Error) => void) | undefined;
-    const crashPromise = new Promise<never>((_, reject) => {
-      rejectOnCrash = reject;
-      rejectors?.add(reject);
-    });
-
-    try {
-      const result = await Promise.race([
-        upstream.client.callTool({ name: toolName, arguments: args }, undefined, {
-          ...(signal ? { signal } : {}),
-          timeout: 5 * 60_000,
-        }),
-        crashPromise,
-      ]);
-      clearFailure();
-      if (!upstream.closed) {
-        await refreshTrackedProcesses(upstream);
-        if (upstream === current) notifyTracked(upstream);
-      }
-      return result;
-    } finally {
-      if (rejectOnCrash) rejectors?.delete(rejectOnCrash);
-      upstream.inFlight--;
-      if (upstream.retired && upstream.inFlight === 0) {
-        await closeWhenIdle(upstream);
-      } else if (upstream === current && upstream.inFlight === 0) {
-        scheduleIdleTimer();
-      }
+      case "clearIdleTimer":
+        return Effect.sync(() => {
+          if (idleTimer) clearTimeout(idleTimer);
+          idleTimer = null;
+        });
+      case "log":
+        return Effect.sync(() => log(e.message));
     }
   }
 
-  function switchProfile(
-    profileName: string,
-    opts?: { fromAgent?: boolean },
-  ): Promise<{ from: string; to: string }> {
-    const run = switching.then(async () => {
-      const profile = getProfile(config, profileName);
-      if (opts?.fromAgent && !profile.agentSelectable) {
-        throw new Error(
-          `Profile "${profileName}" on server "${serverName}" is not agent-selectable`,
-        );
-      }
+  // ---------------------------------------------------------------- the actor loop
 
-      const from = activeProfile;
-      if (!current && !starting) {
-        // Still stopped or failed: switch lazily without spawning an upstream.
-        activeProfile = profileName;
-        clearFailure();
-        state = "stopped";
-        log(`switched ${serverName} (stopped): ${from} -> ${profileName}`);
-        return { from, to: profileName };
-      }
+  const loop = Effect.gen(function* () {
+    while (true) {
+      const msg = yield* Queue.take(mailbox);
+      const [next, effects] = step(state, msg, core, { now: now() });
+      state = next;
+      for (const e of effects) yield* run(e);
+      if (msg.type !== "call" && msg.type !== "switch") notifyTracked();
+    }
+  });
+  const loopFiber: Fiber.Fiber<unknown> = Effect.runSync(Effect.forkIn(loop, root));
+  void loopFiber;
 
-      if (starting) {
-        await starting.catch(() => {});
-      }
-      clearIdleTimer();
-      const next = await startProfile(profileName);
-      const previous = current;
-      activeProfile = profileName;
-      current = next;
-      clearFailure();
-      state = "ready";
-      notifyTracked(next);
-      scheduleIdleTimer();
-      log(`switched ${serverName}: ${from} -> ${profileName}`);
-      if (previous) await closeWhenIdle(previous);
-      return { from, to: profileName };
+  // ---------------------------------------------------------------- public interface
+
+  function callTool(toolName: string, args: Record<string, unknown>, signal?: AbortSignal) {
+    return request<Awaited<ReturnType<Upstream["client"]["callTool"]>>>((id) => {
+      calls.set(id, { tool: toolName, args, ...(signal ? { signal } : {}) });
+      return { type: "call", id };
     });
-    switching = run.catch(() => {});
-    return run;
+  }
+
+  function switchProfile(profileName: string, o?: { fromAgent?: boolean }) {
+    return request<{ from: string; to: string }>((id) => ({
+      type: "switch",
+      id,
+      profile: profileName,
+      fromAgent: o?.fromAgent ?? false,
+    }));
   }
 
   function getActiveProfile(): { name: string; profile: Profile } {
-    return { name: activeProfile, profile: getProfile(config, activeProfile) };
+    return { name: state.active, profile: getProfile(state.active) };
   }
 
   function status(): ServerStatus {
@@ -319,42 +297,34 @@ export function createServerSupervisor(
         agentSelectable: p.agentSelectable,
       };
     }
-    const restartLabel = restarts === 1 ? "1 restart" : `${restarts} restarts`;
+    const s = serverState(state);
+    const restartLabel = state.restarts === 1 ? "1 restart" : `${state.restarts} restarts`;
     const summary =
-      state === "failed" ? `failed: ${failureReason ?? "unknown error"} (${restartLabel})` : state;
+      s === "failed" ? `failed: ${state.failureReason ?? "unknown error"} (${restartLabel})` : s;
     return {
       server: serverName,
-      active: activeProfile,
-      state,
-      ...(failureReason ? { reason: failureReason } : {}),
-      restarts,
+      active: state.active,
+      state: s,
+      ...(state.failureReason ? { reason: state.failureReason } : {}),
+      restarts: state.restarts,
       summary,
       profiles,
     };
   }
 
-  async function close(): Promise<void> {
-    closed = true;
-    clearIdleTimer();
-    const pending = starting;
-    const active = current;
-    current = null;
-    starting = null;
-    if (active || pending) {
-      state = "stopping";
-    }
-    if (stoppingPromise) {
-      await stoppingPromise.catch(() => {});
-    }
-    if (pending) {
-      const up = await pending.catch(() => null);
-      if (up) await terminateUpstream(up);
-    }
-    if (active) {
-      await terminateUpstream(active);
-    }
-    notifyTracked(null);
-    state = "stopped";
+  let closing: Promise<void> | null = null;
+  function close(): Promise<void> {
+    closing ??= (async () => {
+      // The core terminates every upstream (including ones still starting) and
+      // replies once all are gone. Then the root scope ends every fiber.
+      await request<void>((id) => ({ type: "close", id }));
+      shutDown = true;
+      if (idleTimer) clearTimeout(idleTimer);
+      await Effect.runPromise(Scope.close(root, Exit.void));
+      for (const id of [...replies.keys()])
+        settle(id, { error: new Error(`Server "${serverName}" is closed`) });
+    })();
+    return closing;
   }
 
   return {
