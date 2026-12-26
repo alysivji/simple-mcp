@@ -6,7 +6,8 @@ Validates [ADR 003](decisions/003-gateway-with-tool-search.md).
 
 - **Gateway server (`src/proxy/gateway.ts`, `simple-mcp serve`):** exposes 5 tools (`search_tools`, `describe_tool`, `call_tool`, `use_profile`, `status`) across all configured servers with `server.tool` namespacing. `simple-mcp serve <server>` keeps the 0.2 single-server proxy behavior.
 - **On-disk tool catalog (`src/catalog/catalog.ts`, `simple-mcp index`):** caches each profile's `tools/list` in `~/.simple-mcp/cache/<sha256>.json` (override with `$SIMPLE_MCP_CACHE_DIR`), keyed by `{ command, args, env }`. `search_tools` and `describe_tool` read only from the cache and never spawn upstreams.
-- **Lazy-start supervisor (`src/proxy/supervisor.ts`):** starts an upstream on its first `call_tool`; concurrent first calls share a single start; switches while stopped update the active profile lazily, while switches on a running upstream start the new profile first and retire the old one once in-flight calls drain. All children are closed on exit.
+- **Lazy-start supervisor (`src/proxy/supervisor.ts`, `src/proxy/upstream.ts`):** full state machine (`stopped → starting → ready → stopping → stopped`, plus `failed`). Starts an upstream on its first `call_tool`; concurrent first calls share a single start; crash detection clears dead upstreams and fails in-flight calls immediately; restarts on the next call with exponential backoff (0.5s → 30s, fail-fast during backoff, reset on successful call); configurable `startTimeout` (default 30s) and optional `idleTimeout`; bounded process-tree shutdown (client close → SIGTERM → SIGKILL) so neither stubborn children nor grandchildren are orphaned.
+- **First-run background indexing:** `simple-mcp serve` indexes uncached server/profile definitions in the background without blocking the MCP handshake or writing to stdout, and `search_tools` reports when a catalog is still being indexed. Gateway switches no longer emit `tools/list_changed` (since the gateway's 5 tools never change; `serve <server>` still emits it).
 - **Validation & policy:** `call_tool` validates arguments against the cached JSON Schema before starting the upstream. Profiles support `agentSelectable` (default `true`), enforced by `use_profile` while humans can always switch via CLI.
 - **Generated instructions:** optional `description` and `usage` fields per server (and `usage` per profile) populate the MCP `instructions` string (server summaries only, no tool lists) and attach `usage` notes to `search_tools` / `describe_tool` results.
 - **Sessions (`src/runtime/sessions.ts`, `simple-mcp sessions`, `switch --session`):** each `serve` process registers a session record (`id`, `pid`, `cwd`, `clientName`, `clientVersion`, `socketPath`) in `~/.simple-mcp/run/session-<id>.json`. Multiple concurrent sessions of the same server now work independently; dead PIDs are pruned automatically.
@@ -27,16 +28,28 @@ Size is `Buffer.byteLength(JSON.stringify(tools)) + Buffer.byteLength(instructio
 
 **Result:** 94.8% reduction in initial tool-context size (38,159 B → 1,999 B; ~9,540 → ~500 tokens), with 0 upstream processes spawned at session start.
 
+## Observed measurements: grandchild process cleanup
+
+Tested on macOS (Node v24.16.0, `@modelcontextprotocol/sdk` 1.32.3) using `test/fixtures/profile-server.ts --spawn-grandchild=<pidFile>` (simulating `npx` → node → Chrome):
+
+- **Before fix (`StdioClientTransport.close()` alone):** `StdioClientTransport` spawns without `detached: true` (child stays in parent's process group) and `close()` only ends stdin and signals the direct child PID. Result: child exited (`childAlive: false`), **grandchild remained orphaned (`gcAlive: true`)**.
+- **After fix (`terminateProcessTree` in `src/proxy/upstream.ts`):** snapshots descendant PIDs via POSIX `ps -eo pid=,ppid=` before closing the client (preventing reparenting-to-PID-1 races), then runs bounded shutdown (client close → `SIGTERM` → `SIGKILL` after grace period). Result: both child and grandchild exited (`childAlive: false, gcAlive: false`), with zero new dependencies and `StdioClientTransport` retaining spawn ownership.
+
 ## Automated verification
 
-`npm run check` (Biome lint, `tsc --noEmit`, `tsc` build, Vitest — 11 tests across 3 suites) passes without network, browser, or `npx` downloads. `test/gateway.test.ts` covers:
+`npm run check` (Biome lint, `tsc --noEmit`, `tsc` build, Vitest — 20 tests across 4 suites) passes without network, browser, or `npx` downloads. `test/gateway.test.ts` and `test/supervisor.test.ts` cover:
 - `search_tools` / `describe_tool` do not spawn upstreams
+- first-run background catalog indexing without blocking handshake
 - lazy start with concurrent first calls sharing one upstream PID
 - routing to the active profile
 - `agentSelectable: false` enforced on `use_profile` while CLI `switch` succeeds
 - `call_tool` argument validation against cached schemas before spawning upstreams
 - two concurrent sessions switched independently via `--session`
-- no orphaned upstream processes or stale session records after exit
+- crash during an in-flight call, exponential backoff with fail-fast, and restart on next call
+- `startTimeout` killing a hanging upstream
+- concurrent calls during a restart sharing one start, and profile switch during a restart
+- `idleTimeout` stopping an idle upstream followed by cold start
+- stubborn child ignoring `SIGTERM` killed by `SIGKILL`, and no orphaned grandchildren or stale session records after exit
 
 ## Not yet observed (human checklist: Claude Code & Codex)
 

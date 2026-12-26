@@ -54,7 +54,7 @@ Validate [ADR 003](decisions/003-gateway-with-tool-search.md) before building it
 
 ### 1.2 — Runtime and management
 
-- [ ] Implement the upstream supervisor (lazy start, idle stop, crash restart with backoff), per-server serialized switches, call pinning and bounded cleanup.
+- [x] Implement the upstream supervisor (lazy start, idle stop, crash restart with backoff), per-server serialized switches, call pinning and bounded cleanup.
 - [ ] Enforce gateway policy: `agentSelectable` profiles, argument validation against cached schemas, per-server/tool allow rules as needed.
 - [ ] Provide multiple logical servers behind one gateway endpoint with independent profile choices. Namespace tools as `server.tool`; support pinned servers.
 - [ ] Support the necessary stdio/HTTP upstream transports; scope client-facing transport support to verified needs.

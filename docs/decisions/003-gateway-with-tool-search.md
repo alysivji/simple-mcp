@@ -42,10 +42,11 @@ A shared HTTP daemon would keep the same session-to-active-profile model but add
 
 Per upstream: `stopped → starting → ready → (idle timeout) → stopping → stopped`, plus `failed`.
 - Start on the first `call_tool`. Concurrent first calls share the same start.
-- Optional per-server idle timeout.
-- Restart a crashed upstream on its next call, with backoff.
+- Configurable `startTimeout` (default 30s) kills hanging upstreams and marks them `failed`.
+- Optional per-server `idleTimeout` stops idle upstreams; the next call cold-starts them.
+- Crash detection clears dead upstreams and fails in-flight calls immediately; restart happens on the next call with exponential backoff (0.5s → 30s, fail-fast during backoff, reset on a successful call).
 - Profile switch keeps the 0.2 semantics: start new, swap, retire the old one once its in-flight calls drain.
-- Kill all children on exit.
+- Bounded process-tree shutdown (close → SIGTERM → SIGKILL) kills all children and grandchildren on exit.
 - `"start": "eager"` is opt-in per server.
 
 ### Search works from a cached catalog
