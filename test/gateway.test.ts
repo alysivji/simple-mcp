@@ -252,4 +252,27 @@ describe("gateway spike (0.3)", () => {
     await expect.poll(() => isPidAlive(mathPid)).toBe(false);
     await expect.poll(async () => JSON.parse((await cli("sessions")).stdout).length).toBe(0);
   });
+
+  it("indexes uncached servers in the background on first run without blocking handshake", async () => {
+    // Wipe the cache directory to simulate a fresh first run.
+    await rm(join(dir, "cache"), { recursive: true, force: true });
+
+    const client = await connectGateway("first-run-agent");
+    // Handshake succeeded immediately; search_tools either sees indexing in progress or already finished.
+    const initial = JSON.parse((await callGateway(client, "search_tools", { query: "add" })).text);
+    expect(initial.results.length === 1 || Array.isArray(initial.indexing)).toBe(true);
+
+    // Wait for background indexing to finish populating the catalog.
+    await expect
+      .poll(
+        async () => {
+          const res = JSON.parse(
+            (await callGateway(client, "search_tools", { query: "add" })).text,
+          );
+          return res.results.length;
+        },
+        { timeout: 5000 },
+      )
+      .toBe(1);
+  });
 });
