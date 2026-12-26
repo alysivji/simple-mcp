@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { type ProcessCleanup, runtimeDir } from "../config/config.js";
 import { reapTrackedProcesses, type TrackedProcess } from "../proxy/upstream.js";
@@ -68,7 +68,19 @@ export async function registerSession(opts: {
   };
 
   const metaPath = metaPathFor(id);
-  const save = () => writeFile(metaPath, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+  // Serialize writes and replace the file atomically, so concurrent updates
+  // can't land out of order and readers never see a half-written record.
+  let writes: Promise<void> = Promise.resolve();
+  const save = () => {
+    const snapshot = `${JSON.stringify(record, null, 2)}\n`;
+    const run = writes.then(async () => {
+      const tmp = `${metaPath}.${process.pid}.tmp`;
+      await writeFile(tmp, snapshot, { mode: 0o600 });
+      await rename(tmp, metaPath);
+    });
+    writes = run.catch(() => {});
+    return run;
+  };
   await save();
 
   return {

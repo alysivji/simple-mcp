@@ -338,15 +338,19 @@ describe("gateway spike (0.3)", () => {
     };
 
     try {
-      // Wait until the session record has persisted trackedUpstreams.
+      // Wait until the session record has persisted both upstreams AND the
+      // tree-mode grandchild (it is picked up by the post-call refresh, which
+      // can land after the upstream entry itself).
       await expect
         .poll(async () => {
           const sessions = JSON.parse((await cli("sessions")).stdout) as {
             trackedUpstreams?: Record<string, unknown>;
           }[];
-          return Object.keys(sessions[0]?.trackedUpstreams ?? {}).length;
+          const tracked = sessions[0]?.trackedUpstreams ?? {};
+          const hasGc = JSON.stringify(tracked).includes(`"pid":${treeGcPid}`);
+          return Object.keys(tracked).length === 2 && hasGc;
         })
-        .toBe(2);
+        .toBe(true);
 
       // Hard-kill serve.
       if (servePid) process.kill(servePid, "SIGKILL");
