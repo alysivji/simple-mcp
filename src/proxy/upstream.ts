@@ -5,7 +5,7 @@ import {
   getDefaultEnvironment,
   StdioClientTransport,
 } from "@modelcontextprotocol/sdk/client/stdio.js";
-import type { ProcessCleanup, Profile } from "../config/config.js";
+import type { Profile } from "../config/config.js";
 import { isPidAlive } from "../runtime/sessions.js";
 import { version } from "../version.js";
 
@@ -21,7 +21,6 @@ export type Upstream = {
   client: Client;
   transport: StdioClientTransport;
   pid: number | null;
-  processCleanup: ProcessCleanup;
   shutdownGraceMs: number;
   trackedProcesses: Map<number, string>;
   inFlight: number;
@@ -184,7 +183,7 @@ export async function refreshTrackedProcesses(upstream: Upstream): Promise<Track
     }
   }
 
-  if (pid && upstream.processCleanup === "tree" && isPidAlive(pid)) {
+  if (pid && isPidAlive(pid)) {
     const descendants = await listDescendantProcesses(pid);
     for (const proc of descendants) {
       upstream.trackedProcesses.set(proc.pid, proc.startTime);
@@ -205,14 +204,16 @@ export async function refreshTrackedProcesses(upstream: Upstream): Promise<Track
 }
 
 export type TerminateOptions = {
-  processCleanup?: ProcessCleanup;
   trackedProcesses?: TrackedProcess[];
 };
 
 /**
- * Bounded shutdown: snapshot descendants (in tree mode), close the MCP client,
- * then SIGTERM, then SIGKILL after a grace period. Every signaled PID is verified
- * against its recorded start time to guard against PID reuse.
+ * Bounded shutdown: close the MCP client, then SIGTERM, then SIGKILL after a
+ * grace period. Targets are only the process we spawned and its descendants
+ * (tracked earlier or found now); never processes matched by name. A process
+ * the upstream merely connects to (e.g. the user's own Chrome via
+ * --autoConnect) is not a descendant and is never signaled. Every PID is
+ * verified against its recorded start time to guard against PID reuse.
  */
 export async function terminateProcessTree(
   pid: number | null,
@@ -220,17 +221,9 @@ export async function terminateProcessTree(
   graceMs = DEFAULT_SHUTDOWN_GRACE_MS,
   opts?: TerminateOptions,
 ): Promise<void> {
-  const cleanupMode: ProcessCleanup = opts?.processCleanup ?? "tree";
   const targets = new Map<number, string>();
-
-  if (cleanupMode === "tree") {
-    for (const proc of opts?.trackedProcesses ?? []) {
-      targets.set(proc.pid, proc.startTime);
-    }
-  } else if (pid) {
-    // Child mode: only keep the direct child's recorded start time if provided.
-    const rootTracked = opts?.trackedProcesses?.find((p) => p.pid === pid);
-    if (rootTracked) targets.set(rootTracked.pid, rootTracked.startTime);
+  for (const proc of opts?.trackedProcesses ?? []) {
+    targets.set(proc.pid, proc.startTime);
   }
 
   if (pid && !targets.has(pid)) {
@@ -238,7 +231,7 @@ export async function terminateProcessTree(
     if (startTime) targets.set(pid, startTime);
   }
 
-  if (cleanupMode === "tree" && pid && isPidAlive(pid)) {
+  if (pid && isPidAlive(pid)) {
     for (const proc of await listDescendantProcesses(pid)) {
       targets.set(proc.pid, proc.startTime);
     }
@@ -256,8 +249,8 @@ export async function terminateProcessTree(
     if (closeTimer) clearTimeout(closeTimer);
   }
 
-  // Snapshot again in tree mode in case the child spawned anything else before exiting.
-  if (cleanupMode === "tree" && pid && isPidAlive(pid)) {
+  // Snapshot again in case the child spawned anything else before exiting.
+  if (pid && isPidAlive(pid)) {
     for (const proc of await listDescendantProcesses(pid)) {
       targets.set(proc.pid, proc.startTime);
     }
@@ -281,10 +274,7 @@ export async function terminateUpstream(upstream: Upstream, graceMs?: number): P
     pid,
     () => upstream.client.close(),
     graceMs ?? upstream.shutdownGraceMs,
-    {
-      processCleanup: upstream.processCleanup,
-      trackedProcesses,
-    },
+    { trackedProcesses },
   );
 }
 
@@ -301,7 +291,6 @@ export async function connectUpstream(
     stderr: "inherit",
   });
   const client = new Client({ name: "simple-mcp", version });
-  const processCleanup: ProcessCleanup = profile.processCleanup ?? "tree";
   const graceMs = profile.shutdownGraceMs ?? opts?.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
 
   if (opts?.startTimeoutMs !== undefined && opts.startTimeoutMs > 0) {
@@ -317,9 +306,7 @@ export async function connectUpstream(
         }),
       ]);
     } catch (err) {
-      await terminateProcessTree(transport.pid, () => client.close(), graceMs, {
-        processCleanup,
-      });
+      await terminateProcessTree(transport.pid, () => client.close(), graceMs);
       throw err;
     } finally {
       if (timer) clearTimeout(timer);
@@ -328,9 +315,7 @@ export async function connectUpstream(
     try {
       await client.connect(transport);
     } catch (err) {
-      await terminateProcessTree(transport.pid, () => client.close(), graceMs, {
-        processCleanup,
-      });
+      await terminateProcessTree(transport.pid, () => client.close(), graceMs);
       throw err;
     }
   }
@@ -340,7 +325,6 @@ export async function connectUpstream(
     client,
     transport,
     pid: transport.pid,
-    processCleanup,
     shutdownGraceMs: graceMs,
     trackedProcesses: new Map(),
     inFlight: 0,

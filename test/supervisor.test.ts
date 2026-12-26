@@ -1,9 +1,10 @@
+import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { ProcessCleanup, ServerConfig } from "../src/config/config.js";
+import type { ServerConfig } from "../src/config/config.js";
 import { createServerSupervisor, type ServerSupervisor } from "../src/proxy/supervisor.js";
 import { reapTrackedProcesses, signalVerifiedProcesses } from "../src/proxy/upstream.js";
 import { isPidAlive } from "../src/runtime/sessions.js";
@@ -16,7 +17,6 @@ function makeProfile(profileId: string, ...flags: string[]): ServerConfig["profi
     command: process.execPath,
     args: [profileFixture, profileId, ...flags],
     agentSelectable: true,
-    processCleanup: "tree",
   };
 }
 
@@ -287,70 +287,61 @@ describe("server supervisor", () => {
     expect(isPidAlive(childPid)).toBe(false);
   });
 
-  it("leaves grandchildren running on close and crash in child mode", async () => {
-    const cleanup = (pid: number) => {
-      try {
-        process.kill(pid, "SIGKILL");
-      } catch {
-        // Already exited.
-      }
-    };
+  it("never signals a process the upstream did not start (e.g. the user's own browser)", async () => {
+    // Stands in for the user's Chrome: started outside simple-mcp, so it is not
+    // a descendant of any upstream. The fixture is told its PID, like an
+    // --autoConnect server that knows about a browser but did not launch it.
+    const external = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], {
+      stdio: "ignore",
+    });
+    const externalPid = external.pid ?? 0;
+    expect(externalPid).toBeGreaterThan(0);
 
-    // 1. Close in child mode
-    const gcCloseFile = join(dir, "grandchild-child-close.pid");
-    const closeConfig: ServerConfig = {
-      default: "a",
-      profiles: {
-        a: {
-          ...makeProfile("A", `--spawn-grandchild=${gcCloseFile}`),
-          processCleanup: "child" as ProcessCleanup,
-        },
-      },
-    };
-    const supClose = createServerSupervisor("fx", closeConfig, { shutdownGraceMs: 150 });
-    supervisors.push(supClose);
-
-    const childPid1 = Number(toolText(await supClose.callTool("pid", {})));
-    const gcPid1 = Number((await readFile(gcCloseFile, "utf8")).trim());
     try {
-      expect(isPidAlive(childPid1)).toBe(true);
-      expect(isPidAlive(gcPid1)).toBe(true);
-
+      // 1. Normal close: our grandchild is cleaned up, the external process is not.
+      const gcCloseFile = join(dir, "grandchild-external-close.pid");
+      const supClose = createServerSupervisor(
+        "fx",
+        {
+          default: "a",
+          profiles: {
+            a: makeProfile("A", `--spawn-grandchild=${gcCloseFile}`, `--attach-pid=${externalPid}`),
+          },
+        },
+        { shutdownGraceMs: 150 },
+      );
+      supervisors.push(supClose);
+      await supClose.callTool("pid", {});
+      const gcClose = Number((await readFile(gcCloseFile, "utf8")).trim());
       await supClose.close();
+      expect(isPidAlive(gcClose)).toBe(false);
+      expect(isPidAlive(externalPid)).toBe(true);
 
-      expect(isPidAlive(childPid1)).toBe(false);
-      expect(isPidAlive(gcPid1)).toBe(true);
-    } finally {
-      cleanup(gcPid1);
-    }
-
-    // 2. Crash in child mode
-    const gcCrashFile = join(dir, "grandchild-child-crash.pid");
-    const crashConfig: ServerConfig = {
-      default: "a",
-      profiles: {
-        a: {
-          ...makeProfile("A", `--spawn-grandchild=${gcCrashFile}`, "--crash-after=2"),
-          processCleanup: "child" as ProcessCleanup,
+      // 2. Crash: same guarantee.
+      const gcCrashFile = join(dir, "grandchild-external-crash.pid");
+      const supCrash = createServerSupervisor(
+        "fx",
+        {
+          default: "a",
+          profiles: {
+            a: makeProfile(
+              "A",
+              `--spawn-grandchild=${gcCrashFile}`,
+              `--attach-pid=${externalPid}`,
+              "--crash-after=2",
+            ),
+          },
         },
-      },
-    };
-    const supCrash = createServerSupervisor("fx", crashConfig, { shutdownGraceMs: 150 });
-    supervisors.push(supCrash);
-
-    const childPid2 = Number(toolText(await supCrash.callTool("pid", {})));
-    const gcPid2 = Number((await readFile(gcCrashFile, "utf8")).trim());
-    try {
-      expect(isPidAlive(childPid2)).toBe(true);
-      expect(isPidAlive(gcPid2)).toBe(true);
-
+        { shutdownGraceMs: 150 },
+      );
+      supervisors.push(supCrash);
+      await supCrash.callTool("pid", {});
+      const gcCrash = Number((await readFile(gcCrashFile, "utf8")).trim());
       await expect(supCrash.callTool("whoami", {})).rejects.toThrow();
-      await expect.poll(() => isPidAlive(childPid2), { timeout: 2000 }).toBe(false);
-      // Give crash handler a moment to run, then verify grandchild was NOT signaled.
-      await new Promise((r) => setTimeout(r, 150));
-      expect(isPidAlive(gcPid2)).toBe(true);
+      await expect.poll(() => isPidAlive(gcCrash), { timeout: 2000 }).toBe(false);
+      expect(isPidAlive(externalPid)).toBe(true);
     } finally {
-      cleanup(gcPid2);
+      external.kill("SIGKILL");
     }
   });
 

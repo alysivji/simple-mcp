@@ -1,11 +1,10 @@
 import { randomBytes } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { type ProcessCleanup, runtimeDir } from "../config/config.js";
+import { runtimeDir } from "../config/config.js";
 import { reapTrackedProcesses, type TrackedProcess } from "../proxy/upstream.js";
 
 export type SessionTrackedUpstream = {
-  processCleanup: ProcessCleanup;
   processes: TrackedProcess[];
 };
 
@@ -125,7 +124,7 @@ export async function listSessions(): Promise<SessionRecord[]> {
       if (!isPidAlive(record.pid)) {
         if (record.trackedUpstreams) {
           for (const entry of Object.values(record.trackedUpstreams)) {
-            if (entry.processCleanup === "tree" && entry.processes.length > 0) {
+            if (entry.processes.length > 0) {
               await reapTrackedProcesses(entry.processes).catch(() => {});
             }
           }

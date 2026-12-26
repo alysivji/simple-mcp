@@ -1,6 +1,7 @@
 // Deterministic upstream: reports which profile it was started with.
 // Usage: node profile-server.ts <profileId> [--fail] [--spawn-grandchild=<pidFile>]
 //   [--crash-after=<n>] [--exit-on-call] [--hang-on-start] [--ignore-sigterm]
+//   [--attach-pid=<pid>]  (no-op marker: a process this server knows about but did not start)
 import { spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";

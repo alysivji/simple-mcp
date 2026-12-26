@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -276,32 +276,30 @@ describe("gateway spike (0.3)", () => {
       .toBe(1);
   });
 
-  it("reaps tree-mode leftovers but never child-mode processes when pruning a SIGKILLed session", async () => {
-    const treeGcFile = join(dir, "tree-gc.pid");
-    const childGcFile = join(dir, "child-gc.pid");
+  it("reaps a SIGKILLed session's leftovers but never processes it did not start", async () => {
+    const gcFile = join(dir, "gc.pid");
     const killConfigPath = join(dir, "kill-config.json");
+    // Stands in for the user's own browser: running, but not started by simple-mcp.
+    const external = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], {
+      stdio: "ignore",
+    });
+    const externalPid = external.pid ?? 0;
     await writeFile(
       killConfigPath,
       JSON.stringify({
         version: 1,
         servers: {
-          treeSrv: {
+          srv: {
             default: "a",
             profiles: {
               a: {
                 command: process.execPath,
-                args: [profileFixture, "TREE", `--spawn-grandchild=${treeGcFile}`],
-                processCleanup: "tree",
-              },
-            },
-          },
-          childSrv: {
-            default: "a",
-            profiles: {
-              a: {
-                command: process.execPath,
-                args: [profileFixture, "CHILD", `--spawn-grandchild=${childGcFile}`],
-                processCleanup: "child",
+                args: [
+                  profileFixture,
+                  "A",
+                  `--spawn-grandchild=${gcFile}`,
+                  `--attach-pid=${externalPid}`,
+                ],
               },
             },
           },
@@ -310,10 +308,9 @@ describe("gateway spike (0.3)", () => {
     );
 
     // Index up front so serve doesn't background-index: indexing launches its own
-    // fixture instance, which would overwrite the grandchild PID files below.
+    // fixture instance, which would overwrite the grandchild PID file below.
     await cli("index", "--config", killConfigPath);
-    await rm(treeGcFile, { force: true });
-    await rm(childGcFile, { force: true });
+    await rm(gcFile, { force: true });
 
     const transport = new StdioClientTransport({
       command: process.execPath,
@@ -326,14 +323,8 @@ describe("gateway spike (0.3)", () => {
     const servePid = transport.pid;
     expect(servePid).toBeGreaterThan(0);
 
-    const treeChildPid = Number(
-      (await callGateway(client, "call_tool", { name: "treeSrv.pid" })).text,
-    );
-    const childChildPid = Number(
-      (await callGateway(client, "call_tool", { name: "childSrv.pid" })).text,
-    );
-    const treeGcPid = Number((await readFile(treeGcFile, "utf8")).trim());
-    const childGcPid = Number((await readFile(childGcFile, "utf8")).trim());
+    const childPid = Number((await callGateway(client, "call_tool", { name: "srv.pid" })).text);
+    const gcPid = Number((await readFile(gcFile, "utf8")).trim());
 
     const forceKill = (pid: number) => {
       try {
@@ -344,9 +335,8 @@ describe("gateway spike (0.3)", () => {
     };
 
     try {
-      // Wait until the session record has persisted both upstreams AND the
-      // tree-mode grandchild (it is picked up by the post-call refresh, which
-      // can land after the upstream entry itself).
+      // Wait until the session record has persisted the grandchild (picked up by
+      // the post-call refresh, which can land after the upstream entry itself).
       let lastTracked = "";
       await expect
         .poll(
@@ -354,10 +344,8 @@ describe("gateway spike (0.3)", () => {
             const sessions = JSON.parse((await cli("sessions")).stdout) as {
               trackedUpstreams?: Record<string, unknown>;
             }[];
-            const tracked = sessions[0]?.trackedUpstreams ?? {};
-            lastTracked = JSON.stringify(tracked);
-            const hasGc = lastTracked.includes(`"pid":${treeGcPid}`);
-            return Object.keys(tracked).length === 2 && hasGc;
+            lastTracked = JSON.stringify(sessions[0]?.trackedUpstreams ?? {});
+            return lastTracked.includes(`"pid":${gcPid}`);
           },
           { timeout: 10_000, interval: 100 },
         )
@@ -365,25 +353,23 @@ describe("gateway spike (0.3)", () => {
         .catch((err: unknown) => {
           throw new Error(`grandchild never tracked; last record: ${lastTracked}`, { cause: err });
         });
+      expect(lastTracked).not.toContain(`"pid":${externalPid}`);
 
       // Hard-kill serve.
       if (servePid) process.kill(servePid, "SIGKILL");
       await expect.poll(() => (servePid ? isPidAlive(servePid) : false)).toBe(false);
 
-      // Running `sessions` prunes the dead session and reaps tree-mode leftovers.
+      // Running `sessions` prunes the dead session and reaps what it started.
       const remaining = JSON.parse((await cli("sessions")).stdout) as unknown[];
       expect(remaining).toEqual([]);
-      expect(isPidAlive(treeChildPid)).toBe(false);
-      expect(isPidAlive(treeGcPid)).toBe(false);
-
-      // Child-mode processes must never be reaped by session pruning.
-      expect(isPidAlive(childGcPid)).toBe(true);
+      expect(isPidAlive(childPid)).toBe(false);
+      expect(isPidAlive(gcPid)).toBe(false);
+      expect(isPidAlive(externalPid)).toBe(true);
     } finally {
       await client.close().catch(() => {});
-      forceKill(treeChildPid);
-      forceKill(treeGcPid);
-      forceKill(childChildPid);
-      forceKill(childGcPid);
+      forceKill(childPid);
+      forceKill(gcPid);
+      external.kill("SIGKILL");
     }
   }, 20_000);
 });

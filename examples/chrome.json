@@ -17,8 +17,7 @@
           ]
         },
         "my-chrome": {
-          "description": "Your running Chrome (enable chrome://inspect/#remote-debugging first); processCleanup is 'child' so simple-mcp never signals your browser",
-          "processCleanup": "child",
+          "description": "Your running Chrome (enable chrome://inspect/#remote-debugging first)",
           "command": "npx",
           "args": ["-y", "chrome-devtools-mcp@1.17.0", "--autoConnect", "--no-usage-statistics"]
         }

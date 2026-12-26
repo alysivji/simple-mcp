@@ -1,5 +1,5 @@
 import { writeCachedTools } from "../catalog/catalog.js";
-import type { ProcessCleanup, Profile, ServerConfig } from "../config/config.js";
+import type { Profile, ServerConfig } from "../config/config.js";
 import {
   closeWhenIdle,
   connectUpstream,
@@ -25,9 +25,7 @@ export type ServerStatus = {
 export type SupervisorOptions = {
   now?: () => number;
   shutdownGraceMs?: number;
-  onTrackedProcessesChange?: (
-    tracked: { processCleanup: ProcessCleanup; processes: TrackedProcess[] } | null,
-  ) => void;
+  onTrackedProcessesChange?: (tracked: { processes: TrackedProcess[] } | null) => void;
 };
 
 const DEFAULT_START_TIMEOUT_MS = 30_000;
@@ -102,7 +100,7 @@ export function createServerSupervisor(
     const processes: TrackedProcess[] = [...upstream.trackedProcesses.entries()].map(
       ([pid, startTime]) => ({ pid, startTime }),
     );
-    opts.onTrackedProcessesChange({ processCleanup: upstream.processCleanup, processes });
+    opts.onTrackedProcessesChange({ processes });
   }
 
   async function stopCurrentIdle(): Promise<void> {
@@ -251,7 +249,7 @@ export function createServerSupervisor(
         crashPromise,
       ]);
       clearFailure();
-      if (upstream.processCleanup === "tree" && !upstream.closed) {
+      if (!upstream.closed) {
         await refreshTrackedProcesses(upstream);
         if (upstream === current) notifyTracked(upstream);
       }
