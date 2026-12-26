@@ -61,7 +61,8 @@ flowchart LR
 | `src/config/config.ts` | Zod schema for config (`version: 1`, servers and profiles), config path resolution, runtime and cache directories. |
 | `src/catalog/catalog.ts` | Per-profile tool cache, keyed by a hash of `{command, args, env}`. Keyword search. Minimal argument validation (required fields, basic types, enums). |
 | `src/proxy/gateway.ts` | The 5 gateway tools, generated `instructions`, `server.tool` namespacing. |
-| `src/proxy/supervisor.ts` | Per-server lifecycle: lazy start, crash detection, backoff, timeouts, profile switch, status. |
+| `src/proxy/supervisor-core.ts` | The supervisor actor's brain ([ADR 004](decisions/004-actor-supervisor.md)): a pure `step(state, msg) → [state, effects]` that owns every lifecycle rule (lazy start, backoff, switch, idle stop, close). No I/O. |
+| `src/proxy/supervisor.ts` | The actor's runtime, built on Effect: a mailbox read one message at a time, with effects run as fibers. Each upstream is acquired in its own scope, so closing always terminates its process tree. |
 | `src/proxy/upstream.ts` | Starting an upstream through the SDK's `StdioClientTransport`; process-tree tracking and bounded termination. |
 | `src/proxy/proxy.ts` | The 0.2 single-server proxy (`serve <server>`), kept for comparison. |
 | `src/runtime/serve.ts` | Wires everything together. Background indexing on first run. Signal handling. |
@@ -118,6 +119,8 @@ stateDiagram-v2
 ```
 
 - **Concurrent first calls share one start.** There's never a duplicate spawn.
+- **A new start waits for an older copy of the same profile to finish terminating** (Chrome profile directories, ports and lock files can't be shared). Different profiles overlap freely during a switch.
+- **`close()` wins every race.** An upstream still starting when the supervisor closes is terminated as soon as its start completes, and switches after close are rejected.
 - **During backoff, calls fail fast** with `"<server> is restarting, retry in Ns"`. The backoff resets after a successful call.
 - **On a crash, in-flight calls fail immediately** instead of hanging, and the tracked descendants (for example a headless Chrome) are reaped.
 - **`status` shows the reason**, for example `failed: exited unexpectedly (2 restarts)`.
@@ -172,7 +175,7 @@ sequenceDiagram
 
     H->>C: simple-mcp switch chrome my-chrome --session 7f3a
     C->>S: switchProfile("my-chrome")
-    Note over S: switches are serialized per server
+    Note over S: one mailbox per server: switches, calls, crashes and close are handled one at a time
     alt server is running
         S->>New: spawn + initialize
         alt start fails
@@ -294,7 +297,7 @@ Environment overrides: `SIMPLE_MCP_CONFIG` (config path; default `./simple-mcp.j
 ## State
 
 - **On disk:** config, which is user-owned and never written by simple-mcp yet. Tool catalog: one file per profile, mode 0600. Session records and sockets in the runtime directory, which is mode 0700.
-- **In memory, per session:** active profile per server, upstream handles, in-flight counts, backoff state, tracked PIDs.
+- **In memory, per session:** one supervisor actor per server. Its core state (active profile, upstreams by generation, queued calls and switches, backoff) is changed only by `step`. The runtime holds upstream handles, scopes and pending replies. Tracked PIDs.
 - **Not persisted:** profile switches. Each session starts from `default`.
 - **Out of scope:** conversation state; migrating browser or session state between profiles.
 
@@ -312,4 +315,6 @@ Environment overrides: `SIMPLE_MCP_CONFIG` (config path; default `./simple-mcp.j
 - Tools only: resources and prompts are not proxied. Upstreams are stdio only; HTTP upstreams are planned.
 - Argument validation is minimal, not full JSON Schema validation.
 - PID tracking uses POSIX `ps`. On Windows, tree cleanup is a no-op.
+- Session records track PIDs only for the current upstream, so a retiring upstream isn't reaped after a SIGKILL of `serve` mid-switch.
+- `close()` can take up to `startTimeout` when an upstream is stuck starting.
 - Not yet tested in real Claude Code or Codex sessions. See the checklist in [spike-0.3.md](spike-0.3.md).

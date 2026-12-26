@@ -1,0 +1,470 @@
+/**
+ * Pure core of the server supervisor actor (ADR 004).
+ *
+ * `step(state, msg, ctx)` decides what happens next and returns the effects to
+ * run. It performs no I/O, holds no timers and never awaits. A runtime owns the
+ * mailbox, feeds messages in one at a time and executes the effects, which
+ * report back as more messages.
+ *
+ * Every spawned upstream gets a generation number (`gen`). Events carry their
+ * gen, so late events from an upstream that has been replaced or closed are
+ * recognized and handled (usually: terminate it) instead of corrupting state.
+ */
+
+export type CoreProfile = { agentSelectable: boolean };
+
+export type CoreConfig = {
+  serverName: string;
+  defaultProfile: string;
+  profiles: Record<string, CoreProfile>;
+  idleTimeoutMs?: number;
+};
+
+export type Ctx = { now: number };
+
+const BACKOFF_BASE_MS = 500;
+const BACKOFF_MAX_MS = 30_000;
+
+// ---------------------------------------------------------------- state
+
+/**
+ * - starting:    spawn requested, MCP initialize not done yet
+ * - serving:     the current upstream; receives new calls
+ * - retiring:    replaced by a switch; finishes in-flight calls, then terminates
+ * - terminating: terminate requested; waiting for `terminated`
+ */
+export type UpstreamStatus = "starting" | "serving" | "retiring" | "terminating";
+
+export type UpstreamEntry = {
+  profile: string;
+  status: UpstreamStatus;
+  inFlight: string[];
+  /** spawn is held until an older copy of the same profile finishes terminating */
+  spawnDeferred?: boolean;
+};
+
+export type PendingSwitch = { id: string; profile: string; fromAgent: boolean };
+
+export type CoreState = {
+  active: string;
+  /** gen of the serving upstream, if any */
+  current: number | null;
+  nextGen: number;
+  upstreams: Record<number, UpstreamEntry>;
+  /** calls waiting for the lazy start of `active` */
+  queuedCalls: string[];
+  /** the switch whose target upstream is starting */
+  switching: (PendingSwitch & { from: string; gen: number }) | null;
+  /** switches waiting for the current start or switch to settle */
+  switchQueue: PendingSwitch[];
+  consecutiveFailures: number;
+  failureReason: string | undefined;
+  retryAt: number | null;
+  restarts: number;
+  closed: boolean;
+  closeReplies: string[];
+};
+
+export function initialState(config: CoreConfig): CoreState {
+  return {
+    active: config.defaultProfile,
+    current: null,
+    nextGen: 1,
+    upstreams: {},
+    queuedCalls: [],
+    switching: null,
+    switchQueue: [],
+    consecutiveFailures: 0,
+    failureReason: undefined,
+    retryAt: null,
+    restarts: 0,
+    closed: false,
+    closeReplies: [],
+  };
+}
+
+// ---------------------------------------------------------------- messages
+
+export type Msg =
+  // requests (each carries a reply id)
+  | { type: "call"; id: string }
+  | { type: "switch"; id: string; profile: string; fromAgent?: boolean }
+  | { type: "close"; id: string }
+  // events produced by effects
+  | { type: "started"; gen: number }
+  | { type: "startFailed"; gen: number; error: string }
+  | { type: "exited"; gen: number; reason: string }
+  | { type: "callDone"; gen: number; id: string; ok: boolean }
+  | { type: "idleTimeout"; gen: number }
+  | { type: "terminated"; gen: number };
+
+// ---------------------------------------------------------------- effects
+
+export type Effect =
+  | { type: "spawn"; gen: number; profile: string }
+  | { type: "terminate"; gen: number }
+  /** run the tool call `id` on upstream `gen`; the runtime replies with the result */
+  | { type: "forward"; id: string; gen: number }
+  | { type: "resolve"; id: string; value: unknown }
+  | { type: "reject"; id: string; error: string }
+  | { type: "setIdleTimer"; gen: number; ms: number }
+  | { type: "clearIdleTimer" }
+  | { type: "log"; message: string };
+
+// ---------------------------------------------------------------- step
+
+export function step(
+  state: CoreState,
+  msg: Msg,
+  config: CoreConfig,
+  ctx: Ctx,
+): [CoreState, Effect[]] {
+  // Work on a copy so callers can keep the previous state (snapshots, tests).
+  const s = structuredClone(state);
+  const fx: Effect[] = [];
+  const t = new Transition(s, fx, config, ctx);
+  t.handle(msg);
+  return [s, fx];
+}
+
+class Transition {
+  constructor(
+    private s: CoreState,
+    private fx: Effect[],
+    private config: CoreConfig,
+    private ctx: Ctx,
+  ) {}
+
+  handle(msg: Msg) {
+    switch (msg.type) {
+      case "call":
+        return this.call(msg.id);
+      case "switch":
+        return this.switchProfile({
+          id: msg.id,
+          profile: msg.profile,
+          fromAgent: msg.fromAgent ?? false,
+        });
+      case "close":
+        return this.close(msg.id);
+      case "started":
+        return this.started(msg.gen);
+      case "startFailed":
+        return this.startFailed(msg.gen, msg.error);
+      case "exited":
+        return this.exited(msg.gen, msg.reason);
+      case "callDone":
+        return this.callDone(msg.gen, msg.id, msg.ok);
+      case "idleTimeout":
+        return this.idleTimeout(msg.gen);
+      case "terminated":
+        return this.terminated(msg.gen);
+    }
+  }
+
+  // ----- requests
+
+  private call(id: string) {
+    const s = this.s;
+    if (s.closed) return this.reject(id, this.closedError());
+
+    if (s.current !== null) return this.forward(id, s.current);
+
+    if (this.lazyStartGen() !== null) {
+      s.queuedCalls.push(id);
+      return;
+    }
+
+    if (s.retryAt !== null && s.retryAt > this.ctx.now) {
+      const retrySec = Math.max(1, Math.ceil((s.retryAt - this.ctx.now) / 1000));
+      return this.reject(id, `${this.config.serverName} is restarting, retry in ${retrySec}s`);
+    }
+
+    this.spawn(s.active);
+    s.queuedCalls.push(id);
+  }
+
+  private switchProfile(req: PendingSwitch) {
+    const s = this.s;
+    if (s.closed) return this.reject(req.id, this.closedError());
+
+    const profile = this.config.profiles[req.profile];
+    if (!profile) {
+      const known = Object.keys(this.config.profiles).join(", ");
+      return this.reject(req.id, `Unknown profile "${req.profile}". Known: ${known}`);
+    }
+    if (req.fromAgent && !profile.agentSelectable) {
+      return this.reject(
+        req.id,
+        `Profile "${req.profile}" on server "${this.config.serverName}" is not agent-selectable`,
+      );
+    }
+
+    // Serialize: wait for an in-progress switch or lazy start to settle first.
+    if (s.switching || this.lazyStartGen() !== null) {
+      s.switchQueue.push(req);
+      return;
+    }
+
+    const from = s.active;
+    if (s.current === null) {
+      // Nothing running: switch lazily without spawning.
+      s.active = req.profile;
+      this.clearFailure();
+      this.log(`switched ${this.config.serverName} (stopped): ${from} -> ${req.profile}`);
+      return this.resolve(req.id, { from, to: req.profile });
+    }
+
+    this.fx.push({ type: "clearIdleTimer" });
+    const gen = this.spawn(req.profile);
+    s.switching = { ...req, from, gen };
+  }
+
+  private close(id: string) {
+    const s = this.s;
+    s.closeReplies.push(id);
+    if (!s.closed) {
+      s.closed = true;
+      this.fx.push({ type: "clearIdleTimer" });
+      const err = this.closedError();
+      for (const callId of s.queuedCalls.splice(0)) this.reject(callId, err);
+      if (s.switching) this.reject(s.switching.id, err);
+      s.switching = null;
+      for (const req of s.switchQueue.splice(0)) this.reject(req.id, err);
+      s.current = null;
+      for (const [gen, up] of this.entries()) {
+        // Starting upstreams are terminated when their `started` arrives.
+        if (up.status === "serving" || up.status === "retiring") this.terminate(gen);
+      }
+    }
+    this.maybeFinishClose();
+  }
+
+  // ----- events
+
+  private started(gen: number) {
+    const s = this.s;
+    const up = s.upstreams[gen];
+    if (up?.status !== "starting") return;
+
+    // Closed while it was starting: this is the leak ADR 004 fixes.
+    if (s.closed) return this.terminate(gen);
+
+    if (s.switching?.gen === gen) {
+      const sw = s.switching;
+      s.switching = null;
+      const previous = s.current;
+      s.active = sw.profile;
+      s.current = gen;
+      up.status = "serving";
+      this.clearFailure();
+      if (previous !== null) this.retire(previous);
+      this.log(`switched ${this.config.serverName}: ${sw.from} -> ${sw.profile}`);
+      this.resolve(sw.id, { from: sw.from, to: sw.profile });
+    } else {
+      s.current = gen;
+      up.status = "serving";
+      for (const id of s.queuedCalls.splice(0)) this.forward(id, gen);
+    }
+    this.maybeScheduleIdle();
+    this.drainSwitchQueue();
+  }
+
+  private startFailed(gen: number, error: string) {
+    const s = this.s;
+    const up = s.upstreams[gen];
+    if (up?.status !== "starting") return;
+    delete s.upstreams[gen];
+
+    if (s.closed) return this.maybeFinishClose();
+
+    if (s.switching?.gen === gen) {
+      // The previous profile stays active.
+      const sw = s.switching;
+      s.switching = null;
+      this.reject(sw.id, error);
+      this.maybeScheduleIdle();
+    } else {
+      this.recordFailure(error);
+      for (const id of s.queuedCalls.splice(0)) this.reject(id, error);
+    }
+    this.drainSwitchQueue();
+  }
+
+  private exited(gen: number, reason: string) {
+    const s = this.s;
+    const up = s.upstreams[gen];
+    // Exits we caused (retiring/terminating) or from unknown gens are expected.
+    if (up?.status !== "serving" || s.closed) return;
+
+    if (s.current === gen) {
+      s.current = null;
+      this.fx.push({ type: "clearIdleTimer" });
+      this.recordFailure(reason);
+    }
+    const crashErr = `Upstream "${this.config.serverName}" (${up.profile}) crashed: ${reason}`;
+    for (const id of up.inFlight.splice(0)) this.reject(id, crashErr);
+    // Reap whatever the crashed upstream left behind.
+    this.terminate(gen);
+  }
+
+  private callDone(gen: number, id: string, ok: boolean) {
+    const s = this.s;
+    const up = s.upstreams[gen];
+    if (!up) return;
+    const i = up.inFlight.indexOf(id);
+    if (i === -1) return; // already rejected, e.g. by a crash
+    up.inFlight.splice(i, 1);
+    if (ok) this.clearFailure();
+
+    if (up.inFlight.length > 0) return;
+    if (up.status === "retiring") this.terminate(gen);
+    else if (gen === s.current) this.maybeScheduleIdle();
+  }
+
+  private idleTimeout(gen: number) {
+    const s = this.s;
+    const up = s.upstreams[gen];
+    if (s.closed || s.switching || gen !== s.current || !up || up.inFlight.length > 0) return;
+    s.current = null;
+    this.log(`stopping idle ${this.config.serverName} (${up.profile})`);
+    this.terminate(gen);
+  }
+
+  private terminated(gen: number) {
+    delete this.s.upstreams[gen];
+    for (const [g, up] of this.entries()) {
+      if (up.spawnDeferred && !this.terminatingCopyOf(up.profile)) {
+        delete up.spawnDeferred;
+        if (this.s.closed)
+          delete this.s.upstreams[g]; // never spawned, nothing to stop
+        else this.fx.push({ type: "spawn", gen: g, profile: up.profile });
+      }
+    }
+    this.maybeFinishClose();
+  }
+
+  // ----- helpers
+
+  private entries(): [number, UpstreamEntry][] {
+    return Object.entries(this.s.upstreams).map(([g, up]) => [Number(g), up]);
+  }
+
+  /** gen of a lazy start (not a switch target) in progress */
+  private lazyStartGen(): number | null {
+    for (const [gen, up] of this.entries()) {
+      if (up.status === "starting" && this.s.switching?.gen !== gen) return gen;
+    }
+    return null;
+  }
+
+  private spawn(profile: string): number {
+    const gen = this.s.nextGen++;
+    // Two copies of one profile may fight over a resource (a Chrome profile
+    // directory, a port, a lock file), so wait for an older copy to exit.
+    // Different profiles overlap freely; that's how a switch works.
+    if (this.terminatingCopyOf(profile)) {
+      this.s.upstreams[gen] = { profile, status: "starting", inFlight: [], spawnDeferred: true };
+    } else {
+      this.s.upstreams[gen] = { profile, status: "starting", inFlight: [] };
+      this.fx.push({ type: "spawn", gen, profile });
+    }
+    return gen;
+  }
+
+  private terminatingCopyOf(profile: string): boolean {
+    return Object.values(this.s.upstreams).some(
+      (u) => u.profile === profile && u.status === "terminating",
+    );
+  }
+
+  private forward(id: string, gen: number) {
+    this.s.upstreams[gen]?.inFlight.push(id);
+    this.fx.push({ type: "clearIdleTimer" }, { type: "forward", id, gen });
+  }
+
+  private retire(gen: number) {
+    const up = this.s.upstreams[gen];
+    if (!up) return;
+    if (up.inFlight.length === 0) this.terminate(gen);
+    else up.status = "retiring";
+  }
+
+  private terminate(gen: number) {
+    const up = this.s.upstreams[gen];
+    if (!up || up.status === "terminating") return;
+    up.status = "terminating";
+    if (this.s.current === gen) this.s.current = null;
+    this.fx.push({ type: "terminate", gen });
+  }
+
+  private maybeScheduleIdle() {
+    const ms = this.config.idleTimeoutMs;
+    const gen = this.s.current;
+    if (!ms || this.s.closed || gen === null) return;
+    if ((this.s.upstreams[gen]?.inFlight.length ?? 0) > 0) return;
+    this.fx.push({ type: "setIdleTimer", gen, ms });
+  }
+
+  private maybeFinishClose() {
+    const s = this.s;
+    if (!s.closed || Object.keys(s.upstreams).length > 0) return;
+    for (const id of s.closeReplies.splice(0)) this.resolve(id, undefined);
+  }
+
+  private drainSwitchQueue() {
+    const s = this.s;
+    while (!s.closed && !s.switching && this.lazyStartGen() === null) {
+      const next = s.switchQueue.shift();
+      if (!next) return;
+      this.switchProfile(next);
+    }
+  }
+
+  private recordFailure(reason: string) {
+    const s = this.s;
+    s.consecutiveFailures++;
+    s.restarts++;
+    s.failureReason = reason;
+    const delayMs = Math.min(BACKOFF_BASE_MS * 2 ** (s.consecutiveFailures - 1), BACKOFF_MAX_MS);
+    s.retryAt = this.ctx.now + delayMs;
+    this.log(`server ${this.config.serverName} failed: ${reason} (backoff ${delayMs}ms)`);
+  }
+
+  private clearFailure() {
+    this.s.consecutiveFailures = 0;
+    this.s.failureReason = undefined;
+    this.s.retryAt = null;
+  }
+
+  private closedError() {
+    return `Server "${this.config.serverName}" is closed`;
+  }
+
+  private resolve(id: string, value: unknown) {
+    this.fx.push({ type: "resolve", id, value });
+  }
+
+  private reject(id: string, error: string) {
+    this.fx.push({ type: "reject", id, error });
+  }
+
+  private log(message: string) {
+    this.fx.push({ type: "log", message });
+  }
+}
+
+// ---------------------------------------------------------------- status
+
+export type CoreServerState = "stopped" | "starting" | "ready" | "stopping" | "failed";
+
+/** The state `status()` reports, derived from the core state. */
+export function serverState(s: CoreState): CoreServerState {
+  const ups = Object.values(s.upstreams);
+  if (s.closed) return ups.length > 0 ? "stopping" : "stopped";
+  if (s.current !== null) return "ready";
+  if (ups.some((u) => u.status === "starting")) return "starting";
+  if (s.failureReason !== undefined) return "failed";
+  if (ups.some((u) => u.status === "terminating")) return "stopping";
+  return "stopped";
+}

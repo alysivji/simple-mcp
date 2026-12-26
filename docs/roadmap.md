@@ -39,6 +39,8 @@ Validate [ADR 003](decisions/003-gateway-with-tool-search.md) before building it
 - [x] Lazy start with a minimal supervisor (start on first call, shared concurrent start, kill on exit); idle timeout optional.
 - [x] Generated `instructions` and per-server `usage` notes in search results.
 - [x] Session registration plus `simple-mcp sessions` and `switch --session`.
+- [x] Rebuild the supervisor as an actor ([ADR 004](decisions/004-actor-supervisor.md)): pure core plus Effect runtime. Fixes the close-during-switch leak; measured in the [spike notes](spike-0.3.md).
+- [ ] Follow-ups from ADR 004: record tracked PIDs for every live upstream (not only the current one), and a debug log of `msg → effects` per transition.
 - [ ] Run Claude Code (and Codex if available) on a fixed task set. Record whether it follows search → describe → call, extra round trips, behavior on `tools/list_changed`, and initial tool-context size with and without the gateway. (Initial tool-context size recorded in [spike notes](spike-0.3.md); live Claude Code / Codex runs pending.)
 
 **Done when:** the measurements are recorded, and ADR 003 is accepted, revised, or rejected based on them.

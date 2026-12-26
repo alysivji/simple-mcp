@@ -6,7 +6,7 @@ Validates [ADR 003](decisions/003-gateway-with-tool-search.md).
 
 - **Gateway server (`src/proxy/gateway.ts`, `simple-mcp serve`):** exposes 5 tools (`search_tools`, `describe_tool`, `call_tool`, `use_profile`, `status`) across all configured servers with `server.tool` namespacing. `simple-mcp serve <server>` keeps the 0.2 single-server proxy behavior.
 - **On-disk tool catalog (`src/catalog/catalog.ts`, `simple-mcp index`):** caches each profile's `tools/list` in `~/.simple-mcp/cache/<sha256>.json` (override with `$SIMPLE_MCP_CACHE_DIR`), keyed by `{ command, args, env }`. `search_tools` and `describe_tool` read only from the cache and never spawn upstreams.
-- **Lazy-start supervisor (`src/proxy/supervisor.ts`, `src/proxy/upstream.ts`):** full state machine (`stopped → starting → ready → stopping → stopped`, plus `failed`). Starts an upstream on its first `call_tool`; concurrent first calls share a single start; crash detection clears dead upstreams and fails in-flight calls immediately; restarts on the next call with exponential backoff (0.5s → 30s, fail-fast during backoff, reset on successful call); configurable `startTimeout` (default 30s) and optional `idleTimeout`; bounded process-tree shutdown (client close → SIGTERM → SIGKILL) so neither stubborn children nor grandchildren are orphaned.
+- **Lazy-start supervisor (`src/proxy/supervisor-core.ts`, `src/proxy/supervisor.ts`, `src/proxy/upstream.ts`):** rebuilt as an actor ([ADR 004](decisions/004-actor-supervisor.md)): a pure core decides, an Effect runtime runs the effects. Full state machine (`stopped → starting → ready → stopping → stopped`, plus `failed`). Starts an upstream on its first `call_tool`; concurrent first calls share a single start; crash detection clears dead upstreams and fails in-flight calls immediately; restarts on the next call with exponential backoff (0.5s → 30s, fail-fast during backoff, reset on successful call); configurable `startTimeout` (default 30s) and optional `idleTimeout`; bounded process-tree shutdown (client close → SIGTERM → SIGKILL) so neither stubborn children nor grandchildren are orphaned.
 - **First-run background indexing:** `simple-mcp serve` indexes uncached server/profile definitions in the background without blocking the MCP handshake or writing to stdout, and `search_tools` reports when a catalog is still being indexed. Gateway switches no longer emit `tools/list_changed` (since the gateway's 5 tools never change; `serve <server>` still emits it).
 - **Validation & policy:** `call_tool` validates arguments against the cached JSON Schema before starting the upstream. Profiles support `agentSelectable` (default `true`), enforced by `use_profile` while humans can always switch via CLI.
 - **Generated instructions:** optional `description` and `usage` fields per server (and `usage` per profile) populate the MCP `instructions` string (server summaries only, no tool lists) and attach `usage` notes to `search_tools` / `describe_tool` results.
@@ -42,7 +42,7 @@ Tested on macOS (Node v24.16.0, `@modelcontextprotocol/sdk` 1.32.3) using `test/
 
 ## Automated verification
 
-`npm run check` (Biome lint, `tsc --noEmit`, `tsc` build, Vitest — 25 tests across 4 suites) passes without network, browser, or `npx` downloads. `test/gateway.test.ts` and `test/supervisor.test.ts` cover:
+`npm run check` (Biome lint, `tsc --noEmit`, `tsc` build, Vitest — 43 tests across 6 suites) passes without network, browser, or `npx` downloads. `test/gateway.test.ts` and `test/supervisor.test.ts` cover:
 - `search_tools` / `describe_tool` do not spawn upstreams
 - first-run background catalog indexing without blocking handshake
 - lazy start with concurrent first calls sharing one upstream PID
@@ -56,6 +56,16 @@ Tested on macOS (Node v24.16.0, `@modelcontextprotocol/sdk` 1.32.3) using `test/
 - `idleTimeout` stopping an idle upstream followed by cold start
 - stubborn child ignoring `SIGTERM` killed by `SIGKILL`, longer per-profile `shutdownGraceMs` honored, and no orphaned grandchildren or stale session records after exit
 - crash cleanup in `tree` mode vs leaving grandchildren untouched on close/crash in `child` mode, PID start-time mismatch guard against PID reuse, and dead-session reaping after `SIGKILL` of `serve` (reaping `tree` mode only, never `child` mode)
+
+## Observed: supervisor races and the actor rewrite (ADR 004)
+
+Measured on macOS, Node v24.16.0, `effect` 4.2.2, `chrome-devtools-mcp@1.17.0`. Old build = `add87ff` (mutable-state supervisor); new build = actor core + Effect runtime. Scripts drove the built `simple-mcp serve` with an SDK client, the way an agent does.
+
+- **Two races reproduced in-process** (`test/supervisor-races.test.ts`): `close()` during a switch left the new upstream running (status `ready` after close, its grandchild alive 2s later, 3/3 runs); a switch requested right after `close()` was accepted. Both pass on the new build.
+- **Through real `serve`, with an upstream that ignores shutdown** (fixture `--ignore-sigterm`), quitting 60ms into a switch: **old build leaked an orphan (parent PID 1) 5/5, new build 0/5.** At 20, 120 and 250ms both were clean: the window is only while the new upstream is starting.
+- **Real headless Chrome**, quitting mid-switch or mid-cold-start at 0.3–3s: no leftovers on **either** build. The bug is masked because `chrome-devtools-mcp` launches Chrome only on its first tool call, and an upstream whose stdin closes (when `serve` exits) shuts itself down.
+- **`my-chrome` (`--autoConnect` to the developer's real Chrome), read-only:** headless → my-chrome → headless round trip worked; quitting while attached, and 60ms / 300ms / 1s into the switch, left 0 processes. The user's Chrome main PID was identical before and after every run.
+- **Stability:** `npm run check` 10/10 green after the rewrite.
 
 ## Not yet observed (human checklist: Claude Code & Codex)
 
