@@ -60,6 +60,17 @@ Longer term, a team could share approved server definitions in a Git repository,
 
 ## Development
 
+Requires Node.js 24 (see `.nvmrc`).
+
+```sh
+npm ci
+npm run check      # lint, typecheck, build, test
+npm run format     # apply Biome formatting and fixes
+npm run main -- --help   # build, then run the CLI
+npm run main -- version
+npm link                  # optional: put `simple-mcp` on your PATH
+```
+
 Start with the [architecture](docs/architecture.md), [roadmap](docs/roadmap.md), and [technology decisions](docs/decisions/001-technology-stack.md). The [research notes](docs/research.md) contain prior art and links to the relevant documentation.
 
 The initial implementation is intentionally a technical spike around one browser MCP server and two configurations. Repository conventions for coding agents are in [AGENTS.md](AGENTS.md).
