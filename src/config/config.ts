@@ -17,6 +17,8 @@ export const ServerSchema = z
     default: z.string().min(1),
     description: z.string().optional(),
     usage: z.string().optional(),
+    startTimeout: z.number().int().positive().optional(),
+    idleTimeout: z.number().int().positive().optional(),
     profiles: z.record(z.string(), ProfileSchema),
   })
   .refine((s) => s.default in s.profiles, {
