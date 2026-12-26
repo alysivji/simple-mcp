@@ -14,4 +14,7 @@ server.registerTool("slow", { description: "Wait 500ms, then return the profile"
   await new Promise((r) => setTimeout(r, 500));
   return { content: [{ type: "text", text: profileId }] };
 });
+server.registerTool("pid", { description: "Return the upstream process PID" }, async () => ({
+  content: [{ type: "text", text: String(process.pid) }],
+}));
 await server.connect(new StdioServerTransport());
