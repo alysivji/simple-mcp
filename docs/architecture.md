@@ -1,5 +1,7 @@
 # Architecture
 
+> **Update:** [ADR 003](decisions/003-gateway-with-tool-search.md) proposes a single gateway endpoint with tool search, lazy upstreams, and generated instructions. Where this document assumes one client-facing endpoint per logical server, ADR 003 takes precedence once accepted.
+
 **Status:** proposed design; validate the protocol and process model in the initial spike before committing to public interfaces.
 
 ## Core abstraction
