@@ -68,6 +68,9 @@ Read `AGENTS.md` first for the project rules. Read `docs/architecture.md` for ho
 - **The gateway's own tool list never changes,** so don't send `tools/list_changed` from gateway switches. Only the 0.2 single-server proxy sends it.
 - **Upstreams get `getDefaultEnvironment()` plus the profile's `env`,** never the whole `process.env`.
 
+### Tooling
+- **Biome also formats Markdown,** except in `docs/` and `.claude/`, which `biome.json` excludes. It would insert a blank line inside skill frontmatter and break it. Run `npm run format` after editing README or other root-level Markdown.
+
 ### TypeScript
 
 - Strict mode with `exactOptionalPropertyTypes`: spread optional fields conditionally (`...(x ? { x } : {})`) instead of assigning `undefined`.
