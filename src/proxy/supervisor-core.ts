@@ -105,6 +105,7 @@ export type Msg =
       /** Profiles whose final launch settings changed compared to the previous config. */
       changedProfiles: string[];
     }
+  | { type: "configBroken"; id: string }
   | { type: "close"; id: string }
   // events produced by effects
   | { type: "started"; gen: number }
@@ -166,6 +167,8 @@ class Transition {
         });
       case "configChanged":
         return this.configChanged(msg.id, msg.config, msg.changedProfiles);
+      case "configBroken":
+        return this.configBroken(msg.id);
       case "close":
         return this.close(msg.id);
       case "started":
@@ -307,6 +310,31 @@ class Transition {
     };
     this.resolve(id, result);
     this.drainSwitchQueue();
+  }
+
+  private configBroken(id: string) {
+    const s = this.s;
+    if (s.closed) return this.reject(id, this.closedError());
+
+    this.fx.push({ type: "clearIdleTimer" });
+    const err = `Server "${this.config.serverName}" configuration is broken`;
+    for (const callId of s.queuedCalls.splice(0)) this.reject(callId, err);
+    if (s.switching) {
+      this.markStale(s.switching.gen);
+      this.reject(s.switching.id, err);
+      s.switching = null;
+    }
+    for (const req of s.switchQueue.splice(0)) this.reject(req.id, err);
+    const lazyGen = this.lazyStartGen();
+    if (lazyGen !== null) this.markStale(lazyGen);
+    if (s.current !== null) {
+      const prev = s.current;
+      s.current = null;
+      this.retire(prev);
+    }
+    this.clearFailure();
+    // Preserve s.active so when the config is fixed, the session keeps its active profile.
+    this.resolve(id, undefined);
   }
 
   private markStale(gen: number) {

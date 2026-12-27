@@ -367,6 +367,10 @@ export function createServerSupervisor(
     });
   }
 
+  function markConfigBroken(): Promise<void> {
+    return request<void>((id) => ({ type: "configBroken", id }));
+  }
+
   function getActiveProfile(): { name: string; profile: Profile } {
     return { name: state.active, profile: getProfile(state.active) };
   }
@@ -418,6 +422,7 @@ export function createServerSupervisor(
     callTool,
     switchProfile,
     updateConfig,
+    markConfigBroken,
     status,
     close,
   };

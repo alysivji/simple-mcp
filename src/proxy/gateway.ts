@@ -278,6 +278,8 @@ export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: Gate
         if (res.profileFallback) {
           profileFallbacks.push({ server: name, ...res.profileFallback });
         }
+      } else if (loaded.serverErrors[name]) {
+        await sup.markConfigBroken();
       } else {
         supervisors.delete(name);
         delete trackedUpstreams[name];
@@ -374,6 +376,7 @@ export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: Gate
           const stillIndexing: string[] = [];
 
           for (const [srvName, sup] of supervisors) {
+            if (serverErrors[srvName]?.length) continue;
             const { name: profName, profile } = sup.getActiveProfile();
             const key = `${srvName}:${profName}`;
             const tools = await readCachedTools(profile);

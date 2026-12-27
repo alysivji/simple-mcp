@@ -414,4 +414,87 @@ describe("live config reload", () => {
       await gw.close();
     }
   });
+
+  it("remembers the active profile while a server config is broken, and reports fallback if removed", async () => {
+    const cfgPath = join(dir, "config.toml");
+    await writeFile(
+      cfgPath,
+      [
+        "version = 1",
+        "",
+        "[servers.chrome]",
+        'default = "headless"',
+        profileBlock("chrome", "headless", "h1"),
+        profileBlock("chrome", "remote", "r1"),
+      ].join("\n"),
+    );
+
+    const client = await connectGateway(cfgPath);
+    // Switch chrome to remote.
+    const sw = await callGateway(client, "use_profile", { server: "chrome", profile: "remote" });
+    expect(sw.isError).toBe(false);
+    const first = await callGateway(client, "call_tool", { name: "chrome.whoami" });
+    expect(first.isError).toBe(false);
+    expect(first.text).toContain("r1");
+
+    // Break chrome's config with a bad default.
+    await writeFile(
+      cfgPath,
+      [
+        "version = 1",
+        "",
+        "[servers.chrome]",
+        'default = "does_not_exist"',
+        profileBlock("chrome", "headless", "h1"),
+        profileBlock("chrome", "remote", "r1"),
+      ].join("\n"),
+    );
+    const broken = await callGateway(client, "call_tool", { name: "chrome.whoami" });
+    expect(broken.isError).toBe(true);
+    expect(broken.text).toContain("default must name one of the profiles");
+
+    // Fix chrome's config (default back to headless, remote still exists).
+    await writeFile(
+      cfgPath,
+      [
+        "version = 1",
+        "",
+        "[servers.chrome]",
+        'default = "headless"',
+        profileBlock("chrome", "headless", "h1"),
+        profileBlock("chrome", "remote", "r1"),
+      ].join("\n"),
+    );
+    const fixed = await callGateway(client, "call_tool", { name: "chrome.whoami" });
+    expect(fixed.isError).toBe(false);
+    expect(fixed.text).toContain("r1");
+
+    // Break again, then fix with remote removed: should fall back to headless and say so.
+    await writeFile(
+      cfgPath,
+      [
+        "version = 1",
+        "",
+        "[servers.chrome]",
+        'default = "still_bad"',
+        profileBlock("chrome", "headless", "h1"),
+      ].join("\n"),
+    );
+    await callGateway(client, "status");
+
+    await writeFile(
+      cfgPath,
+      [
+        "version = 1",
+        "",
+        "[servers.chrome]",
+        'default = "headless"',
+        profileBlock("chrome", "headless", "h1"),
+      ].join("\n"),
+    );
+    const fallback = await callGateway(client, "call_tool", { name: "chrome.whoami" });
+    expect(fallback.isError).toBe(false);
+    expect(fallback.blocks[0]).toContain("chrome (remote -> headless)");
+    expect(fallback.text).toContain("h1");
+  }, 20_000);
 });
