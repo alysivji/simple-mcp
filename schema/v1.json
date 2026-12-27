@@ -9,6 +9,11 @@
       "const": 1,
       "description": "Configuration schema version. Must be 1."
     },
+    "useGlobal": {
+      "default": true,
+      "description": "Whether to load servers from the global config (~/.simple-mcp/config.toml). Repo config only; default true.",
+      "type": "boolean"
+    },
     "servers": {
       "type": "object",
       "propertyNames": {

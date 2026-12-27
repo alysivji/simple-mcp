@@ -96,6 +96,8 @@ simple-mcp install agy           # updates ~/.gemini/config/mcp_config.json
 
 `simple-mcp serve` searches the starting folder and each parent folder up to the git repository root for `.simple-mcp/config.toml` (using the closest file, never merging), then adds `~/.simple-mcp/config.toml` as the global layer (repo servers win). Pass `--config <path>` (or set `SIMPLE_MCP_CONFIG`) to override.
 
+To load **only** the repo's own servers and ignore `~/.simple-mcp/config.toml`, set `useGlobal = false` at the top level of `.simple-mcp/config.toml` (default `true`; rejected in the global config). Changing it takes effect on the next tool call without restarting your agent, and `simple-mcp list`, `simple-mcp check`, and `status` show when global servers are turned off and which file turned them off.
+
 ### Claude Code
 
 ```sh

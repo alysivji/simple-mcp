@@ -63,7 +63,7 @@ flowchart LR
 
 | Module | Responsibility |
 | --- | --- |
-| `src/config/config.ts` | Strict Zod schema for `.simple-mcp/config.toml` (`version: 1`, servers and profiles), server-by-server lenient loading, and layered global (`~/.simple-mcp/config.toml`) + optional repo discovery (`--config` folder/file, `$SIMPLE_MCP_CONFIG`, or parent-folder search up to the git repo root). Repo servers replace whole global servers with the same name ([ADR 005](decisions/005-global-and-repo-config.md)). |
+| `src/config/config.ts` | Strict Zod schema for `.simple-mcp/config.toml` (`version: 1`, optional repo-only `useGlobal`, servers and profiles), server-by-server lenient loading, and layered global (`~/.simple-mcp/config.toml`) + optional repo discovery (`--config` folder/file, `$SIMPLE_MCP_CONFIG`, or parent-folder search up to the git repo root). Repo servers replace whole global servers with the same name, or a repo can set `useGlobal = false` to skip the global layer ([ADR 005](decisions/005-global-and-repo-config.md)). |
 | `src/config/list.ts` | Offline inspection for `simple-mcp list` (config files in use, per-server source, replaced global servers; never exposes `env` values). |
 | `src/config/templates.ts` | Launch-time `${VAR}` and `${VAR:-default}` expansion in `args` and `env` (never `command`, never cached), plus `sameLaunchSettings` to compare final expanded launch settings without exposing env values. |
 | `src/config/errors.ts` | Single setup-error format (`Problem`, `Where`, `Fix`, no-retry notice) shared by the gateway, `status`, and `check`. |

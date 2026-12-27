@@ -148,6 +148,8 @@ export async function checkConfig(
 export type LayeredCheckResult = CheckResult & {
   globalConfig: { path: string; exists: boolean };
   repoConfig?: { path: string; exists: boolean };
+  useGlobal: boolean;
+  useGlobalSource?: string;
 };
 
 /**
@@ -191,6 +193,8 @@ export async function checkLayeredConfig(
     configPath: loaded.configPath,
     globalConfig: { path: loaded.globalPath, exists: loaded.globalFound },
     ...(loaded.repoPath ? { repoConfig: { path: loaded.repoPath, exists: loaded.repoFound } } : {}),
+    useGlobal: loaded.useGlobal,
+    ...(loaded.useGlobalSource ? { useGlobalSource: loaded.useGlobalSource } : {}),
     errors,
     formatted: errors.map(formatSetupError),
   };
@@ -202,10 +206,15 @@ export function formatCheckResult(result: LayeredCheckResult): string {
     return result.formatted.join("\n\n");
   }
   const checked: string[] = [];
-  if (result.globalConfig.exists) checked.push(`global: ${result.globalConfig.path}`);
-  if (result.repoConfig?.exists) checked.push(`repo: ${result.repoConfig.path}`);
-  if (checked.length === 0) {
-    return "OK: no config files found (global or repo)";
+  if (result.useGlobal && result.globalConfig.exists) {
+    checked.push(`global: ${result.globalConfig.path}`);
   }
-  return `OK (${checked.join(", ")})`;
+  if (result.repoConfig?.exists) checked.push(`repo: ${result.repoConfig.path}`);
+  const suffix = !result.useGlobal
+    ? ` (global servers turned off by useGlobal = false in ${result.useGlobalSource ?? result.repoConfig?.path ?? "repo config"})`
+    : "";
+  if (checked.length === 0) {
+    return `OK: no config files found (global or repo)${suffix}`;
+  }
+  return `OK (${checked.join(", ")})${suffix}`;
 }
