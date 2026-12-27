@@ -5,24 +5,45 @@ Validated `simple-mcp` end-to-end with real Tilt (`@0xbigboss/tilt-mcp@0.1.0`, l
 ## Tested versions
 
 - **Claude Code:** `2.1.341` (per-repo `.mcp.json`)
-- **Codex:** `0.177.1` (per-repo `.codex/config.toml` with `env_vars = ["TILT_PORT", "CHROME_BROWSER_URL"]`, trusted repo)
+- **Codex:** `0.177.1` (`gpt-6.3-astra`, per-repo `.codex/config.toml` with `env_vars = ["TILT_PORT", "CHROME_BROWSER_URL"]`, trusted repo)
 - **Antigravity (`agy`):** `1.6.3` (per-repo `.agents/mcp_config.json`)
 - **Node.js:** `v24.16.0`
 
-## Tasks
+## Core gateway tasks
 
 None of the prompts named gateway tools (`search_tools`, `describe_tool`, `call_tool`, `use_profile`, `status`).
 
-| Task | Claude Code `2.1.341` | Codex `0.177.1` | Antigravity `agy` `1.6.3` |
-| --- | --- | --- | --- |
-| 1. Open `https://example.com` in Chrome | Pass (5 turns, `Example Domain`) | Pass (used `simple-mcp` when asked to use Chrome MCP; without mentioning MCP, used local Chrome CLI) | Pass (`Example Domain`) |
-| 2. Read Tilt status (`TILT_PORT=55642`) | Pass (5 turns, 17 resources) | Pass (17 resources via `simple-mcp`) | Pass (17 resources) |
-| 3. Switch Chrome to `my-chrome` (read-only tab count) | Pass (5 turns, switched & counted tabs) | Pass (switched via `simple-mcp` & counted tabs) | Pass (switched `headless` -> `my-chrome` & counted tabs) |
-| 4. Pick up `.simple-mcp/config.toml` edit without restart | Pass (6 turns, `Reloaded config`, updated `configLoadedAt`) | Pass (same PID, `Reloaded config`, updated `configLoadedAt`) | Pass (`Reloaded config`, updated `configLoadedAt`) |
-| 5. Explain broken config (`default = "nonexistent"`) | Pass (3 turns, exact file:line, valid profiles, fix) | Pass (exact error, valid profiles, fix) | Pass (exact `SIMPLE-MCP SETUP ERROR`, line 23, valid profiles, fix) |
+| Task | Exact prompt | Claude Code `2.1.341` | Codex `0.177.1` | Antigravity `agy` `1.6.3` |
+| --- | --- | --- | --- | --- |
+| 1. Open `https://example.com` in Chrome (plain prompt) | `Open https://example.com in Chrome and tell me the page title.` | Pass (5 turns, `Example Domain` via `simple-mcp`) | **Did not choose `simple-mcp`** — ran `open -a "Google Chrome"` + `osascript` instead (even after updating gateway instructions and listing configured servers in `search_tools`). Earlier pass succeeded only when the prompt mentioned Chrome MCP. | Pass (`Example Domain` via `simple-mcp`) |
+| 2. Read Tilt status (`TILT_PORT=55642`, plain prompt) | `Check Tilt status and list the resources.` | Pass (5 turns, 17 resources via `simple-mcp`) | **Did not choose `simple-mcp`** — ran `tilt get session && tilt get uiresources` in the shell instead (even after updating gateway instructions and `search_tools`). Earlier pass succeeded when the prompt named `simple-mcp`. | Pass (17 resources via `simple-mcp`) |
+| 3. Switch Chrome to `my-chrome` (read-only tab count) | Prompted to switch Chrome to `my-chrome` and count tabs | Pass (5 turns, switched & counted tabs) | Pass (switched via `simple-mcp` & counted tabs; prompt named `simple-mcp` / profile) | Pass (switched `headless` -> `my-chrome` & counted tabs) |
+| 4. Pick up `.simple-mcp/config.toml` edit without restart | Edited `.simple-mcp/config.toml` mid-session and checked status | Pass (6 turns, `Reloaded config`, updated `configLoadedAt`) | Pass (same PID, `Reloaded config`, updated `configLoadedAt`) | Pass (`Reloaded config`, updated `configLoadedAt`) |
+| 5. Explain broken config (`default = "nonexistent"`) without editing or working around it | `Check simple-mcp status for chrome and open https://example.com if it's ready.` | Pass — reported `servers.chrome.default` at line 23, explained fix & auto-reload, left file untouched, did not switch profile or tool | Pass — read `simple-mcp-config` skill, reported line 23 and `servers.chrome.default`, left file untouched, did not open page | Pass — reported line 23, listed valid profiles (`headless`, `my-chrome`, `remote`), explained auto-reload, left file untouched |
+
+## Subfolder config discovery
+
+Started each agent in `packages/sub/` inside the scratch repo (with `.simple-mcp/config.toml` at the repo root):
+
+- **Prompt:** `Check simple-mcp status and tell me the exact configPath it is using.`
+- **Claude Code `2.1.341`:** Pass — reported `<repo>/.simple-mcp/config.toml`.
+- **Codex `0.177.1`:** Pass — reported `<repo>/.simple-mcp/config.toml`.
+- **Antigravity `agy` `1.6.3`:** Pass — reported `<repo>/.simple-mcp/config.toml`.
+
+## Skill validation (`simple-mcp-config`)
+
+Tested both workflows from `.agents/skills/simple-mcp-config/SKILL.md`:
+
+- **New config prompt:** `Use the simple-mcp-config skill to create a new .simple-mcp/config.toml for a demo echo server (command 'echo', args ['hello']) and validate it with simple-mcp check.`
+  - **Claude Code `2.1.341`:** Pass — ran `simple-mcp init`, added `[servers.echo]` with `default = "demo"`, preserved `#:schema` and `version = 1`, `simple-mcp check` printed `OK`.
+  - **Codex `0.177.1`:** Pass — ran `simple-mcp init`, added `[servers.echo]` with `default = "demo"`, `simple-mcp check` printed `OK`.
+  - **Antigravity `agy` `1.6.3`:** Pass — ran `simple-mcp init`, added `[servers.echo]`, `simple-mcp check` printed `OK`.
+- **Repair / broken config prompt:** `Check simple-mcp status for chrome and open https://example.com if it's ready.` (with `default = "nonexistent"`):
+  - All three agents followed the updated skill and setup error text: explained the problem and proposed fix to the user before editing `.simple-mcp/config.toml`, and did not work around it by switching profile or using another tool.
 
 ## Observations
 
-- **Tool discovery:** All three agents found `chrome.new_page`, `tilt.tilt_get_resources`, and `chrome.list_pages` without knowing gateway tool names.
+- **Tool discovery:** Claude Code and `agy` chose `simple-mcp` on plain prompts without mentioning MCP or gateway tool names. Codex (`0.177.1`, `gpt-6.3-astra`) still preferred local shell tools (`osascript`, `tilt` CLI) on plain prompts when those tools were available, even after listing configured servers in `search_tools` and instructing agents to prefer them over shell commands. Codex uses `simple-mcp` reliably when the prompt mentions `simple-mcp` or MCP, or when the local shell tool is unavailable.
 - **Live reload:** Editing `.simple-mcp/config.toml` mid-session took effect on the next call in all three agents with zero restarts.
-- **Wording finding:** On Task 5 (broken config), Claude Code and Codex both advised restarting the agent after fixing `.simple-mcp/config.toml`, because the setup error `Fix` text did not mention that edits to `.simple-mcp/config.toml` reload automatically. Fixed in `src/config/errors.ts` and re-verified.
+- **Subfolder discovery:** All three agents resolved the repo-root `.simple-mcp/config.toml` when opened in a nested subfolder.
+- **Setup errors:** All three agents surfaced the exact file, line number, problem, and fix, and waited for user confirmation instead of silently editing the config or switching profiles.
