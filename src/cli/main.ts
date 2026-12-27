@@ -69,6 +69,45 @@ export const main = defineCommand({
         }
       },
     }),
+    setup: defineCommand({
+      meta: {
+        description:
+          "Import existing MCP servers from Claude Code, Codex, and Antigravity and configure each agent to use simple-mcp",
+      },
+      args: {
+        agents: {
+          type: "string",
+          description: "Comma-separated agents to configure (claude-code,codex,agy)",
+        },
+        "folder-servers": {
+          type: "string",
+          description:
+            "Placement for folder-specific servers: global, repo, or skip (default: skip with --yes)",
+        },
+        yes: {
+          type: "boolean",
+          alias: "y",
+          description: "Apply changes without prompting",
+          default: false,
+        },
+      },
+      async run({ args }) {
+        const { runSetupCli } = await import("./setup.js");
+        try {
+          const code = await runSetupCli({
+            ...(args.agents ? { agents: args.agents } : {}),
+            ...(args["folder-servers"] ? { folderServers: args["folder-servers"] } : {}),
+            yes: args.yes,
+          });
+          if (code !== 0) {
+            process.exitCode = code;
+          }
+        } catch (err) {
+          console.error(err instanceof Error ? err.message : String(err));
+          process.exitCode = 1;
+        }
+      },
+    }),
     install: defineCommand({
       meta: {
         description:
