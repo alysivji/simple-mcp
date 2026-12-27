@@ -79,7 +79,7 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-function resolveHomeDir(options: { homeDir?: string; env?: NodeJS.ProcessEnv }): string {
+export function resolveHomeDir(options: { homeDir?: string; env?: NodeJS.ProcessEnv }): string {
   return (
     options.homeDir ??
     options.env?.SIMPLE_MCP_HOME ??
@@ -122,7 +122,7 @@ function isBinaryOnPath(binary: string, pathEnv: string | undefined): boolean {
   return false;
 }
 
-function isHarnessInstalled(
+export function isHarnessInstalled(
   harness: HarnessName,
   configPath: string,
   env: NodeJS.ProcessEnv,
