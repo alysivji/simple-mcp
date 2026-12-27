@@ -1,25 +1,30 @@
 #:schema https://raw.githubusercontent.com/alysivji/simple-mcp/main/schema/v1.json
 
 # Example repository config (.simple-mcp/config.toml).
-# Copy to .simple-mcp/config.toml at your repo root and run "simple-mcp check".
+# Copy this file to .simple-mcp/config.toml at your repo root and run `simple-mcp check`.
 
 version = 1
 
+# Tilt: local dev environment status and service logs.
 [servers.tilt]
 default = "local"
 description = "Local dev environment: service status and logs"
 
+# Connects to your local Tilt instance.
+# Reads TILT_PORT from the environment and falls back to 10350 if unset.
 [servers.tilt.profiles.local]
-description = "Local Tilt instance (reads TILT_PORT from env, defaulting to 10350)"
+description = "Local Tilt instance (uses TILT_PORT, default 10350)"
 command = "npx"
 args = ["-y", "@0xbigboss/tilt-mcp@0.1.0"]
 env = { TILT_PORT = "${TILT_PORT:-10350}" }
 
+# Chrome DevTools: switch between a throwaway browser, your own Chrome, or a remote one.
 [servers.chrome]
 default = "headless"
 description = "Browser automation"
 
-# Throwaway background browser
+# A clean, isolated background browser with no cookies or sign-ins.
+# Safe default for automated checks and testing.
 [servers.chrome.profiles.headless]
 description = "Throwaway headless Chrome"
 shutdownGraceMs = 3000
@@ -32,15 +37,18 @@ args = [
   "--no-usage-statistics",
 ]
 
-# Your running Chrome (enable chrome://inspect/#remote-debugging first)
+# Connects to your already-running Chrome window (with your tabs and sign-ins).
+# Enable remote debugging at chrome://inspect/#remote-debugging first.
+# Set `agentSelectable = false` if you want to allow switching here only via the CLI.
 [servers.chrome.profiles.my-chrome]
 description = "Your running Chrome (enable chrome://inspect/#remote-debugging first)"
 command = "npx"
 args = ["-y", "chrome-devtools-mcp@1.17.0", "--autoConnect", "--no-usage-statistics"]
 
-# A Chrome already running with remote debugging on a custom URL
+# Connects to a Chrome instance listening on a specific debugging URL (for example,
+# http://127.0.0.1:9222). Set CHROME_BROWSER_URL in your environment before starting the agent.
 [servers.chrome.profiles.remote]
-description = "Remote Chrome via CHROME_BROWSER_URL"
+description = "Chrome at CHROME_BROWSER_URL"
 command = "npx"
 args = [
   "-y",

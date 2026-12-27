@@ -1,101 +1,154 @@
 # simple-mcp
 
-Make MCP simple: configure servers once, add one entry to each agent, and let simple-mcp handle tool discovery, instructions, profiles, and processes.
+**Like `CLAUDE.md`, but for your MCP servers.**
 
-**Status:** spike (roadmap 0.3). The gateway works locally: one MCP entry, tool search, lazy upstreams, runtime profile switching and per-session state. It has not yet been validated in real agent sessions. See [Try it](#try-it) and the [architecture](docs/architecture.md).
+Configure your project's MCP servers and named profiles once in `.simple-mcp/config.toml`, add one `simple-mcp` entry per agent, and let `simple-mcp` handle tool search, lazy startup, live config reloads, clear setup errors, and runtime profile switching — without restarting your agent.
 
-## Why?
+**Status:** MVP validated in Claude Code, Codex, and Antigravity (`agy`) ([validation results](docs/agent-validation.md)). See [docs/roadmap.md](docs/roadmap.md) and [docs/architecture.md](docs/architecture.md).
 
-MCP makes tools portable across agents, but configuring those tools is still tedious. Each client has its own configuration format, server settings are often buried in documentation, and changing a launch argument can mean disconnecting or restarting an agent.
+## Which file does what
 
-A concrete example: while working with Chrome DevTools MCP, a developer might want to start with a headless browser, switch to a desktop browser for manual inspection, and later connect to a remote browser. The agent should keep using the same logical Chrome MCP server.
+| File                      | Where     | Committed? | Purpose                                                                                             |
+| ------------------------- | --------- | ---------- | --------------------------------------------------------------------------------------------------- |
+| `.simple-mcp/config.toml` | Repo root | Yes        | Your MCP servers, named profiles, and `${VAR}` / `${VAR:-default}` templates. Shared by all agents. |
+| `.mcp.json`               | Repo root | Yes        | Claude Code's single `simple-mcp` entry.                                                            |
+| `.codex/config.toml`      | Repo root | Yes        | Codex's single `simple-mcp` entry and `env_vars` allowlist.                                         |
+| `.agents/mcp_config.json` | Repo root | Yes        | Antigravity (`agy`)'s single `simple-mcp` entry.                                                    |
+| `~/.simple-mcp/`          | Home dir  | No         | Local runtime session files and tool cache. Never committed.                                        |
 
-There is also a cost to every MCP server you add: its whole tool list goes into the model's context at the start of every session, and its process is started whether or not it's used.
+No machine-specific paths or secrets belong in `.simple-mcp/config.toml`. Machine-specific values (such as `TILT_PORT` or `CHROME_BROWSER_URL`) come from environment variables.
 
-`simple-mcp` is a small, local gateway that fixes both. Agents see one MCP server with a few tools (search, describe, call, and profile selection). Upstream servers start only when called, and the instructions the model sees are generated from your config.
+## Install
 
-## Intended experience
-
-```sh
-simple-mcp add chrome -- npx chrome-devtools-mcp --headless --isolated
-simple-mcp import claude      # bring over servers you already configured
-simple-mcp install claude     # replace them with one simple-mcp entry
-```
-
-The agent sees a few gateway tools instead of hundreds of upstream ones:
-
-```text
-search_tools("open a web page")  ->  chrome.new_page, chrome.navigate_page  (chrome: headless active)
-describe_tool("chrome.new_page") ->  input schema
-call_tool("chrome.new_page", {...})  ->  starts chrome on first use, forwards the call
-use_profile("chrome", "my-chrome")   ->  if that profile allows agent selection
-```
-
-Profiles are ambient: the model calls the same tool, and the gateway routes it to the active profile. Each agent session has its own active profiles and upstream processes. Humans can inspect and switch any session from the CLI:
+Requires Node.js 24 (see `.nvmrc`). From this repository:
 
 ```sh
-simple-mcp sessions
-simple-mcp switch chrome my-chrome --session 7f3a
+npm ci && npm run build && npm link
 ```
 
-Browser state such as open tabs does not transfer between profiles.
-
-Longer term, a team could share approved server definitions in a Git repository, and developers could import them in## Try it
-
-Reach Chrome DevTools MCP through the gateway, and switch between a headless browser and your own Chrome without restarting the agent. For `my-chrome`, first enable remote debugging at `chrome://inspect/#remote-debugging` (Chrome 144+).
+Verify the CLI is on your `PATH`:
 
 ```sh
-npm ci && npm run build && npm link          # puts `simple-mcp` on your PATH
-simple-mcp index --config "$PWD/examples/chrome.json"   # optional: serve also indexes in the background
+simple-mcp version
+```
 
-# One MCP entry for the agent (Claude Code shown):
-claude mcp add simple-mcp -- simple-mcp serve --config "$PWD/examples/chrome.json"
+## Quick start (in your repository)
 
-# From another terminal, while the agent is running:
+Create `.simple-mcp/config.toml` at your repo root:
+
+```sh
+simple-mcp init
+```
+
+Or start from the Tilt + Chrome example in [examples/config.toml](examples/config.toml).
+
+Validate the file (checks syntax, unknown keys, missing env vars, and whether commands are installed — without starting any server):
+
+```sh
+simple-mcp check
+```
+
+To inspect the JSON Schema for `.simple-mcp/config.toml` (also referenced via `#:schema` on line 1 for editor autocomplete):
+
+```sh
+simple-mcp schema
+```
+
+## Agent setup (once per repo)
+
+Start your agent from the repository root so `simple-mcp serve` finds `.simple-mcp/config.toml` automatically. If you launch from a subfolder, pass `--config /path/to/repo` in `args`.
+
+### Claude Code
+
+```sh
+claude mcp add --scope project simple-mcp -- simple-mcp serve
+```
+
+This writes `.mcp.json` at the repo root:
+
+```json
+{
+  "mcpServers": {
+    "simple-mcp": {
+      "type": "stdio",
+      "command": "simple-mcp",
+      "args": ["serve"]
+    }
+  }
+}
+```
+
+- **Environment variables:** inherited from your shell automatically.
+- **First run:** approve the project MCP server when Claude Code prompts you.
+
+### Codex
+
+Create `.codex/config.toml` at the repo root:
+
+```toml
+[mcp_servers.simple-mcp]
+command = "simple-mcp"
+args = ["serve"]
+env_vars = ["TILT_PORT", "CHROME_BROWSER_URL"]
+```
+
+- **Environment variables:** Codex strips shell variables by default. List every variable referenced by `.simple-mcp/config.toml` in `env_vars`.
+- **Trust:** Codex only reads `.codex/config.toml` in repositories marked as trusted.
+
+### Antigravity (`agy`)
+
+Create `.agents/mcp_config.json` at the repo root:
+
+```json
+{
+  "mcpServers": {
+    "simple-mcp": {
+      "command": "simple-mcp",
+      "args": ["serve"]
+    }
+  }
+}
+```
+
+- **Environment variables:** inherited from your shell automatically in default standalone sessions.
+
+## What needs a restart (and what doesn't)
+
+| Change                                                                                          | Restart agent? | What happens                                                                                                                                                       |
+| ----------------------------------------------------------------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Edit `.simple-mcp/config.toml` (add/edit servers, fix a typo, change `${VAR:-default}` default) | **No**         | Applied automatically on the next gateway tool call. Only servers whose active launch settings changed are restarted; other servers and open pages stay untouched. |
+| Switch profiles (`use_profile` or `simple-mcp switch`)                                          | **No**         | Starts the new profile first, swaps only if it initializes, and lets in-flight calls finish on the old process.                                                    |
+| Change a shell environment variable (e.g. `TILT_PORT`, `CHROME_BROWSER_URL`)                    | **Yes**        | `simple-mcp serve` inherits its environment when the agent starts it.                                                                                              |
+| Edit `.mcp.json`, `.codex/config.toml`, or `.agents/mcp_config.json`                            | **Yes**        | The agent reads its own MCP config at startup.                                                                                                                     |
+
+If `.simple-mcp/config.toml` is missing or broken, `simple-mcp serve` still starts and explains the exact problem, file/line, and fix through its tools — you never see a bare `Connection closed`.
+
+## How agents use it
+
+Instead of loading dozens of upstream tools into context up front, the agent sees five gateway tools:
+
+- `search_tools` — find tools across configured servers using everyday phrases or exact names (e.g. `"open a web page"` -> `chrome.new_page`)
+- `describe_tool` — fetch the input schema for a tool
+- `call_tool` — lazily starts the active profile on first use and forwards the call
+- `use_profile` — switch a server's active profile (when `agentSelectable` is not `false`)
+- `status` — show config path, load time, active profiles, and any setup errors
+
+Humans can also inspect and switch any running session from another terminal:
+
+```sh
 simple-mcp sessions
 simple-mcp status
-simple-mcp switch chrome my-chrome            # add --session <id> if several are running
+simple-mcp switch chrome my-chrome   # add --session <id> if several are running
 simple-mcp switch chrome headless
 ```
 
-The agent sees five tools (`search_tools`, `describe_tool`, `call_tool`, `use_profile`, `status`) instead of Chrome's 38. Chrome starts on the first call. A switch starts the new upstream first and swaps only if it initializes, and calls already in progress finish on the old one. Tab and page state does not carry over. simple-mcp only cleans up processes it started, so your own Chrome is never touched.
-
-Tab and page state does not carry over.
-
-## Goals
-
-- One MCP entry per agent. Tools are discovered through search, not loaded into context up front.
-- Upstream servers start on demand and stop when idle.
-- Model-facing instructions generated from short descriptions in the config.
-- Named profiles per logical MCP server, including different launch arguments, environments, or remote endpoints.
-- Switch profiles at runtime, with explicit connection status and predictable failure behavior.
-- Work with MCP servers written in any language, not just TypeScript.
-- A scriptable CLI and a small terminal UI; both use the same management operations.
-- Simple configuration and eventual import/export of documented, reusable server definitions.
-- Easy npm/npx distribution, with no separate language toolchain required for the runtime itself beyond Node.js.
-- Useful on a developer's machine and inside an isolated agent workspace.
-
-## Non-goals
-
-- A new agent framework, LLM provider, memory system, or workflow engine.
-- A public server marketplace, hosted control plane, enterprise identity platform, or container orchestrator.
-- Migrating browser sessions or application state between unrelated upstream servers.
-- Reimplementing the MCP protocol.
-- Competing on feature count with existing MCP gateways. This is a small local gateway focused on simplicity.
-
 ## Development
-
-Requires Node.js 24 (see `.nvmrc`).
 
 ```sh
 npm ci
-npm run check      # lint, typecheck, build, test
-npm run format     # apply Biome formatting and fixes
+npm run check            # lint, typecheck, build, test
+npm run format           # apply Biome formatting and fixes
 npm run main -- --help   # build, then run the CLI
-npm run main -- version
-npm link                  # optional: put `simple-mcp` on your PATH
 ```
 
-Start with the [architecture](docs/architecture.md), [roadmap](docs/roadmap.md), and decisions ([stack](docs/decisions/001-technology-stack.md), [gateway](docs/decisions/003-gateway-with-tool-search.md), [actor supervisor](docs/decisions/004-actor-supervisor.md)). The [research notes](docs/research.md) contain prior art and links to the relevant documentation.
-
-Repository conventions for coding agents are in [AGENTS.md](AGENTS.md). Local development tips and known pitfalls are in the [simple-mcp-local-dev skill](.agents/skills/simple-mcp-local-dev/SKILL.md).
+See [docs/architecture.md](docs/architecture.md), [docs/roadmap.md](docs/roadmap.md), and the ADRs ([stack](docs/decisions/001-technology-stack.md), [gateway](docs/decisions/003-gateway-with-tool-search.md), [actor supervisor](docs/decisions/004-actor-supervisor.md)). Repository conventions are in [AGENTS.md](AGENTS.md).

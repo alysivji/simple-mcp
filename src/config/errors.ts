@@ -30,11 +30,15 @@ export function formatSetupError(err: SetupError): string {
     err.field,
   ].filter(Boolean);
   const where = fieldParts.length > 0 ? `${locPath} (${fieldParts.join(".")})` : locPath;
+  const reloadHint =
+    err.code === "config_missing" || err.code === "toml_syntax" || err.code === "config_invalid"
+      ? " Edits to .simple-mcp/config.toml reload automatically on the next call (no restart needed)."
+      : "";
   return [
     `SIMPLE-MCP SETUP ERROR: ${err.subject} is not set up correctly.`,
     `Problem: ${err.problem}`,
     `Where:   ${where}`,
-    `Fix:     ${err.fix}`,
+    `Fix:     ${err.fix}${reloadHint}`,
     "Retrying will not help. Tell the user if you cannot fix this yourself.",
   ].join("\n");
 }

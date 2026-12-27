@@ -38,7 +38,7 @@ Validate [ADR 003](decisions/003-gateway-with-tool-search.md) before building it
 - [x] Session registration plus `simple-mcp sessions` and `switch --session`.
 - [x] Rebuild the supervisor as an actor ([ADR 004](decisions/004-actor-supervisor.md)): pure core plus Effect runtime. Fixes the close-during-switch leak; measured in the [spike notes](spike-0.3.md).
 - [ ] Follow-ups from ADR 004: record tracked PIDs for every live upstream (not only the current one, closing the SIGKILL-during-switch gap), and a debug log of `msg → effects` per transition.
-- [ ] Run Claude Code, Codex, and Antigravity (`agy`) on a fixed task set. Record whether each follows search → describe → call, extra round trips, behavior on `tools/list_changed`, and initial tool-context size with and without the gateway. (Initial tool-context size recorded in [spike notes](spike-0.3.md); live agent runs pending.)
+- [x] Run Claude Code, Codex, and Antigravity (`agy`) on a fixed task set. Record whether each follows search → describe → call, extra round trips, behavior on `tools/list_changed`, and initial tool-context size with and without the gateway. (Initial tool-context size recorded in [spike notes](spike-0.3.md); live agent runs recorded in [agent validation](agent-validation.md), ADR 003 accepted.)
 
 **Done when:** the measurements are recorded, and ADR 003 is accepted, revised, or rejected based on them.
 
@@ -48,15 +48,15 @@ Make simple-mcp usable day to day in Claude Code, Codex, and Antigravity (`agy`)
 
 ### Groundwork
 
-- [ ] Update this roadmap to match the current codebase and plan.
-- [ ] Test how Claude Code, Codex, and `agy` each start an MCP server from their per-repo config file (`.mcp.json`, `.codex/config.toml`, `.agents/mcp_config.json`): working directory, environment variable forwarding, and whether `agy`'s shared background server mixes up repos. Record tested versions and working setups in `docs/spike-agents.md`.
+- [x] Update this roadmap to match the current codebase and plan.
+- [x] Test how Claude Code, Codex, and `agy` each start an MCP server from their per-repo config file (`.mcp.json`, `.codex/config.toml`, `.agents/mcp_config.json`): working directory, environment variable forwarding, and whether `agy`'s shared background server mixes up repos. Record tested versions and working setups in `docs/spike-agents.md`.
 
 ### 1.1 — Config, templates, and setup errors
 
-- [ ] Move repo config to `.simple-mcp/config.toml` (TOML format). Accept a repo folder or file in `serve --config <path>`, defaulting to `.simple-mcp/config.toml` in the working directory; show the resolved path in `status`, `sessions`, `check`, and setup errors.
-- [ ] Support `${VAR}` and `${VAR:-default}` templates in profile `args` and `env` (resolved at launch/comparison time so values stay out of cache keys and error messages).
-- [ ] Reject unknown keys and add rejection tests for malformed inputs, unknown server/profile, unset required variables, and missing executables.
-- [ ] Make `serve` always start and answer through its tools even when config is missing, unreadable, or invalid. Surface loud, specific setup errors (what is wrong, where, how to fix) in instructions, `status`, `check`, and affected tool calls; add profile/default context when an upstream tool errors.
+- [x] Move repo config to `.simple-mcp/config.toml` (TOML format). Accept a repo folder or file in `serve --config <path>`, defaulting to `.simple-mcp/config.toml` in the working directory; show the resolved path in `status`, `sessions`, `check`, and setup errors.
+- [x] Support `${VAR}` and `${VAR:-default}` templates in profile `args` and `env` (resolved at launch/comparison time so values stay out of cache keys and error messages).
+- [x] Reject unknown keys and add rejection tests for malformed inputs, unknown server/profile, unset required variables, and missing executables.
+- [x] Make `serve` always start and answer through its tools even when config is missing, unreadable, or invalid. Surface loud, specific setup errors (what is wrong, where, how to fix) in instructions, `status`, `check`, and affected tool calls; add profile/default context when an upstream tool errors.
 
 ### 1.2 — Runtime, reload, and management
 
@@ -66,17 +66,17 @@ Make simple-mcp usable day to day in Claude Code, Codex, and Antigravity (`agy`)
 - [x] Keep upstream sessions and resources isolated per session, and document the model.
 - [x] Handle SIGINT/SIGTERM and process/connection failures without orphaning owned subprocesses (the SIGKILL-during-switch gap is tracked under 0.3 follow-ups).
 - [x] Only advertise protocol capabilities we implement and validate; in-flight calls keep their target.
-- [ ] Reload `.simple-mcp/config.toml` automatically when it changes (checked on call, implemented as a supervisor actor message): restart only servers whose final launch settings changed, keep running servers on the last valid config if the file becomes unparseable, and show load time in `status`.
-- [ ] Fix tool search so multi-word queries like `open a web page` find `chrome.new_page`.
+- [x] Reload `.simple-mcp/config.toml` automatically when it changes (checked on call, implemented as a supervisor actor message): restart only servers whose final launch settings changed, keep running servers on the last valid config if the file becomes unparseable, and show load time in `status`.
+- [x] Fix tool search so multi-word queries like `open a web page` find `chrome.new_page`.
 - [ ] Add `shutdown` to the local management interface.
 
 ### 1.3 — Authoring, CLI, and agent validation
 
-- [ ] Generate a JSON Schema (with field descriptions) from the Zod config schema, commit it at a stable URL, and fail CI if out of date.
-- [ ] Add `simple-mcp init`, `simple-mcp check` (with machine-readable output), and `simple-mcp schema`.
-- [ ] Add an example `.simple-mcp/config.toml` covering Tilt and Chrome (headless, `my-chrome`, and remote URL from env) and document once-per-repo setup for Claude Code, Codex, and `agy` in the README.
-- [ ] Add a skill usable by all three agents covering authoring `.simple-mcp/config.toml`, running `check`, and handling setup errors.
-- [ ] Run end-to-end validation in Claude Code, Codex, and `agy` with Tilt and Chrome (profile switching, live config edit, and broken config); record results and settle ADR 003.
+- [x] Generate a JSON Schema (with field descriptions) from the Zod config schema, commit it at a stable URL, and fail CI if out of date.
+- [x] Add `simple-mcp init`, `simple-mcp check` (with machine-readable output), and `simple-mcp schema`.
+- [x] Add an example `.simple-mcp/config.toml` covering Tilt and Chrome (headless, `my-chrome`, and remote URL from env) and document once-per-repo setup for Claude Code, Codex, and `agy` in the README.
+- [x] Add a skill usable by all three agents covering authoring `.simple-mcp/config.toml`, running `check`, and handling setup errors.
+- [x] Run end-to-end validation in Claude Code, Codex, and `agy` with Tilt and Chrome (profile switching, live config edit, and broken config); record results and settle ADR 003.
 
 **Release criterion:** a developer can add one simple-mcp entry per repo in Claude Code, Codex, or `agy`, author `.simple-mcp/config.toml` with schema/CLI/skill support, reach Tilt and Chrome through search, switch profiles or edit the config without restarting the agent, and get actionable errors when setup is broken. Automated tests use fixtures only; live Tilt, Chrome, and agent runs stay opt-in.
 
