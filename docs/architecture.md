@@ -81,7 +81,7 @@ flowchart LR
 | `src/runtime/control.ts` | Local management channel: one JSON request per connection over a Unix socket. |
 | `src/config/safe-write.ts` | Diff preview formatting and safe atomic file writes that refuse to write if the file changed after preview. |
 | `src/config/add.ts` | Plans `simple-mcp add <name> -- <command...>` edits to the closest repo config or global config, preserving comments and `${VAR}` templates. |
-| `src/config/install.ts` | Plans `simple-mcp install <harness-name>` user-level entries for `claude-code`, `codex` (including `env_vars` names), and `agy`, with existing-server warnings and no secret leakage. |
+| `src/config/install.ts` | Plans `simple-mcp install <harness-name>` user-level entries for `claude-code`, `codex` (including `env_vars` names), and `agy` using a pinned `npx` GitHub release URL (`buildServeEntry`), with existing-server warnings and no secret leakage. |
 | `src/cli/confirm.ts` | Interactive confirmation helper (`--yes`, TTY prompt, non-TTY refusal) shared by `add` and `install`. |
 | `src/cli/main.ts` | Citty commands. Each command lazy-loads its module, so `--help` stays fast. |
 
