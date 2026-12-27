@@ -895,4 +895,84 @@ describe("setup regression fixes", () => {
     expect(addErr).toContain("not valid TOML");
     expect(addErr).not.toContain(fakeBrokenSecret);
   });
+
+  it("imports shared chrome-devtools and tilt (TILT_PORT=10350) across Claude Code and Codex plus folder-specific firefox, and is idempotent", async () => {
+    const home = await makeTempHome();
+    const repoDir = join(home, "repos", "web");
+    await mkdir(repoDir, { recursive: true });
+
+    await writeFile(
+      join(home, ".claude.json"),
+      JSON.stringify(
+        {
+          mcpServers: {
+            "chrome-devtools": {
+              type: "stdio",
+              command: "npx",
+              args: ["-y", "chrome-devtools-mcp@latest", "--autoConnect", "--no-usage-statistics"],
+            },
+            tilt: {
+              type: "stdio",
+              command: "npx",
+              args: ["-y", "@0xbigboss/tilt-mcp"],
+              env: { TILT_PORT: "10350" },
+            },
+          },
+          projects: {
+            [repoDir]: {
+              mcpServers: {
+                firefox: {
+                  type: "stdio",
+                  command: "npx",
+                  args: ["-y", "firefox-devtools-mcp"],
+                },
+              },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    await mkdir(join(home, ".codex"), { recursive: true });
+    await writeFile(
+      join(home, ".codex", "config.toml"),
+      [
+        "[mcp_servers.chrome-devtools]",
+        'command = "npx"',
+        'args = ["-y", "chrome-devtools-mcp@latest", "--autoConnect", "--no-usage-statistics"]',
+        "",
+        "[mcp_servers.tilt]",
+        'command = "npx"',
+        'args = ["-y", "@0xbigboss/tilt-mcp"]',
+        "",
+        "[mcp_servers.tilt.env]",
+        'TILT_PORT = "10350"',
+        "",
+      ].join("\n"),
+    );
+
+    const plan = await planSetup({
+      homeDir: home,
+      env: { PATH: "" },
+      folderPlacements: { [folderServerKey(repoDir, "firefox")]: "repo" },
+      pkgVersion: "0.1.0",
+    });
+
+    expect(plan.unimported).toEqual([]);
+    expect(plan.imports.map((i) => i.name).sort()).toEqual(["chrome-devtools", "firefox", "tilt"]);
+    const tilt = plan.imports.find((i) => i.name === "tilt");
+    expect(tilt?.converted.env.TILT_PORT).toBe("10350");
+
+    await applySetupPlan(plan);
+
+    const secondPlan = await planSetup({
+      homeDir: home,
+      env: { PATH: "" },
+      pkgVersion: "0.1.0",
+    });
+    expect(secondPlan.configChanges).toEqual([]);
+    expect(secondPlan.agentChanges).toEqual([]);
+  });
 });

@@ -30,7 +30,7 @@ npm install -g https://github.com/alysivji/simple-mcp/releases/download/v0.1.0/s
 simple-mcp setup
 ```
 
-`simple-mcp setup` finds Claude Code, Codex, and Antigravity (`agy`), lets you choose which agents to configure, imports your existing stdio MCP servers (replacing secret values with `${VAR}` references), removes the imported entries from each agent with user-only backups, and adds the pinned `simple-mcp` entry.
+`simple-mcp setup` finds Claude Code, Codex, and Antigravity (`agy`), lets you choose which agents to configure, imports your existing active stdio MCP servers (converting `startup_timeout_sec` to `startTimeout` and replacing secret values in `env` and `args` with distinct `${VAR}` references), removes the imported entries from each agent with user-only backups, and adds the pinned `simple-mcp` entry. Disabled servers, servers with tool limits or per-tool timeouts, remote/HTTP servers, conflicting definitions, and unsafe inline shell secret assignments are left untouched in the agent config and listed with the reason.
 
 > **Note:** Always use the release URL above rather than an unscoped npm package name, which belongs to an unrelated project on npm.
 
