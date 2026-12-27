@@ -188,9 +188,10 @@ function isUnparseable(loaded: LoadedConfig): boolean {
 }
 
 function layeredFileKey(loaded: LoadedLayeredConfig): string {
-  const gKey = loaded.globalFound ? configFileKey(loaded.globalConfig) : "missing";
+  const gKey =
+    loaded.useGlobal && loaded.globalFound ? configFileKey(loaded.globalConfig) : "disabled";
   const rKey = loaded.repoConfig ? configFileKey(loaded.repoConfig) : "missing";
-  return `${loaded.globalPath}:${gKey}||${loaded.repoPath ?? ""}:${rKey}`;
+  return `${loaded.useGlobal}:${loaded.globalPath}:${gKey}||${loaded.repoPath ?? ""}:${rKey}`;
 }
 
 export function createGateway(
@@ -219,6 +220,10 @@ export function createGateway(
   let globalFound = isLayeredConfig(configOrLoaded) ? configOrLoaded.globalFound : false;
   let repoConfigPath = isLayeredConfig(configOrLoaded) ? configOrLoaded.repoPath : undefined;
   let repoFound = isLayeredConfig(configOrLoaded) ? configOrLoaded.repoFound : false;
+  let useGlobal = isLayeredConfig(configOrLoaded) ? configOrLoaded.useGlobal : true;
+  let useGlobalSource = isLayeredConfig(configOrLoaded)
+    ? configOrLoaded.useGlobalSource
+    : undefined;
   let globalRawText = isLayeredConfig(configOrLoaded)
     ? configOrLoaded.globalConfig.rawText
     : undefined;
@@ -233,7 +238,10 @@ export function createGateway(
     ...(opts?.homeDir ? { homeDir: opts.homeDir } : {}),
   };
   let lastValidGlobal: LoadedConfig | undefined =
-    layered && configOrLoaded.globalFound && !isUnparseable(configOrLoaded.globalConfig)
+    layered &&
+    configOrLoaded.useGlobal &&
+    configOrLoaded.globalFound &&
+    !isUnparseable(configOrLoaded.globalConfig)
       ? configOrLoaded.globalConfig
       : undefined;
   let lastValidRepo: LoadedConfig | undefined =
@@ -304,18 +312,6 @@ export function createGateway(
     reloadCount++;
 
     const staleErrors: SetupError[] = [];
-    let effectiveGlobal: LoadedConfig = next.globalConfig;
-    let globalKeptStale = false;
-    if (next.globalFound && isUnparseable(next.globalConfig)) {
-      if (lastValidGlobal) {
-        effectiveGlobal = lastValidGlobal;
-        staleErrors.push(...next.globalConfig.fileErrors);
-        globalKeptStale = true;
-      }
-    } else {
-      lastValidGlobal = next.globalFound ? next.globalConfig : undefined;
-    }
-
     let effectiveRepo: LoadedConfig | undefined = next.repoConfig;
     let repoKeptStale = false;
     if (next.repoConfig && next.repoFound && isUnparseable(next.repoConfig)) {
@@ -326,6 +322,31 @@ export function createGateway(
       }
     } else {
       lastValidRepo = next.repoFound ? next.repoConfig : undefined;
+    }
+
+    const effectiveUseGlobal = effectiveRepo?.config.useGlobal ?? true;
+    const effectiveUseGlobalSource = effectiveUseGlobal ? undefined : effectiveRepo?.configPath;
+
+    let effectiveGlobal: LoadedConfig;
+    let globalKeptStale = false;
+    if (!effectiveUseGlobal) {
+      effectiveGlobal = {
+        configPath: next.globalPath,
+        config: { version: 1, useGlobal: true, servers: {} },
+        fileErrors: [],
+        serverErrors: {},
+      };
+    } else {
+      effectiveGlobal = next.globalConfig;
+      if (next.globalFound && isUnparseable(next.globalConfig)) {
+        if (lastValidGlobal) {
+          effectiveGlobal = lastValidGlobal;
+          staleErrors.push(...next.globalConfig.fileErrors);
+          globalKeptStale = true;
+        }
+      } else {
+        lastValidGlobal = next.globalFound ? next.globalConfig : undefined;
+      }
     }
 
     const merged = mergeLayeredConfigs(next.globalPath, effectiveGlobal, effectiveRepo);
@@ -353,6 +374,8 @@ export function createGateway(
     globalFound = next.globalFound;
     repoConfigPath = next.repoPath;
     repoFound = next.repoFound;
+    useGlobal = effectiveUseGlobal;
+    useGlobalSource = effectiveUseGlobalSource;
     fileErrors = allFileErrors;
     staleFileErrors = staleErrors;
     serverErrors = merged.serverErrors;
@@ -727,8 +750,10 @@ export function createGateway(
     }
     return {
       ...(configPath ? { configPath } : {}),
-      ...(globalConfigPath && globalFound ? { globalConfigPath } : {}),
+      ...(globalConfigPath && globalFound && useGlobal ? { globalConfigPath } : {}),
       ...(repoConfigPath && repoFound ? { repoConfigPath } : {}),
+      ...(layered ? { useGlobal } : {}),
+      ...(useGlobalSource ? { useGlobalSource } : {}),
       ...(replacedServers.length > 0 ? { replacedServers } : {}),
       configLoadedAt: loadedAt,
       ...(fileErrors.length > 0 ? { errors: fileErrors.map(formatSetupError) } : {}),

@@ -585,4 +585,135 @@ describe("live config reload", () => {
       await gw.close();
     }
   });
+
+  it("toggles useGlobal = false/true live without restarting unchanged repo servers, and preserves last valid setting on syntax error", async () => {
+    const homeDir = join(dir, "use-global-home");
+    const repoDir = join(dir, "use-global-repo");
+    await mkdir(join(homeDir, ".simple-mcp"), { recursive: true });
+    await mkdir(join(repoDir, ".git"), { recursive: true });
+    await mkdir(join(repoDir, ".simple-mcp"), { recursive: true });
+
+    const globalPath = join(homeDir, ".simple-mcp", "config.toml");
+    const repoPath = join(repoDir, ".simple-mcp", "config.toml");
+
+    await writeFile(
+      globalPath,
+      [
+        "version = 1",
+        "",
+        "[servers.globalSrv]",
+        'default = "p1"',
+        profileBlock("globalSrv", "p1", "global-v1"),
+      ].join("\n"),
+    );
+    await writeFile(
+      repoPath,
+      [
+        "version = 1",
+        "",
+        "[servers.repoSrv]",
+        'default = "p1"',
+        profileBlock("repoSrv", "p1", "repo-v1"),
+      ].join("\n"),
+    );
+
+    const client = new Client({ name: "test-agent", version: "1.0.0" });
+    await client.connect(
+      new StdioClientTransport({
+        command: process.execPath,
+        args: [bin, "serve"],
+        cwd: repoDir,
+        env: { ...env, SIMPLE_MCP_HOME: homeDir },
+        stderr: "ignore",
+      }),
+    );
+    clients.push(client);
+
+    // Both servers work initially.
+    const g1 = (await callGateway(client, "call_tool", { name: "globalSrv.whoami" })).blocks[0];
+    const r1Pid = (await callGateway(client, "call_tool", { name: "repoSrv.pid" })).blocks[0];
+    expect(g1).toBe("global-v1");
+
+    // Turn off global servers mid-session.
+    await writeFile(
+      repoPath,
+      [
+        "version = 1",
+        "useGlobal = false",
+        "",
+        "[servers.repoSrv]",
+        'default = "p1"',
+        profileBlock("repoSrv", "p1", "repo-v1"),
+      ].join("\n"),
+    );
+
+    const stOffRes = await callGateway(client, "status");
+    expect(stOffRes.blocks[0]).toContain("Reloaded config");
+    const stOff = JSON.parse(stOffRes.blocks[1] ?? "{}") as {
+      useGlobal?: boolean;
+      useGlobalSource?: string;
+      globalConfigPath?: string;
+      servers: Record<string, unknown>;
+    };
+    expect(stOff.useGlobal).toBe(false);
+    expect(stOff.useGlobalSource).toContain("use-global-repo/.simple-mcp/config.toml");
+    expect(stOff.globalConfigPath).toBeUndefined();
+    expect(Object.keys(stOff.servers)).toEqual(["repoSrv"]);
+
+    // Repo server kept the exact same PID.
+    const r2Pid = (await callGateway(client, "call_tool", { name: "repoSrv.pid" })).blocks[0];
+    expect(r2Pid).toBe(r1Pid);
+
+    // Global server is absent from search_tools and cannot be called.
+    const searchOff = JSON.parse(
+      (await callGateway(client, "search_tools", { query: "" })).blocks[0] ?? "{}",
+    ) as { results: { server: string }[] };
+    expect(searchOff.results.some((r) => r.server === "globalSrv")).toBe(false);
+    const callGlobalOff = await callGateway(client, "call_tool", { name: "globalSrv.whoami" });
+    expect(callGlobalOff.isError).toBe(true);
+
+    // Break repo config mid-session: last valid setting (useGlobal = false) stays in force.
+    await writeFile(repoPath, "version = 1\n[servers.broken\n");
+    const stBrokenRes = await callGateway(client, "status");
+    const stBroken = JSON.parse(stBrokenRes.blocks.at(-1) ?? "{}") as {
+      useGlobal?: boolean;
+      errors?: string[];
+      servers: Record<string, unknown>;
+    };
+    expect(stBroken.useGlobal).toBe(false);
+    expect(stBroken.errors?.length).toBeGreaterThan(0);
+    expect(Object.keys(stBroken.servers)).toEqual(["repoSrv"]);
+
+    // Turn global servers back on mid-session.
+    await writeFile(
+      repoPath,
+      [
+        "version = 1",
+        "useGlobal = true",
+        "",
+        "[servers.repoSrv]",
+        'default = "p1"',
+        profileBlock("repoSrv", "p1", "repo-v1"),
+      ].join("\n"),
+    );
+
+    const stOnRes = await callGateway(client, "status");
+    expect(stOnRes.blocks[0]).toContain("Reloaded config");
+    const stOn = JSON.parse(stOnRes.blocks[1] ?? "{}") as {
+      useGlobal?: boolean;
+      useGlobalSource?: string;
+      globalConfigPath?: string;
+      servers: Record<string, unknown>;
+    };
+    expect(stOn.useGlobal).toBe(true);
+    expect(stOn.useGlobalSource).toBeUndefined();
+    expect(stOn.globalConfigPath).toBe(globalPath);
+    expect(Object.keys(stOn.servers).sort()).toEqual(["globalSrv", "repoSrv"]);
+
+    // Unchanged repo server still kept the exact same PID, and global server works again.
+    const r3Pid = (await callGateway(client, "call_tool", { name: "repoSrv.pid" })).blocks[0];
+    expect(r3Pid).toBe(r1Pid);
+    const g2 = (await callGateway(client, "call_tool", { name: "globalSrv.whoami" })).blocks[0];
+    expect(g2).toBe("global-v1");
+  }, 20_000);
 });
