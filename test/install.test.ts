@@ -226,4 +226,169 @@ env = { TOKEN = "\${API_SECRET}" }
     ).rejects.toThrow(/not valid JSON/);
     expect(await readFile(agyPath, "utf8")).toBe("{ broken json");
   });
+
+  it("codex preserves startup_timeout_sec, inline comments, and multi-line env_vars, and refuses unsafe inline tables", async () => {
+    const codexDir = join(home, ".codex");
+    const codexPath = join(codexDir, "config.toml");
+    await mkdir(codexDir, { recursive: true });
+    await mkdir(join(home, ".simple-mcp"), { recursive: true });
+    await writeFile(
+      join(home, ".simple-mcp", "config.toml"),
+      `version = 1
+[servers.api]
+default = "a"
+[servers.api.profiles.a]
+command = "npx"
+env = { TOKEN = "\${NEW_VAR}" }
+`,
+    );
+
+    const initial = `# Top comment
+[mcp_servers.simple-mcp]
+# Keep this comment
+command = "simple-mcp"
+args = ["serve"]
+startup_timeout_sec = 60
+env_vars = [
+  "KEEP_ONE",
+  "KEEP_TWO",
+]
+`;
+    await writeFile(codexPath, initial);
+
+    await run(process.execPath, [bin, "install", "codex", "--yes"], {
+      cwd: repo,
+      env: isolatedEnv(),
+    });
+    const updated = await readFile(codexPath, "utf8");
+    expect(updated).toContain("# Keep this comment");
+    expect(updated).toContain("startup_timeout_sec = 60");
+    expect(updated).toContain('env_vars = ["KEEP_ONE", "KEEP_TWO", "NEW_VAR"]');
+
+    // Second run makes no changes
+    const { stdout: secondOut } = await run(process.execPath, [bin, "install", "codex", "--yes"], {
+      cwd: repo,
+      env: isolatedEnv(),
+    });
+    expect(secondOut).toContain("No changes needed");
+
+    // Inline table cannot be edited safely -> leaves file untouched
+    const inlineToml = 'mcp_servers.simple-mcp = { command = "old", args = [] }\n';
+    await writeFile(codexPath, inlineToml);
+    await expect(
+      run(process.execPath, [bin, "install", "codex", "--yes"], {
+        cwd: repo,
+        env: isolatedEnv(),
+      }),
+    ).rejects.toThrow(/Cannot safely edit/);
+    expect(await readFile(codexPath, "utf8")).toBe(inlineToml);
+  });
+
+  it("does not reformat unrelated JSON or leak secrets in compact, 4-space, tab-indented Claude Code or agy configs", async () => {
+    const cases: { name: string; content: string; unrelatedSnippet: string; secret: string }[] = [
+      {
+        name: "compact",
+        content:
+          '{"theme":"dark","mcpServers":{"other":{"command":"x","env":{"S":"secret-compact-1"}}}}',
+        unrelatedSnippet:
+          '"theme":"dark","mcpServers":{"other":{"command":"x","env":{"S":"secret-compact-1"}}',
+        secret: "secret-compact-1",
+      },
+      {
+        name: "4-space",
+        content: `{\n    "theme": "dark",\n    "mcpServers": {\n        "other": {\n            "command": "x",\n            "env": {\n                "S": "secret-4space-2"\n            }\n        }\n    }\n}\n`,
+        unrelatedSnippet:
+          '    "theme": "dark",\n    "mcpServers": {\n        "other": {\n            "command": "x",\n            "env": {\n                "S": "secret-4space-2"\n            }\n        }',
+        secret: "secret-4space-2",
+      },
+      {
+        name: "tab-indented",
+        content: `{\n\t"theme": "dark",\n\t"mcpServers": {\n\t\t"other": {\n\t\t\t"command": "x",\n\t\t\t"env": {\n\t\t\t\t"S": "secret-tab-3"\n\t\t\t}\n\t\t}\n\t}\n}\n`,
+        unrelatedSnippet:
+          '\t"theme": "dark",\n\t"mcpServers": {\n\t\t"other": {\n\t\t\t"command": "x",\n\t\t\t"env": {\n\t\t\t\t"S": "secret-tab-3"\n\t\t\t}\n\t\t}',
+        secret: "secret-tab-3",
+      },
+    ];
+
+    const claudePath = join(home, ".claude.json");
+    for (const c of cases) {
+      await writeFile(claudePath, c.content);
+
+      // Declined (non-interactive without --yes): no secret in output, file unchanged
+      let declinedOut = "";
+      try {
+        await run(process.execPath, [bin, "install", "claude-code"], {
+          cwd: repo,
+          env: isolatedEnv(),
+        });
+      } catch (err) {
+        const e = err as { stdout?: string; stderr?: string };
+        declinedOut = `${e.stdout ?? ""}\n${e.stderr ?? ""}`;
+      }
+      expect(declinedOut).not.toContain(c.secret);
+      expect(await readFile(claudePath, "utf8")).toBe(c.content);
+
+      // Applied with --yes: no secret in output, unrelated text preserved byte-for-byte
+      const { stdout } = await run(process.execPath, [bin, "install", "claude-code", "--yes"], {
+        cwd: repo,
+        env: isolatedEnv(),
+      });
+      expect(stdout).not.toContain(c.secret);
+      const updated = await readFile(claudePath, "utf8");
+      expect(updated).toContain(c.unrelatedSnippet);
+      expect(JSON.parse(updated).mcpServers["simple-mcp"]).toEqual({
+        type: "stdio",
+        command: "simple-mcp",
+        args: ["serve"],
+      });
+    }
+
+    // agy case: replacing existing simple-mcp with env secret does not leak secret
+    const agyDir = join(home, ".gemini", "config");
+    const agyPath = join(agyDir, "mcp_config.json");
+    await mkdir(agyDir, { recursive: true });
+    await writeFile(
+      agyPath,
+      '{\n    "mcpServers": {\n        "other": { "command": "x", "env": { "K": "agy-secret-4" } },\n        "simple-mcp": { "command": "old", "env": { "OLD": "agy-old-secret-5" } }\n    }\n}\n',
+    );
+    const { stdout: agyOut } = await run(process.execPath, [bin, "install", "agy", "--yes"], {
+      cwd: repo,
+      env: isolatedEnv(),
+    });
+    expect(agyOut).not.toContain("agy-secret-4");
+    expect(agyOut).not.toContain("agy-old-secret-5");
+    const updatedAgy = await readFile(agyPath, "utf8");
+    expect(updatedAgy).toContain('"other": { "command": "x", "env": { "K": "agy-secret-4" } }');
+  });
+
+  it("lists every Claude Code local project folder with -s local and shell-safe quoting", async () => {
+    const claudePath = join(home, ".claude.json");
+    await writeFile(
+      claudePath,
+      JSON.stringify(
+        {
+          projects: {
+            "/tmp/repo-one": {
+              mcpServers: { tilt: { command: "npx", args: ["tilt-mcp"] } },
+            },
+            "/tmp/my repo with spaces": {
+              mcpServers: { tilt: { command: "npx", args: ["tilt-mcp"] } },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    const { stdout } = await run(process.execPath, [bin, "install", "claude-code", "--yes"], {
+      cwd: repo,
+      env: isolatedEnv(),
+    });
+    expect(stdout).toContain("local: /tmp/repo-one");
+    expect(stdout).toContain("cd /tmp/repo-one && claude mcp remove tilt -s local");
+    expect(stdout).toContain("local: /tmp/my repo with spaces");
+    expect(stdout).toContain("cd '/tmp/my repo with spaces' && claude mcp remove tilt -s local");
+    expect(stdout).not.toContain("-s project");
+  });
 });

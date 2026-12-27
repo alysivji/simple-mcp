@@ -1,5 +1,5 @@
 import { accessSync, constants, existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { lstat, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { parse as parseToml } from "smol-toml";
@@ -10,6 +10,7 @@ import {
   type ResolveConfigOptions,
 } from "./config.js";
 import { STARTER_CONFIG } from "./init.js";
+import { spliceMcpServerEntry } from "./json-edit.js";
 import { hasChanges, type PlannedFileChange } from "./safe-write.js";
 import { extractTemplateVarNames } from "./templates.js";
 
@@ -26,7 +27,8 @@ export function formatValidHarnessNames(): string {
 
 export interface ExistingServerWarning {
   name: string;
-  scope: "user" | "project";
+  scope: "user" | "local";
+  directory?: string;
   removeCommand: string;
 }
 
@@ -52,6 +54,13 @@ const HARNESS_BINARIES: Record<HarnessName, string> = {
   codex: "codex",
   agy: "agy",
 };
+
+function shellQuote(value: string): string {
+  if (/^[A-Za-z0-9_./:@-]+$/.test(value)) {
+    return value;
+  }
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
 
 function resolveHomeDir(options: { homeDir?: string; env?: NodeJS.ProcessEnv }): string {
   return (
@@ -107,7 +116,6 @@ function isHarnessInstalled(
   if (existsSync(configPath)) {
     return true;
   }
-  // For codex and agy, having the config directory (~/.codex or ~/.gemini) indicates installation.
   if (harness === "codex" || harness === "agy") {
     return existsSync(dirname(configPath));
   }
@@ -115,6 +123,24 @@ function isHarnessInstalled(
 }
 
 async function readOptionalFile(filePath: string): Promise<string | null> {
+  try {
+    const ls = await lstat(filePath);
+    if (ls.isSymbolicLink()) {
+      try {
+        await realpath(filePath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          throw new Error(`Cannot edit ${filePath}: dangling symlink (target does not exist).`);
+        }
+        throw err;
+      }
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw err;
+    }
+  }
+
   try {
     return await readFile(filePath, "utf8");
   } catch (err) {
@@ -189,6 +215,25 @@ function sameSimpleMcpEntry(existing: unknown, expected: Record<string, unknown>
   return true;
 }
 
+function formatJsonEntryPreview(
+  configPath: string,
+  isNewFile: boolean,
+  replacingExisting: boolean,
+  desiredEntry: Record<string, unknown>,
+): string {
+  const header = isNewFile
+    ? `--- ${configPath} (new file)\n+++ ${configPath}`
+    : `--- ${configPath}\n+++ ${configPath}`;
+  const entryLines = JSON.stringify({ "simple-mcp": desiredEntry }, null, 2)
+    .split("\n")
+    .slice(1, -1)
+    .map((line) => `+ ${line}`);
+  if (replacingExisting) {
+    return `${header}\n-   "simple-mcp": { /* existing entry replaced; env values omitted */ }\n${entryLines.join("\n")}`;
+  }
+  return `${header}\n${entryLines.join("\n")}`;
+}
+
 function planJsonHarness(
   harness: "claude-code" | "agy",
   configPath: string,
@@ -202,7 +247,8 @@ function planJsonHarness(
   const existingServers: ExistingServerWarning[] = [];
 
   let parsed: Record<string, unknown>;
-  if (before === null || (harness === "agy" && before.trim() === "")) {
+  const isEmptyOrMissing = before === null || (harness === "agy" && before.trim() === "");
+  if (isEmptyOrMissing) {
     parsed = {};
   } else {
     let raw: unknown;
@@ -231,22 +277,21 @@ function planJsonHarness(
       existingServers.push({
         name: serverName,
         scope: "user",
-        removeCommand: `${removePrefix} ${serverName}${removeSuffix}`,
+        removeCommand: `${removePrefix} ${shellQuote(serverName)}${removeSuffix}`,
       });
     }
   }
 
   if (harness === "claude-code" && isRecord(parsed.projects)) {
-    const seenProjectServers = new Set<string>();
-    for (const proj of Object.values(parsed.projects)) {
+    for (const [projectPath, proj] of Object.entries(parsed.projects)) {
       if (isRecord(proj) && isRecord(proj.mcpServers)) {
         for (const serverName of Object.keys(proj.mcpServers)) {
-          if (serverName !== "simple-mcp" && !seenProjectServers.has(serverName)) {
-            seenProjectServers.add(serverName);
+          if (serverName !== "simple-mcp") {
             existingServers.push({
               name: serverName,
-              scope: "project",
-              removeCommand: `claude mcp remove ${serverName} -s project`,
+              scope: "local",
+              directory: projectPath,
+              removeCommand: `cd ${shellQuote(projectPath)} && claude mcp remove ${shellQuote(serverName)} -s local`,
             });
           }
         }
@@ -269,34 +314,37 @@ function planJsonHarness(
         before,
         after: before ?? "",
         description: `Configure ${harness}`,
+        newFileMode: 0o600,
       },
       existingServers,
       warnings,
     };
   }
 
-  if (Object.hasOwn(mcpServers, "simple-mcp")) {
+  const replacingExisting = Object.hasOwn(mcpServers, "simple-mcp");
+  if (replacingExisting) {
     warnings.push(
       `Existing "simple-mcp" entry in ${configPath} has custom settings that will be replaced.`,
     );
   }
 
-  const updated: Record<string, unknown> = {
-    ...parsed,
-    mcpServers: {
-      ...mcpServers,
-      "simple-mcp": desiredEntry,
-    },
-  };
+  let after: string;
+  if (isEmptyOrMissing) {
+    after = `${JSON.stringify({ mcpServers: { "simple-mcp": desiredEntry } }, null, 2)}\n`;
+  } else {
+    after = spliceMcpServerEntry(before, "simple-mcp", desiredEntry);
+    // Verify the edited JSON still parses cleanly.
+    JSON.parse(after);
+  }
 
-  const after = `${JSON.stringify(updated, null, 2)}\n`;
   return {
     change: {
       path: configPath,
       before,
       after,
       description: `Configure ${harness}`,
-      contextLines: 0,
+      newFileMode: 0o600,
+      preview: formatJsonEntryPreview(configPath, before === null, replacingExisting, desiredEntry),
     },
     existingServers,
     warnings,
@@ -315,15 +363,100 @@ const SIMPLE_MCP_TABLE_HEADER_RE =
   /^\s*\[mcp_servers\.(?:simple-mcp|"simple-mcp"|'simple-mcp')\]\s*(?:#.*)?$/;
 const ANY_TABLE_HEADER_RE = /^\s*\[/;
 
-function replaceOrAppendCodexTable(before: string, block: string): string {
+/**
+ * Find the line range [start, end) (inclusive start, exclusive end) of a key assignment
+ * in a TOML table's body lines, handling single-line values and multi-line arrays `[...]`.
+ */
+function findTomlKeyRange(
+  sectionLines: string[],
+  keyName: string,
+): { start: number; end: number } | null {
+  const keyRe = new RegExp(`^\\s*${keyName}\\s*=`);
+  const start = sectionLines.findIndex((line) => keyRe.test(line));
+  if (start === -1) return null;
+
+  // Track bracket depth for multi-line arrays (ignoring strings and comments).
+  let depth = 0;
+  let inString: '"' | "'" | null = null;
+  for (let i = start; i < sectionLines.length; i++) {
+    const line = sectionLines[i] ?? "";
+    for (let c = 0; c < line.length; c++) {
+      const ch = line[c];
+      if (inString) {
+        if (inString === '"' && ch === "\\") {
+          c++;
+          continue;
+        }
+        if (ch === inString) {
+          inString = null;
+        }
+        continue;
+      }
+      if (ch === "#") break;
+      if (ch === '"' || ch === "'") {
+        inString = ch;
+        continue;
+      }
+      if (ch === "[") depth++;
+      else if (ch === "]") depth--;
+    }
+    if (depth <= 0) {
+      return { start, end: i + 1 };
+    }
+  }
+  return { start, end: sectionLines.length };
+}
+
+function updateTomlKeyInSection(
+  sectionLines: string[],
+  keyName: string,
+  newLine: string | null,
+): string[] {
+  const range = findTomlKeyRange(sectionLines, keyName);
+  if (range) {
+    if (newLine === null) {
+      return [...sectionLines.slice(0, range.start), ...sectionLines.slice(range.end)];
+    }
+    return [...sectionLines.slice(0, range.start), newLine, ...sectionLines.slice(range.end)];
+  }
+  if (newLine === null) return sectionLines;
+
+  // Insert before trailing blank lines.
+  let insertAt = sectionLines.length;
+  while (insertAt > 1 && (sectionLines[insertAt - 1] ?? "").trim() === "") {
+    insertAt--;
+  }
+  return [...sectionLines.slice(0, insertAt), newLine, ...sectionLines.slice(insertAt)];
+}
+
+function editCodexTable(
+  before: string,
+  configPath: string,
+  options: {
+    hasExistingSimpleMcp: boolean;
+    updateCommandAndArgs: boolean;
+    envVars: string[];
+  },
+): { after: string; previewLines: string[] } {
   const lines = before.split("\n");
   const startIdx = lines.findIndex((line) => SIMPLE_MCP_TABLE_HEADER_RE.test(line));
+
   if (startIdx === -1) {
+    if (options.hasExistingSimpleMcp) {
+      throw new Error(
+        `Cannot safely edit existing simple-mcp entry in ${configPath} without modifying unrelated text (expected a [mcp_servers.simple-mcp] table). Update it manually.`,
+      );
+    }
+    const block = renderCodexBlock(options.envVars);
+    const previewLines = block
+      .trimEnd()
+      .split("\n")
+      .map((l) => `+ ${l}`);
     if (before.trim().length === 0) {
-      return block;
+      return { after: block, previewLines };
     }
     const normalized = before.endsWith("\n") ? before : `${before}\n`;
-    return `${normalized}\n${block}`;
+    return { after: `${normalized}\n${block}`, previewLines };
   }
 
   let endIdx = startIdx + 1;
@@ -331,23 +464,26 @@ function replaceOrAppendCodexTable(before: string, block: string): string {
     endIdx++;
   }
 
-  // Preserve trailing blank lines before the next table header.
-  let trailingBlank = 0;
-  while (
-    endIdx - 1 - trailingBlank > startIdx &&
-    (lines[endIdx - 1 - trailingBlank] ?? "").trim() === ""
-  ) {
-    trailingBlank++;
+  const originalSection = lines.slice(startIdx, endIdx);
+  let section = [...originalSection];
+  const previewLines: string[] = [];
+
+  if (options.updateCommandAndArgs) {
+    section = updateTomlKeyInSection(section, "command", 'command = "simple-mcp"');
+    section = updateTomlKeyInSection(section, "args", 'args = ["serve"]');
+    previewLines.push('+ command = "simple-mcp"', '+ args = ["serve"]');
   }
 
-  const blockLines = block.trimEnd().split("\n");
-  const nextLines = [
-    ...lines.slice(0, startIdx),
-    ...blockLines,
-    ...lines.slice(endIdx - trailingBlank),
-  ];
+  if (options.envVars.length > 0) {
+    const envVarsLine = `env_vars = [${options.envVars.map((v) => JSON.stringify(v)).join(", ")}]`;
+    section = updateTomlKeyInSection(section, "env_vars", envVarsLine);
+    previewLines.push(`+ ${envVarsLine}`);
+  }
+
+  const nextLines = [...lines.slice(0, startIdx), ...section, ...lines.slice(endIdx)];
   const joined = nextLines.join("\n");
-  return joined.endsWith("\n") ? joined : `${joined}\n`;
+  const after = joined.endsWith("\n") ? joined : `${joined}\n`;
+  return { after, previewLines };
 }
 
 function planCodexHarness(
@@ -381,7 +517,7 @@ function planCodexHarness(
       existingServers.push({
         name: serverName,
         scope: "user",
-        removeCommand: `codex mcp remove ${serverName}`,
+        removeCommand: `codex mcp remove ${shellQuote(serverName)}`,
       });
     }
   }
@@ -395,12 +531,15 @@ function planCodexHarness(
 
   const mergedEnvVars = [...new Set([...existingEnvVars, ...configEnvVars])].sort();
 
-  const alreadyMatches =
+  const isStandardCommand =
     existingSimpleMcp !== undefined &&
     existingSimpleMcp.command === "simple-mcp" &&
     Array.isArray(existingSimpleMcp.args) &&
     existingSimpleMcp.args.length === 1 &&
-    existingSimpleMcp.args[0] === "serve" &&
+    existingSimpleMcp.args[0] === "serve";
+
+  const alreadyMatches =
+    isStandardCommand &&
     JSON.stringify([...existingEnvVars].sort()) === JSON.stringify(mergedEnvVars);
 
   if (alreadyMatches && before !== null) {
@@ -410,6 +549,7 @@ function planCodexHarness(
         before,
         after: before,
         description: "Configure codex",
+        newFileMode: 0o600,
       },
       existingServers,
       warnings,
@@ -417,21 +557,29 @@ function planCodexHarness(
     };
   }
 
-  if (existingSimpleMcp !== undefined) {
-    const isStandardCommand =
-      existingSimpleMcp.command === "simple-mcp" &&
-      Array.isArray(existingSimpleMcp.args) &&
-      existingSimpleMcp.args.length === 1 &&
-      existingSimpleMcp.args[0] === "serve";
-    if (!isStandardCommand) {
-      warnings.push(
-        `Existing "simple-mcp" entry in ${configPath} has custom settings that will be replaced.`,
-      );
-    }
+  if (existingSimpleMcp !== undefined && !isStandardCommand) {
+    warnings.push(
+      `Existing "simple-mcp" entry in ${configPath} has custom command/args that will be replaced (unrelated keys will be kept).`,
+    );
   }
 
-  const block = renderCodexBlock(mergedEnvVars);
-  const after = before === null ? block : replaceOrAppendCodexTable(before, block);
+  let after: string;
+  let previewLines: string[];
+  if (before === null) {
+    after = renderCodexBlock(mergedEnvVars);
+    previewLines = after
+      .trimEnd()
+      .split("\n")
+      .map((l) => `+ ${l}`);
+  } else {
+    const edited = editCodexTable(before, configPath, {
+      hasExistingSimpleMcp: existingSimpleMcp !== undefined,
+      updateCommandAndArgs: !isStandardCommand,
+      envVars: mergedEnvVars,
+    });
+    after = edited.after;
+    previewLines = edited.previewLines;
+  }
 
   // Validate the resulting TOML parses cleanly.
   try {
@@ -441,13 +589,20 @@ function planCodexHarness(
     throw new Error(`Generated Codex config failed TOML validation (${msg}).`);
   }
 
+  const header =
+    before === null
+      ? `--- ${configPath} (new file)\n+++ ${configPath}`
+      : `--- ${configPath}\n+++ ${configPath}`;
+  const preview = `${header}\n${previewLines.join("\n")}`;
+
   return {
     change: {
       path: configPath,
       before,
       after,
       description: "Configure codex",
-      contextLines: 0,
+      newFileMode: 0o600,
+      preview,
     },
     existingServers,
     warnings,
@@ -475,7 +630,10 @@ export async function planInstall(options: InstallOptions): Promise<PlannedInsta
 
   const harness: HarnessName = rawName;
   const env = options.env ?? process.env;
-  const homeDir = resolveHomeDir({ ...(options.homeDir ? { homeDir: options.homeDir } : {}), env });
+  const homeDir = resolveHomeDir({
+    ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+    env,
+  });
   const harnessConfigPath = resolveHarnessConfigPath(harness, { homeDir, env });
 
   if (!isHarnessInstalled(harness, harnessConfigPath, env)) {
@@ -541,7 +699,8 @@ export function formatInstallWarnings(result: PlannedInstallResult): string {
       `Existing MCP servers in ${result.harness} may duplicate servers managed by simple-mcp (not removed):`,
     );
     for (const s of result.existingServers) {
-      lines.push(`  - ${s.name} (${s.scope}): remove with \`${s.removeCommand}\``);
+      const scopeLabel = s.directory ? `${s.scope}: ${s.directory}` : s.scope;
+      lines.push(`  - ${s.name} (${scopeLabel}): remove with \`${s.removeCommand}\``);
     }
   }
   return lines.join("\n");
