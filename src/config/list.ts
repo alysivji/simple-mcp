@@ -19,6 +19,8 @@ export type ListServerEntry = {
 export type ListResult = {
   globalConfig: { path: string; exists: boolean };
   repoConfig?: { path: string; exists: boolean };
+  useGlobal: boolean;
+  useGlobalSource?: string;
   servers: ListServerEntry[];
   replacedServers: ReplacedServer[];
   errors: string[];
@@ -64,6 +66,8 @@ export async function listConfigs(
   return {
     globalConfig: { path: loaded.globalPath, exists: loaded.globalFound },
     ...(loaded.repoPath ? { repoConfig: { path: loaded.repoPath, exists: loaded.repoFound } } : {}),
+    useGlobal: loaded.useGlobal,
+    ...(loaded.useGlobalSource ? { useGlobalSource: loaded.useGlobalSource } : {}),
     servers,
     replacedServers: loaded.replacedServers,
     errors: loaded.fileErrors.map(formatSetupError),
@@ -74,9 +78,12 @@ export async function listConfigs(
 export function formatListResult(result: ListResult): string {
   const lines: string[] = [];
   lines.push("Config files:");
-  lines.push(
-    `  global: ${result.globalConfig.path}${result.globalConfig.exists ? "" : " (not found)"}`,
-  );
+  const globalNote = !result.useGlobal
+    ? ` (ignored: useGlobal = false in ${result.useGlobalSource ?? result.repoConfig?.path ?? "repo config"})`
+    : result.globalConfig.exists
+      ? ""
+      : " (not found)";
+  lines.push(`  global: ${result.globalConfig.path}${globalNote}`);
   if (result.repoConfig) {
     lines.push(
       `  repo:   ${result.repoConfig.path}${result.repoConfig.exists ? "" : " (not found)"}`,

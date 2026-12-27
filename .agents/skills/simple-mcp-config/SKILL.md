@@ -27,6 +27,7 @@ Use this skill whenever a user asks to configure MCP servers for a repository, a
 
 3. **Edit `.simple-mcp/config.toml`:**
    - Keep `#:schema ...` on line 1 and `version = 1`.
+   - To load only the repo's own servers and ignore `~/.simple-mcp/config.toml`, set `useGlobal = false` at the top level of the repo config (default `true`; rejected in the global config).
    - Define each server under `[servers.<name>]` with `default`, `description`, and one or more `[servers.<name>.profiles.<profile>]` tables.
    - Keep committed files portable and secret-free: never hardcode secrets or machine-specific paths.
    - Use `${VAR}` (required) or `${VAR:-default}` (optional with fallback) inside profile `args` and `env` values. Templates are not expanded in `command`.

@@ -22,7 +22,8 @@ Support two configuration layers — a **global** config and an optional **repo*
 ### Merge semantics
 
 - **Whole-server replacement:** a repo server replaces the **whole** global server with the same name. Fields are never mixed between global and repo definitions.
-- **Provenance:** the loader records which file each server came from (`global` or `repo`, with file path) and which global servers were replaced by a repo server. `status` and `list` expose this provenance.
+- **Opting out of global servers (`useGlobal = false`):** a repo config may set top-level `useGlobal = false` (default `true`) to load only its own servers and skip `~/.simple-mcp/config.toml` (so global servers and global config errors do not affect the repo). `useGlobal` is rejected in the global config (including when the discovered repo file is `~/.simple-mcp/config.toml` itself). Toggling `useGlobal` applies on live reload without restarting unchanged repo servers. If the repo file is unreadable at startup, global servers still load with a clear error; if it breaks mid-session, the last valid `useGlobal` setting stays in force.
+- **Provenance:** the loader records which file each server came from (`global` or `repo`, with file path), which global servers were replaced by a repo server, and whether `useGlobal = false` turned global servers off (and which file set it). `status`, `list`, and `check` expose this provenance.
 
 ### Error handling and live reload
 

@@ -279,4 +279,70 @@ args = ["-y", "chrome-devtools-mcp"]
     const globalContent = await readFile(globalConfigPath, "utf8");
     expect(globalContent).toContain("[servers.tilt]");
   });
+
+  it("list and check show when global servers are turned off by useGlobal = false", async () => {
+    const home = join(dir, "home");
+    const repo = join(dir, "repo");
+    await mkdir(join(home, ".simple-mcp"), { recursive: true });
+    await mkdir(join(repo, ".git"), { recursive: true });
+    await mkdir(join(repo, ".simple-mcp"), { recursive: true });
+
+    // Intentionally broken global config: should be ignored when useGlobal = false.
+    await writeFile(join(home, ".simple-mcp", "config.toml"), "version = 1\n[servers.broken\n");
+    const repoCfg = join(repo, ".simple-mcp", "config.toml");
+    await writeFile(
+      repoCfg,
+      `version = 1
+useGlobal = false
+
+[servers.repoOnly]
+default = "a"
+[servers.repoOnly.profiles.a]
+command = ${JSON.stringify(process.execPath)}
+`,
+    );
+
+    const env = { ...process.env, SIMPLE_MCP_HOME: home };
+
+    const { stdout: listText } = await run(process.execPath, [bin, "list"], { cwd: repo, env });
+    expect(listText).toContain("ignored: useGlobal = false");
+    expect(listText).toContain("repo/.simple-mcp/config.toml");
+    expect(listText).toContain("repoOnly");
+    expect(listText).not.toContain("broken");
+
+    const { stdout: listJsonRaw } = await run(process.execPath, [bin, "list", "--json"], {
+      cwd: repo,
+      env,
+    });
+    const listJson = JSON.parse(listJsonRaw) as {
+      useGlobal: boolean;
+      useGlobalSource?: string;
+      servers: { name: string }[];
+      errors: string[];
+    };
+    expect(listJson.useGlobal).toBe(false);
+    expect(listJson.useGlobalSource).toContain("repo/.simple-mcp/config.toml");
+    expect(listJson.servers.map((s) => s.name)).toEqual(["repoOnly"]);
+    expect(listJson.errors).toEqual([]);
+
+    const { stdout: checkText } = await run(process.execPath, [bin, "check"], { cwd: repo, env });
+    expect(checkText).toContain("OK");
+    expect(checkText).toContain("useGlobal = false");
+    expect(checkText).toContain("repo/.simple-mcp/config.toml");
+
+    const { stdout: checkJsonRaw } = await run(process.execPath, [bin, "check", "--json"], {
+      cwd: repo,
+      env,
+    });
+    const checkJson = JSON.parse(checkJsonRaw) as {
+      ok: boolean;
+      useGlobal: boolean;
+      useGlobalSource?: string;
+      errors: unknown[];
+    };
+    expect(checkJson.ok).toBe(true);
+    expect(checkJson.useGlobal).toBe(false);
+    expect(checkJson.useGlobalSource).toContain("repo/.simple-mcp/config.toml");
+    expect(checkJson.errors).toEqual([]);
+  });
 });
