@@ -9,7 +9,7 @@ import {
   getDefaultEnvironment,
   StdioClientTransport,
 } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadConfigLenient } from "../src/config/config.js";
 import { createGateway } from "../src/proxy/gateway.js";
 
@@ -17,6 +17,8 @@ const run = promisify(execFile);
 const root = fileURLToPath(new URL("..", import.meta.url));
 const bin = join(root, "dist/cli/main.js");
 const profileFixture = join(root, "test/fixtures/profile-server.ts");
+
+import { fixtureArgs } from "./fixtures/node-args.js";
 
 let dir: string;
 let env: Record<string, string>;
@@ -49,11 +51,11 @@ async function callGateway(client: Client, name: string, args: Record<string, un
 }
 
 function profileBlock(server: string, profile: string, label: string, extraArgs: string[] = []) {
-  const args = [profileFixture, label, ...extraArgs].map((a) => JSON.stringify(a)).join(", ");
+  const args = fixtureArgs(profileFixture, label, ...extraArgs)
+    .map((a) => JSON.stringify(a))
+    .join(", ");
   return `[servers.${server}.profiles.${profile}]\ncommand = ${JSON.stringify(process.execPath)}\nargs = [${args}]\n`;
 }
-
-beforeAll(() => run("npm", ["run", "build"], { cwd: root }), 60_000);
 
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "smcp-reload-"));

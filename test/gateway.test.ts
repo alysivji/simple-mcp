@@ -10,7 +10,7 @@ import {
   StdioClientTransport,
 } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { stringify as stringifyToml } from "smol-toml";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { isPidAlive } from "../src/runtime/sessions.js";
 
 const run = promisify(execFile);
@@ -18,6 +18,8 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const bin = join(root, "dist/cli/main.js");
 const profileFixture = join(root, "test/fixtures/profile-server.ts");
 const mathFixture = join(root, "test/fixtures/math-server.ts");
+
+import { fixtureArgs } from "./fixtures/node-args.js";
 
 let dir: string;
 let configPath: string;
@@ -48,8 +50,6 @@ async function callGateway(client: Client, name: string, args: Record<string, un
   return { isError: Boolean(res.isError), text: res.content[0]?.text ?? "" };
 }
 
-beforeAll(() => run("npm", ["run", "build"], { cwd: root }), 60_000);
-
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "smcp-gw-"));
   await mkdir(join(dir, ".simple-mcp"), { recursive: true });
@@ -68,14 +68,14 @@ beforeEach(async () => {
         description: "Fixture identity server",
         usage: "Use fx.whoami to check the active profile.",
         profiles: {
-          a: { command: process.execPath, args: [profileFixture, "A"] },
+          a: { command: process.execPath, args: fixtureArgs(profileFixture, "A") },
           b: {
             command: process.execPath,
-            args: [profileFixture, "B"],
+            args: fixtureArgs(profileFixture, "B"),
             agentSelectable: false,
             description: "Restricted profile",
           },
-          c: { command: process.execPath, args: [profileFixture, "C"] },
+          c: { command: process.execPath, args: fixtureArgs(profileFixture, "C") },
         },
       },
       math: {
@@ -83,8 +83,8 @@ beforeEach(async () => {
         description: "Arithmetic helper",
         usage: "Pass numeric a and b to math.add.",
         profiles: {
-          v1: { command: process.execPath, args: [mathFixture, "v1"] },
-          v2: { command: process.execPath, args: [mathFixture, "v2"] },
+          v1: { command: process.execPath, args: fixtureArgs(mathFixture, "v1") },
+          v2: { command: process.execPath, args: fixtureArgs(mathFixture, "v2") },
         },
       },
     },
@@ -300,12 +300,12 @@ describe("gateway spike (0.3)", () => {
             profiles: {
               a: {
                 command: process.execPath,
-                args: [
+                args: fixtureArgs(
                   profileFixture,
                   "A",
                   `--spawn-grandchild=${gcFile}`,
                   `--attach-pid=${externalPid}`,
-                ],
+                ),
               },
             },
           },

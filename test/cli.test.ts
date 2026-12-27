@@ -7,7 +7,6 @@ import { promisify } from "node:util";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 const run = promisify(execFile);
-const root = fileURLToPath(new URL("..", import.meta.url));
 const bin = fileURLToPath(new URL("../dist/cli/main.js", import.meta.url));
 
 describe("simple-mcp CLI (built executable)", () => {
@@ -15,7 +14,6 @@ describe("simple-mcp CLI (built executable)", () => {
   let dir: string;
 
   beforeAll(async () => {
-    await run("npm", ["run", "build"], { cwd: root });
     const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
     pkgVersion = pkg.version;
   }, 60_000);

@@ -29,7 +29,8 @@ export const main = defineCommand({
   meta: {
     name: "simple-mcp",
     version,
-    description: "Configure MCP servers once and switch their profiles at runtime.",
+    description:
+      "MCP configuration made easy and dynamic. Set up your MCP servers once, use them in every agent, and change them without restarting.",
   },
   subCommands: {
     version: defineCommand({

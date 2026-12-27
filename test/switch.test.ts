@@ -11,16 +11,18 @@ import {
 } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { stringify as stringifyToml } from "smol-toml";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 const run = promisify(execFile);
 const root = fileURLToPath(new URL("..", import.meta.url));
 const bin = join(root, "dist/cli/main.js");
 const fixture = join(root, "test/fixtures/profile-server.ts");
 
+import { fixtureArgs } from "./fixtures/node-args.js";
+
 const fixtureProfile = (...args: string[]) => ({
   command: process.execPath,
-  args: [fixture, ...args],
+  args: fixtureArgs(fixture, ...args),
 });
 
 let dir: string;
@@ -32,8 +34,6 @@ const whoami = async (tool = "whoami") => {
   const res = (await client.callTool({ name: tool })) as { content: { text: string }[] };
   return res.content[0]?.text;
 };
-
-beforeAll(() => run("npm", ["run", "build"], { cwd: root }), 60_000);
 
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "smcp-"));

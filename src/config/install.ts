@@ -3,6 +3,7 @@ import { lstat, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { parse as parseToml } from "smol-toml";
+import { version } from "../version.js";
 import {
   discoverConfigPath,
   globalConfigPath,
@@ -13,6 +14,22 @@ import { STARTER_CONFIG } from "./init.js";
 import { spliceMcpServerEntry } from "./json-edit.js";
 import { hasChanges, type PlannedFileChange } from "./safe-write.js";
 import { extractTemplateVarNames } from "./templates.js";
+
+export const RELEASE_REPO = "alysivji/simple-mcp";
+
+export function releaseTarballUrl(pkgVersion: string = version): string {
+  return `https://github.com/${RELEASE_REPO}/releases/download/v${pkgVersion}/simple-mcp.tgz`;
+}
+
+export function buildServeEntry(pkgVersion: string = version): {
+  command: string;
+  args: string[];
+} {
+  return {
+    command: "npx",
+    args: ["-y", releaseTarballUrl(pkgVersion), "serve"],
+  };
+}
 
 export const HARNESS_NAMES = ["claude-code", "codex", "agy"] as const;
 export type HarnessName = (typeof HARNESS_NAMES)[number];
@@ -299,10 +316,9 @@ function planJsonHarness(
     }
   }
 
+  const serveEntry = buildServeEntry();
   const desiredEntry: Record<string, unknown> =
-    harness === "claude-code"
-      ? { type: "stdio", command: "simple-mcp", args: ["serve"] }
-      : { command: "simple-mcp", args: ["serve"] };
+    harness === "claude-code" ? { type: "stdio", ...serveEntry } : { ...serveEntry };
 
   if (
     Object.hasOwn(mcpServers, "simple-mcp") &&
@@ -351,10 +367,19 @@ function planJsonHarness(
   };
 }
 
+function formatTomlStringArray(values: readonly string[]): string {
+  return `[${values.map((v) => JSON.stringify(v)).join(", ")}]`;
+}
+
 function renderCodexBlock(envVars: string[]): string {
-  const lines = ["[mcp_servers.simple-mcp]", 'command = "simple-mcp"', 'args = ["serve"]'];
+  const serveEntry = buildServeEntry();
+  const lines = [
+    "[mcp_servers.simple-mcp]",
+    `command = ${JSON.stringify(serveEntry.command)}`,
+    `args = ${formatTomlStringArray(serveEntry.args)}`,
+  ];
   if (envVars.length > 0) {
-    lines.push(`env_vars = [${envVars.map((v) => JSON.stringify(v)).join(", ")}]`);
+    lines.push(`env_vars = ${formatTomlStringArray(envVars)}`);
   }
   return `${lines.join("\n")}\n`;
 }
@@ -469,9 +494,12 @@ function editCodexTable(
   const previewLines: string[] = [];
 
   if (options.updateCommandAndArgs) {
-    section = updateTomlKeyInSection(section, "command", 'command = "simple-mcp"');
-    section = updateTomlKeyInSection(section, "args", 'args = ["serve"]');
-    previewLines.push('+ command = "simple-mcp"', '+ args = ["serve"]');
+    const serveEntry = buildServeEntry();
+    const commandLine = `command = ${JSON.stringify(serveEntry.command)}`;
+    const argsLine = `args = ${formatTomlStringArray(serveEntry.args)}`;
+    section = updateTomlKeyInSection(section, "command", commandLine);
+    section = updateTomlKeyInSection(section, "args", argsLine);
+    previewLines.push(`+ ${commandLine}`, `+ ${argsLine}`);
   }
 
   if (options.envVars.length > 0) {
@@ -531,12 +559,13 @@ function planCodexHarness(
 
   const mergedEnvVars = [...new Set([...existingEnvVars, ...configEnvVars])].sort();
 
+  const serveEntry = buildServeEntry();
   const isStandardCommand =
     existingSimpleMcp !== undefined &&
-    existingSimpleMcp.command === "simple-mcp" &&
+    existingSimpleMcp.command === serveEntry.command &&
     Array.isArray(existingSimpleMcp.args) &&
-    existingSimpleMcp.args.length === 1 &&
-    existingSimpleMcp.args[0] === "serve";
+    existingSimpleMcp.args.length === serveEntry.args.length &&
+    existingSimpleMcp.args.every((a, i) => a === serveEntry.args[i]);
 
   const alreadyMatches =
     isStandardCommand &&

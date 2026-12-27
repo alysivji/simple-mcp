@@ -9,12 +9,14 @@ import {
   getDefaultEnvironment,
   StdioClientTransport,
 } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 const run = promisify(execFile);
 const root = fileURLToPath(new URL("..", import.meta.url));
 const bin = join(root, "dist/cli/main.js");
 const profileFixture = join(root, "test/fixtures/profile-server.ts");
+
+import { fixtureArgs } from "./fixtures/node-args.js";
 
 let dir: string;
 let env: Record<string, string>;
@@ -41,8 +43,6 @@ async function callGateway(client: Client, name: string, args: Record<string, un
   };
   return { isError: Boolean(res.isError), text: res.content[0]?.text ?? "" };
 }
-
-beforeAll(() => run("npm", ["run", "build"], { cwd: root }), 60_000);
 
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "smcp-err-"));
@@ -116,7 +116,7 @@ version = 1
 default = "a"
 [servers.good.profiles.a]
 command = ${JSON.stringify(process.execPath)}
-args = [${JSON.stringify(profileFixture)}, "GOOD"]
+args = ${JSON.stringify(fixtureArgs(profileFixture, "GOOD"))}
 
 [servers.bad]
 default = "nonexistent"
@@ -347,11 +347,11 @@ default = "headless"
 
 [servers.chrome.profiles.headless]
 command = "${process.execPath}"
-args = ["${profileFixture}", "headless"]
+args = ${JSON.stringify(fixtureArgs(profileFixture, "headless"))}
 
 [servers.chrome.profiles.remote]
 command = "${process.execPath}"
-args = ["${profileFixture}", "\${CHROME_BROWSER_URL}"]
+args = ${JSON.stringify(fixtureArgs(profileFixture, "${CHROME_BROWSER_URL}"))}
 `,
     );
 
