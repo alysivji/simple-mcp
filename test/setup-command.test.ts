@@ -7,6 +7,7 @@ import {
   discoverAgents,
   folderServerKey,
   planServerConversions,
+  planSetup,
 } from "../src/config/setup.js";
 
 describe("setup discovery", () => {
@@ -325,5 +326,153 @@ describe("setup conversion and secret redaction", () => {
     });
     expect(converted.createdEnvVars).toEqual([]);
     expect(converted.referencedEnvVars).toEqual(["EXISTING_KEY", "EXISTING_TOKEN"]);
+  });
+});
+
+describe("setup agent edits and idempotency", () => {
+  const tempDirs: string[] = [];
+
+  async function makeTempHome(): Promise<string> {
+    const dir = await mkdtemp(join(tmpdir(), "simple-mcp-plan-"));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  afterEach(async () => {
+    for (const dir of tempDirs.splice(0)) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("removes imported servers, adds pinned simple-mcp, preserves unrelated text, and keeps secrets out of previews", async () => {
+    const home = await makeTempHome();
+    const repoDir = join(home, "repos", "app");
+    await mkdir(repoDir, { recursive: true });
+    const fakeSecret = "sk-do-not-leak-in-preview-987654";
+
+    await writeFile(
+      join(home, ".claude.json"),
+      JSON.stringify(
+        {
+          theme: "dark",
+          mcpServers: {
+            "chrome-devtools": {
+              type: "stdio",
+              command: "npx",
+              args: ["-y", "chrome-devtools-mcp@latest"],
+            },
+            "secret-srv": {
+              type: "stdio",
+              command: "my-mcp",
+              env: { MY_TOKEN: fakeSecret },
+            },
+            "remote-srv": {
+              type: "http",
+              url: "https://example.com/mcp",
+            },
+          },
+          projects: {
+            [repoDir]: {
+              allowedTools: ["Read"],
+              mcpServers: {
+                firefox: {
+                  type: "stdio",
+                  command: "npx",
+                  args: ["-y", "firefox-devtools-mcp"],
+                },
+              },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    await mkdir(join(home, ".codex"), { recursive: true });
+    await writeFile(
+      join(home, ".codex", "config.toml"),
+      [
+        "# User Codex settings",
+        'model = "o3"',
+        "",
+        "[mcp_servers.chrome-devtools]",
+        'command = "npx"',
+        'args = ["-y", "chrome-devtools-mcp@latest"]',
+        "",
+      ].join("\n"),
+    );
+
+    const plan = await planSetup({
+      homeDir: home,
+      env: { PATH: "" },
+      folderPlacements: { [folderServerKey(repoDir, "firefox")]: "repo" },
+      pkgVersion: "0.1.0",
+    });
+
+    // Previews must never contain the fake secret
+    const allPreviews = [...plan.configChanges, ...plan.agentChanges]
+      .map((c) => c.preview ?? c.after)
+      .join("\n");
+    expect(allPreviews).not.toContain(fakeSecret);
+
+    // Claude Code: imported servers removed, remote-srv kept, unrelated keys kept, simple-mcp added
+    const claudeChange = plan.agentChanges.find((c) => c.path === join(home, ".claude.json"));
+    expect(claudeChange).toBeDefined();
+    const claudeAfter = JSON.parse(claudeChange?.after ?? "{}") as Record<string, unknown>;
+    expect(claudeAfter.theme).toBe("dark");
+    const claudeMcp = claudeAfter.mcpServers as Record<string, unknown>;
+    expect(claudeMcp["chrome-devtools"]).toBeUndefined();
+    expect(claudeMcp["secret-srv"]).toBeUndefined();
+    expect(claudeMcp["remote-srv"]).toBeDefined();
+    expect(claudeMcp["simple-mcp"]).toMatchObject({
+      type: "stdio",
+      command: "npx",
+      args: [
+        "-y",
+        "https://github.com/alysivji/simple-mcp/releases/download/v0.1.0/simple-mcp.tgz",
+        "serve",
+      ],
+    });
+    const proj = (claudeAfter.projects as Record<string, Record<string, unknown>>)[repoDir];
+    expect(proj?.allowedTools).toEqual(["Read"]);
+    expect(proj?.mcpServers).toEqual({});
+
+    // Codex: comment & model preserved, chrome-devtools removed, simple-mcp added with MY_TOKEN in env_vars
+    const codexChange = plan.agentChanges.find(
+      (c) => c.path === join(home, ".codex", "config.toml"),
+    );
+    expect(codexChange).toBeDefined();
+    expect(codexChange?.after).toContain("# User Codex settings");
+    expect(codexChange?.after).toContain('model = "o3"');
+    expect(codexChange?.after).not.toContain("chrome-devtools");
+    expect(codexChange?.after).toContain('env_vars = ["MY_TOKEN"]');
+
+    // Apply changes manually to test idempotency and version bump
+    for (const c of [...plan.configChanges, ...plan.agentChanges]) {
+      await mkdir(join(c.path, ".."), { recursive: true });
+      await writeFile(c.path, c.after);
+    }
+
+    // Running planSetup again at same version makes no changes
+    const secondPlan = await planSetup({
+      homeDir: home,
+      env: { PATH: "" },
+      pkgVersion: "0.1.0",
+    });
+    expect(secondPlan.configChanges).toHaveLength(0);
+    expect(secondPlan.agentChanges).toHaveLength(0);
+
+    // Running planSetup at a newer version updates only the pinned version
+    const upgradePlan = await planSetup({
+      homeDir: home,
+      env: { PATH: "" },
+      pkgVersion: "0.2.0",
+    });
+    expect(upgradePlan.configChanges).toHaveLength(0);
+    expect(upgradePlan.agentChanges).toHaveLength(2);
+    for (const change of upgradePlan.agentChanges) {
+      expect(change.after).toContain("v0.2.0/simple-mcp.tgz");
+    }
   });
 });

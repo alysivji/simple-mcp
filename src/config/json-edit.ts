@@ -220,3 +220,81 @@ export function spliceMcpServerEntry(
   const insertion = `,\n${propIndent}"mcpServers": ${formatted}`;
   return before.slice(0, lastProp.valueEnd) + insertion + before.slice(lastProp.valueEnd);
 }
+
+function removePropertyFromObject(
+  before: string,
+  objStart: number,
+  objEnd: number,
+  propName: string,
+): string {
+  const props = scanObjectProperties(before, objStart, objEnd);
+  const idx = props.findIndex((p) => p.name === propName);
+  if (idx === -1) return before;
+
+  if (props.length === 1) {
+    return `${before.slice(0, objStart + 1)}${before.slice(objEnd - 1)}`;
+  }
+
+  const target = props[idx];
+  if (!target) return before;
+
+  if (idx < props.length - 1) {
+    const next = props[idx + 1];
+    if (!next) return before;
+    return before.slice(0, target.keyStart) + before.slice(next.keyStart);
+  }
+
+  const prev = props[idx - 1];
+  if (!prev) return before;
+  return before.slice(0, prev.valueEnd) + before.slice(target.valueEnd);
+}
+
+/**
+ * Surgically remove `mcpServers[serverName]` from a valid JSON object string,
+ * preserving all unrelated bytes, formatting, and indentation.
+ */
+export function removeMcpServerEntry(before: string, serverName: string): string {
+  const rootStart = skipWhitespace(before, 0);
+  if (before[rootStart] !== "{") {
+    throw new Error("Expected a JSON object at top level");
+  }
+  const rootEnd = scanValueEnd(before, rootStart);
+  const topProps = scanObjectProperties(before, rootStart, rootEnd);
+  const mcpProp = topProps.find((p) => p.name === "mcpServers");
+  if (!mcpProp || before[mcpProp.valueStart] !== "{") {
+    return before;
+  }
+  return removePropertyFromObject(before, mcpProp.valueStart, mcpProp.valueEnd, serverName);
+}
+
+/**
+ * Surgically remove `projects[projectPath].mcpServers[serverName]` from a Claude Code
+ * `.claude.json` string, preserving all unrelated bytes, formatting, and indentation.
+ */
+export function removeProjectMcpServerEntry(
+  before: string,
+  projectPath: string,
+  serverName: string,
+): string {
+  const rootStart = skipWhitespace(before, 0);
+  if (before[rootStart] !== "{") {
+    throw new Error("Expected a JSON object at top level");
+  }
+  const rootEnd = scanValueEnd(before, rootStart);
+  const topProps = scanObjectProperties(before, rootStart, rootEnd);
+  const projectsProp = topProps.find((p) => p.name === "projects");
+  if (!projectsProp || before[projectsProp.valueStart] !== "{") {
+    return before;
+  }
+  const projectProps = scanObjectProperties(before, projectsProp.valueStart, projectsProp.valueEnd);
+  const projProp = projectProps.find((p) => p.name === projectPath);
+  if (!projProp || before[projProp.valueStart] !== "{") {
+    return before;
+  }
+  const projFields = scanObjectProperties(before, projProp.valueStart, projProp.valueEnd);
+  const mcpProp = projFields.find((p) => p.name === "mcpServers");
+  if (!mcpProp || before[mcpProp.valueStart] !== "{") {
+    return before;
+  }
+  return removePropertyFromObject(before, mcpProp.valueStart, mcpProp.valueEnd, serverName);
+}

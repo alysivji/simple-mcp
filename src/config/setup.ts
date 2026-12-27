@@ -2,15 +2,24 @@ import { existsSync } from "node:fs";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { parse as parseToml } from "smol-toml";
+import { version } from "../version.js";
 import { ConfigSchema, globalConfigPath } from "./config.js";
 import { STARTER_CONFIG } from "./init.js";
 import {
+  buildServeEntry,
+  editCodexTable,
   HARNESS_NAMES,
   type HarnessName,
   isHarnessInstalled,
+  renderCodexBlock,
   resolveHarnessConfigPath,
   resolveHomeDir,
 } from "./install.js";
+import {
+  removeMcpServerEntry,
+  removeProjectMcpServerEntry,
+  spliceMcpServerEntry,
+} from "./json-edit.js";
 import { hasChanges, type PlannedFileChange } from "./safe-write.js";
 import { extractTemplateVarNames } from "./templates.js";
 
@@ -899,5 +908,372 @@ export async function planServerConversions(options: {
     createdEnvVars: [...createdEnvVars].sort(),
     referencedEnvVars: [...referencedEnvVars].sort(),
     configChanges,
+  };
+}
+
+export interface SetupPlanOptions {
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+  /** Which installed agents to configure. Defaults to all installed agents. */
+  selectedAgents?: readonly HarnessName[];
+  /** Placement choices for folder-specific servers, keyed by `folderServerKey(dir, name)`. */
+  folderPlacements?: Readonly<Record<string, FolderPlacement>>;
+  /** Override package version for pinned npx URL (used in tests). */
+  pkgVersion?: string;
+}
+
+export interface SetupPlan {
+  homeDir: string;
+  discoveredAgents: DiscoveredAgent[];
+  selectedAgents: HarnessName[];
+  imports: PlannedServerImport[];
+  unimported: UnimportedServer[];
+  createdEnvVars: string[];
+  referencedEnvVars: string[];
+  /** Changes to global and repo `.simple-mcp/config.toml` files (write first). */
+  configChanges: PlannedFileChange[];
+  /** Changes to agent config files (write second). */
+  agentChanges: PlannedFileChange[];
+  warnings: string[];
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchesCodexServerHeader(line: string, serverName: string): boolean {
+  const escaped = escapeRegExp(serverName);
+  const keyPattern = `(?:${escaped}|"${escaped}"|'${escaped}')`;
+  const re = new RegExp(`^\\s*\\[mcp_servers\\.${keyPattern}(?:\\.|\\])`);
+  return re.test(line);
+}
+
+const ANY_TOML_TABLE_RE = /^\s*\[/;
+
+/**
+ * Surgically remove `[mcp_servers.<name>]` and any sub-tables `[mcp_servers.<name>.*]`
+ * from a Codex `config.toml` string, keeping all unrelated text and comments untouched.
+ */
+export function removeCodexServerTable(before: string, serverName: string): string {
+  const lines = before.split("\n");
+  const kept: string[] = [];
+  let skipping = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    if (ANY_TOML_TABLE_RE.test(line)) {
+      if (matchesCodexServerHeader(line, serverName)) {
+        skipping = true;
+        // Drop a single preceding blank line that separated this table from the previous one
+        if (kept.length > 0 && kept[kept.length - 1]?.trim() === "") {
+          kept.pop();
+        }
+        continue;
+      }
+      skipping = false;
+    }
+    if (!skipping) {
+      kept.push(line);
+    }
+  }
+
+  // Trim leading blank lines left behind if the first table was removed
+  while (kept.length > 0 && kept[0]?.trim() === "") {
+    kept.shift();
+  }
+
+  const joined = kept.join("\n");
+  if (joined.trim() === "") return "";
+  return joined.endsWith("\n") ? joined : `${joined}\n`;
+}
+
+function sameSimpleMcpJsonEntry(existing: unknown, expected: Record<string, unknown>): boolean {
+  if (!isRecord(existing)) return false;
+  const existingKeys = Object.keys(existing).sort();
+  const expectedKeys = Object.keys(expected).sort();
+  if (existingKeys.length !== expectedKeys.length) return false;
+  for (let i = 0; i < existingKeys.length; i++) {
+    const key = existingKeys[i];
+    if (key !== expectedKeys[i]) return false;
+    if (key && JSON.stringify(existing[key]) !== JSON.stringify(expected[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function planJsonAgentEdit(
+  agent: DiscoveredAgent,
+  before: string | null,
+  toRemove: readonly DiscoveredServer[],
+  pkgVersion: string,
+): PlannedFileChange | null {
+  const harness = agent.harness as "claude-code" | "agy";
+  const isEmptyOrMissing = before === null || (harness === "agy" && before.trim() === "");
+  const serveEntry = buildServeEntry(pkgVersion);
+  const desiredEntry: Record<string, unknown> =
+    harness === "claude-code" ? { type: "stdio", ...serveEntry } : { ...serveEntry };
+
+  const previewLines: string[] = [
+    before === null ? `--- ${agent.configPath} (new file)` : `--- ${agent.configPath}`,
+    `+++ ${agent.configPath}`,
+  ];
+
+  if (isEmptyOrMissing) {
+    const after = `${JSON.stringify({ mcpServers: { "simple-mcp": desiredEntry } }, null, 2)}\n`;
+    const entryLines = JSON.stringify({ "simple-mcp": desiredEntry }, null, 2)
+      .split("\n")
+      .slice(1, -1)
+      .map((l) => `+ ${l}`);
+    previewLines.push(...entryLines);
+    return {
+      path: agent.configPath,
+      before,
+      after,
+      description: `Configure ${harness}`,
+      newFileMode: 0o600,
+      preview: previewLines.join("\n"),
+    };
+  }
+
+  let current = before;
+  for (const srv of toRemove) {
+    if (srv.scope === "local" && srv.directory) {
+      current = removeProjectMcpServerEntry(current, srv.directory, srv.name);
+      previewLines.push(`- remove server "${srv.name}" (local: ${srv.directory})`);
+    } else {
+      current = removeMcpServerEntry(current, srv.name);
+      previewLines.push(`- remove server "${srv.name}" (user)`);
+    }
+  }
+
+  const parsed = JSON.parse(current) as Record<string, unknown>;
+  const mcpServers = isRecord(parsed.mcpServers) ? parsed.mcpServers : {};
+  const alreadyMatches =
+    Object.hasOwn(mcpServers, "simple-mcp") &&
+    sameSimpleMcpJsonEntry(mcpServers["simple-mcp"], desiredEntry);
+
+  if (!alreadyMatches) {
+    const replacing = Object.hasOwn(mcpServers, "simple-mcp");
+    current = spliceMcpServerEntry(current, "simple-mcp", desiredEntry);
+    JSON.parse(current);
+    if (replacing) {
+      previewLines.push(`-   "simple-mcp": { /* existing entry updated */ }`);
+    }
+    const entryLines = JSON.stringify({ "simple-mcp": desiredEntry }, null, 2)
+      .split("\n")
+      .slice(1, -1)
+      .map((l) => `+ ${l}`);
+    previewLines.push(...entryLines);
+  } else {
+    JSON.parse(current);
+  }
+
+  const change: PlannedFileChange = {
+    path: agent.configPath,
+    before,
+    after: current,
+    description: `Configure ${harness}`,
+    newFileMode: 0o600,
+    preview: previewLines.join("\n"),
+  };
+  return hasChanges(change) ? change : null;
+}
+
+function planCodexAgentEdit(
+  agent: DiscoveredAgent,
+  before: string | null,
+  toRemove: readonly DiscoveredServer[],
+  allEnvVars: readonly string[],
+  pkgVersion: string,
+): PlannedFileChange | null {
+  const previewLines: string[] = [
+    before === null ? `--- ${agent.configPath} (new file)` : `--- ${agent.configPath}`,
+    `+++ ${agent.configPath}`,
+  ];
+
+  let current = before ?? "";
+  for (const srv of toRemove) {
+    current = removeCodexServerTable(current, srv.name);
+    previewLines.push(`- remove server "${srv.name}" (user)`);
+  }
+
+  let parsed: Record<string, unknown> = {};
+  if (current.trim() !== "") {
+    parsed = parseToml(current) as Record<string, unknown>;
+  }
+
+  const mcpServers = isRecord(parsed.mcp_servers) ? parsed.mcp_servers : {};
+  for (const srv of toRemove) {
+    if (Object.hasOwn(mcpServers, srv.name)) {
+      throw new Error(
+        `Cannot safely remove "${srv.name}" from ${agent.configPath} without reformatting unrelated text.`,
+      );
+    }
+  }
+
+  const existingSimpleMcp = isRecord(mcpServers["simple-mcp"])
+    ? mcpServers["simple-mcp"]
+    : undefined;
+  const existingEnvVars = Array.isArray(existingSimpleMcp?.env_vars)
+    ? existingSimpleMcp.env_vars.filter((v): v is string => typeof v === "string")
+    : [];
+  const mergedEnvVars = [...new Set([...existingEnvVars, ...allEnvVars])].sort();
+
+  const serveEntry = buildServeEntry(pkgVersion);
+  const isStandardCommand =
+    existingSimpleMcp !== undefined &&
+    existingSimpleMcp.command === serveEntry.command &&
+    Array.isArray(existingSimpleMcp.args) &&
+    existingSimpleMcp.args.length === serveEntry.args.length &&
+    existingSimpleMcp.args.every((a, i) => a === serveEntry.args[i]);
+
+  const alreadyMatches =
+    isStandardCommand &&
+    JSON.stringify([...existingEnvVars].sort()) === JSON.stringify(mergedEnvVars);
+
+  let after = current;
+  if (!alreadyMatches) {
+    if (current.trim() === "") {
+      after = renderCodexBlock(mergedEnvVars, pkgVersion);
+      previewLines.push(
+        ...after
+          .trimEnd()
+          .split("\n")
+          .map((l) => `+ ${l}`),
+      );
+    } else {
+      const edited = editCodexTable(current, agent.configPath, {
+        hasExistingSimpleMcp: existingSimpleMcp !== undefined,
+        updateCommandAndArgs: !isStandardCommand,
+        envVars: mergedEnvVars,
+        pkgVersion,
+      });
+      after = edited.after;
+      previewLines.push(...edited.previewLines);
+    }
+  }
+
+  if (after.trim() !== "") {
+    parseToml(after);
+  }
+
+  const change: PlannedFileChange = {
+    path: agent.configPath,
+    before,
+    after,
+    description: "Configure codex",
+    newFileMode: 0o600,
+    preview: previewLines.join("\n"),
+  };
+  return hasChanges(change) ? change : null;
+}
+
+async function collectExistingGlobalEnvVars(globalPath: string): Promise<string[]> {
+  const raw = await readOptionalFile(globalPath);
+  if (!raw) return [];
+  const nonComment = raw
+    .split("\n")
+    .filter((line) => !line.trimStart().startsWith("#"))
+    .join("\n");
+  return [...new Set(extractTemplateVarNames(nonComment))].sort();
+}
+
+/**
+ * Plan a full `simple-mcp setup`: discover agents, convert & merge servers,
+ * plan simple-mcp config writes, and plan agent config edits (removing imported
+ * servers and adding/updating the pinned `simple-mcp` entry). Never writes to disk.
+ */
+export async function planSetup(options: SetupPlanOptions = {}): Promise<SetupPlan> {
+  const pkgVersion = options.pkgVersion ?? version;
+  const discovery = await discoverAgents({
+    ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+    ...(options.env ? { env: options.env } : {}),
+  });
+
+  const installedHarnesses = discovery.agents.filter((a) => a.installed).map((a) => a.harness);
+  const selectedAgents = options.selectedAgents
+    ? options.selectedAgents.filter((h) => installedHarnesses.includes(h))
+    : installedHarnesses;
+
+  const selectedSet = new Set<HarnessName>(selectedAgents);
+  const warnings: string[] = [];
+
+  const candidateServers: DiscoveredServer[] = [];
+  for (const agent of discovery.agents) {
+    if (!selectedSet.has(agent.harness)) continue;
+    if (agent.parseError) {
+      warnings.push(`Skipping ${agent.harness} (${agent.configPath}): ${agent.parseError}.`);
+      continue;
+    }
+    candidateServers.push(...agent.servers);
+  }
+
+  const conversion = await planServerConversions({
+    homeDir: discovery.homeDir,
+    ...(options.env ? { env: options.env } : {}),
+    servers: candidateServers,
+    ...(options.folderPlacements ? { folderPlacements: options.folderPlacements } : {}),
+  });
+
+  // Ensure a starter global config exists if no global config exists and none was planned
+  const env = { ...(options.env ?? process.env), SIMPLE_MCP_HOME: discovery.homeDir };
+  const gPath = globalConfigPath({ env });
+  const configChanges = [...conversion.configChanges];
+  const hasGlobalChange = configChanges.some((c) => c.path === gPath);
+  if (!hasGlobalChange && selectedAgents.length > 0) {
+    const beforeGlobal = await readOptionalFile(gPath);
+    if (beforeGlobal === null) {
+      configChanges.push({
+        path: gPath,
+        before: null,
+        after: STARTER_CONFIG,
+        description: "Create starter global config",
+      });
+    }
+  }
+
+  // Group imported source entries by harness for removal
+  const removalsByHarness = new Map<HarnessName, DiscoveredServer[]>();
+  for (const imp of conversion.imports) {
+    for (const src of imp.sources) {
+      const list = removalsByHarness.get(src.harness);
+      if (list) list.push(src);
+      else removalsByHarness.set(src.harness, [src]);
+    }
+  }
+
+  const existingGlobalVars = await collectExistingGlobalEnvVars(gPath);
+  const allCodexEnvVars = [
+    ...new Set([...existingGlobalVars, ...conversion.referencedEnvVars]),
+  ].sort();
+
+  const agentChanges: PlannedFileChange[] = [];
+  for (const agent of discovery.agents) {
+    if (!selectedSet.has(agent.harness) || agent.parseError) continue;
+    const before = await readOptionalFile(agent.configPath);
+    const toRemove = removalsByHarness.get(agent.harness) ?? [];
+
+    const change =
+      agent.harness === "codex"
+        ? planCodexAgentEdit(agent, before, toRemove, allCodexEnvVars, pkgVersion)
+        : planJsonAgentEdit(agent, before, toRemove, pkgVersion);
+
+    if (change) {
+      agentChanges.push(change);
+    }
+  }
+
+  return {
+    homeDir: discovery.homeDir,
+    discoveredAgents: discovery.agents,
+    selectedAgents,
+    imports: conversion.imports,
+    unimported: conversion.unimported,
+    createdEnvVars: conversion.createdEnvVars,
+    referencedEnvVars: conversion.referencedEnvVars,
+    configChanges,
+    agentChanges,
+    warnings,
   };
 }
