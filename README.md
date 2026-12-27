@@ -8,13 +8,14 @@ Configure your project's MCP servers and named profiles once in `.simple-mcp/con
 
 ## Which file does what
 
-| File                      | Where     | Committed? | Purpose                                                                                             |
-| ------------------------- | --------- | ---------- | --------------------------------------------------------------------------------------------------- |
-| `.simple-mcp/config.toml` | Repo root | Yes        | Your MCP servers, named profiles, and `${VAR}` / `${VAR:-default}` templates. Shared by all agents. |
-| `.mcp.json`               | Repo root | Yes        | Claude Code's single `simple-mcp` entry.                                                            |
-| `.codex/config.toml`      | Repo root | Yes        | Codex's single `simple-mcp` entry and `env_vars` allowlist.                                         |
-| `.agents/mcp_config.json` | Repo root | Yes        | Antigravity (`agy`)'s single `simple-mcp` entry.                                                    |
-| `~/.simple-mcp/`          | Home dir  | No         | Local runtime session files and tool cache. Never committed.                                        |
+| File                         | Where     | Committed? | Purpose                                                                                                         |
+| ---------------------------- | --------- | ---------- | --------------------------------------------------------------------------------------------------------------- |
+| `~/.simple-mcp/config.toml`  | Home dir  | No         | Your global MCP servers, available in every folder (even outside git).                                          |
+| `.simple-mcp/config.toml`    | Repo root | Yes        | Optional per-repo MCP servers and named profiles. Repo servers replace whole global servers with the same name. |
+| `.mcp.json`                  | Repo root | Yes        | Claude Code's single `simple-mcp` entry.                                                                        |
+| `.codex/config.toml`         | Repo root | Yes        | Codex's single `simple-mcp` entry and `env_vars` allowlist.                                                     |
+| `.agents/mcp_config.json`    | Repo root | Yes        | Antigravity (`agy`)'s single `simple-mcp` entry.                                                                |
+| `~/.simple-mcp/{run,cache}/` | Home dir  | No         | Local runtime session files and tool cache. Never committed.                                                    |
 
 No machine-specific paths or secrets belong in `.simple-mcp/config.toml`. Machine-specific values (such as `TILT_PORT` or `CHROME_BROWSER_URL`) come from environment variables.
 
@@ -32,9 +33,15 @@ Verify the CLI is on your `PATH`:
 simple-mcp version
 ```
 
-## Quick start (in your repository)
+## Quick start (global and per-repo)
 
-Create `.simple-mcp/config.toml` at your repo root:
+Create a global config at `~/.simple-mcp/config.toml` for servers you want in every folder:
+
+```sh
+simple-mcp init --global
+```
+
+Or create `.simple-mcp/config.toml` at your repo root for project-specific servers (repo servers replace whole global servers with the same name):
 
 ```sh
 simple-mcp init
@@ -42,11 +49,19 @@ simple-mcp init
 
 Or start from the Tilt + Chrome example in [examples/config.toml](examples/config.toml).
 
-Validate the file (checks syntax, unknown keys, missing env vars, and whether commands are installed — without starting any server):
+See which config files apply in the current folder, where each server comes from, and any global servers replaced by the repo (without starting a session):
 
 ```sh
-simple-mcp check
+simple-mcp list          # add --json for machine-readable output
 ```
+
+Validate both global and repo configs (checks syntax, unknown keys, missing env vars, and whether commands are installed — without starting any server):
+
+```sh
+simple-mcp check         # add --json for machine-readable output
+```
+
+> **Trust note:** Repo `.simple-mcp/config.toml` files are not gated by an approval prompt. Opening an agent in a cloned repository can run commands defined in that repo's config without asking — including after a `git pull` — because `simple-mcp serve` indexes uncached profiles in the background. See [ADR 005](docs/decisions/005-global-and-repo-config.md).
 
 To inspect the JSON Schema for `.simple-mcp/config.toml` (also referenced via `#:schema` on line 1 for editor autocomplete):
 
@@ -151,4 +166,4 @@ npm run format           # apply Biome formatting and fixes
 npm run main -- --help   # build, then run the CLI
 ```
 
-See [docs/architecture.md](docs/architecture.md), [docs/roadmap.md](docs/roadmap.md), and the ADRs ([stack](docs/decisions/001-technology-stack.md), [gateway](docs/decisions/003-gateway-with-tool-search.md), [actor supervisor](docs/decisions/004-actor-supervisor.md)). Repository conventions are in [AGENTS.md](AGENTS.md).
+See [docs/architecture.md](docs/architecture.md), [docs/roadmap.md](docs/roadmap.md), and the ADRs ([stack](docs/decisions/001-technology-stack.md), [gateway](docs/decisions/003-gateway-with-tool-search.md), [actor supervisor](docs/decisions/004-actor-supervisor.md), [global and repo config](docs/decisions/005-global-and-repo-config.md)). Repository conventions are in [AGENTS.md](AGENTS.md).

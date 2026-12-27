@@ -449,11 +449,7 @@ command = "r-only"
 
     const loaded = await loadLayeredConfig(undefined, { cwd: repo, homeDir: home, env: {} });
     expect(loaded.fileErrors).toEqual([]);
-    expect(Object.keys(loaded.config.servers).sort()).toEqual([
-      "chrome",
-      "globalOnly",
-      "repoOnly",
-    ]);
+    expect(Object.keys(loaded.config.servers).sort()).toEqual(["chrome", "globalOnly", "repoOnly"]);
     // Whole-server replacement: no description or profiles inherited from global.
     expect(loaded.config.servers.chrome?.description).toBeUndefined();
     expect(Object.keys(loaded.config.servers.chrome?.profiles ?? {})).toEqual(["repoMode"]);

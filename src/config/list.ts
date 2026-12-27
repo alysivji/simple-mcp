@@ -93,9 +93,7 @@ export function formatListResult(result: ListResult): string {
     for (const s of result.servers) {
       const profiles =
         s.profiles.length > 0
-          ? s.profiles
-              .map((p) => (p === s.defaultProfile ? `${p} (default)` : p))
-              .join(", ")
+          ? s.profiles.map((p) => (p === s.defaultProfile ? `${p} (default)` : p)).join(", ")
           : "(invalid)";
       const replaced = s.replacedGlobal ? ` [replaces global: ${s.replacedGlobal}]` : "";
       const errTag = s.errors && s.errors.length > 0 ? " [ERROR]" : "";

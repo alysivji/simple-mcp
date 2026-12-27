@@ -38,13 +38,14 @@ flowchart LR
     end
 
     subgraph Disk["~/.simple-mcp/"]
+        GCFG[(config.toml<br/>global config)]
         CAT[(cache/*.json<br/>tool catalog)]
         RUN[(run/session-*.json<br/>run/*.sock)]
     end
 
     U1["Upstream: chrome-devtools-mcp<br/>(active profile)"]
     U2["Upstream: other MCP server"]
-    CLI["simple-mcp CLI<br/>init / check / schema / sessions / status / switch / index"]
+    CLI["simple-mcp CLI<br/>init / list / check / schema / sessions / status / switch / index"]
 
     M <-- "stdio JSON-RPC<br/>5 gateway tools" --> G
     G --> S1 & S2
@@ -57,18 +58,20 @@ flowchart LR
     R --> RUN
     CLI -. reads / prunes .-> RUN
     CFG --> G
+    GCFG --> G
 ```
 
 | Module | Responsibility |
 | --- | --- |
-| `src/config/config.ts` | Strict Zod schema for `.simple-mcp/config.toml` (`version: 1`, servers and profiles), server-by-server lenient loading, path discovery (`--config` folder/file, `$SIMPLE_MCP_CONFIG`, or parent-folder search up to the git repo root, closest file wins, never merged), runtime and cache directories. |
+| `src/config/config.ts` | Strict Zod schema for `.simple-mcp/config.toml` (`version: 1`, servers and profiles), server-by-server lenient loading, and layered global (`~/.simple-mcp/config.toml`) + optional repo discovery (`--config` folder/file, `$SIMPLE_MCP_CONFIG`, or parent-folder search up to the git repo root). Repo servers replace whole global servers with the same name ([ADR 005](decisions/005-global-and-repo-config.md)). |
+| `src/config/list.ts` | Offline inspection for `simple-mcp list` (config files in use, per-server source, replaced global servers; never exposes `env` values). |
 | `src/config/templates.ts` | Launch-time `${VAR}` and `${VAR:-default}` expansion in `args` and `env` (never `command`, never cached), plus `sameLaunchSettings` to compare final expanded launch settings without exposing env values. |
 | `src/config/errors.ts` | Single setup-error format (`Problem`, `Where`, `Fix`, no-retry notice) shared by the gateway, `status`, and `check`. |
 | `src/config/schema.ts` | Generates `schema/v1.json` from the Zod schema for editor validation and `simple-mcp schema`. |
-| `src/config/init.ts` | Creates a commented starter `.simple-mcp/config.toml` without overwriting existing files. |
-| `src/config/check.ts` | Offline validation for `simple-mcp check` (syntax, schema, unknown keys, missing env vars, missing commands). |
+| `src/config/init.ts` | Creates a commented starter `.simple-mcp/config.toml` (repo or `--global`) without overwriting existing files. |
+| `src/config/check.ts` | Offline validation for `simple-mcp check` across both global and repo configs (syntax, schema, unknown keys, missing env vars, missing commands), naming the file behind each problem. |
 | `src/catalog/catalog.ts` | Per-profile tool cache, keyed by a hash of `{command, args, env}`. Keyword search. Minimal argument validation (required fields, basic types, enums). |
-| `src/proxy/gateway.ts` | The 5 gateway tools, generated `instructions`, `server.tool` namespacing, and per-call live config reload (coalescing concurrent calls, indexing new profiles, reporting reloads and `configLoadedAt` in `status`, and keeping running servers alive with an error prefix if the file becomes unparseable). |
+| `src/proxy/gateway.ts` | The 5 gateway tools, generated `instructions`, `server.tool` namespacing, per-server `source` in `status`, and per-call live config reload across both global and repo files (edits, additions, removals, and keeping last valid servers alive with an error prefix if either file becomes unparseable). |
 | `src/proxy/supervisor-core.ts` | The supervisor actor's brain ([ADR 004](decisions/004-actor-supervisor.md)): a pure `step(state, msg) → [state, effects]` that owns every lifecycle rule (lazy start, backoff, switch, live `configChanged`, `configBroken` preserving the active profile, idle stop, close). No I/O. |
 | `src/proxy/supervisor.ts` | The actor's runtime, built on Effect: a mailbox read one message at a time, with effects run as fibers. Validates target profile setup before switching (refusing switches to profiles with unset env vars or missing commands). Each upstream is acquired in its own scope, so closing always terminates its process tree. |
 | `src/proxy/upstream.ts` | Starting an upstream through the SDK's `StdioClientTransport`; process-tree tracking and bounded termination. |

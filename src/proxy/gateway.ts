@@ -159,9 +159,7 @@ export type GatewayOptions = {
   onTrackedProcessesChange?: (upstreams: Record<string, SessionTrackedUpstream>) => void;
 };
 
-function isLoadedConfig(
-  input: Config | LoadedConfig | LoadedLayeredConfig,
-): input is LoadedConfig {
+function isLoadedConfig(input: Config | LoadedConfig | LoadedLayeredConfig): input is LoadedConfig {
   return "fileErrors" in input && "serverErrors" in input;
 }
 

@@ -70,7 +70,8 @@ export const main = defineCommand({
     }),
     list: defineCommand({
       meta: {
-        description: "Show config files in use, each server's source, and any replaced global servers",
+        description:
+          "Show config files in use, each server's source, and any replaced global servers",
       },
       args: {
         ...configArg,
