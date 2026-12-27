@@ -45,6 +45,52 @@ export const main = defineCommand({
         process.stdout.write(renderConfigJsonSchema());
       },
     }),
+    init: defineCommand({
+      meta: { description: "Create a starter .simple-mcp/config.toml (never overwrites)" },
+      args: { ...configArg },
+      async run({ args }) {
+        const { resolveConfigPath } = await import("../config/config.js");
+        const { initConfigFile } = await import("../config/init.js");
+        const target = resolveConfigPath(args.config);
+        try {
+          await initConfigFile(target);
+          console.log(`Created ${target}`);
+        } catch (err) {
+          console.error(err instanceof Error ? err.message : String(err));
+          process.exitCode = 1;
+        }
+      },
+    }),
+    check: defineCommand({
+      meta: {
+        description:
+          "Validate .simple-mcp/config.toml and report all problems without starting servers",
+      },
+      args: {
+        ...configArg,
+        json: {
+          type: "boolean",
+          description: "Output machine-readable JSON",
+          default: false,
+        },
+      },
+      async run({ args }) {
+        const { resolveConfigPath } = await import("../config/config.js");
+        const { checkConfig } = await import("../config/check.js");
+        const target = resolveConfigPath(args.config);
+        const result = await checkConfig(target);
+        if (args.json) {
+          console.log(JSON.stringify(result, null, 2));
+        } else if (result.ok) {
+          console.log(`OK: ${result.configPath}`);
+        } else {
+          console.log(result.formatted.join("\n\n"));
+        }
+        if (!result.ok) {
+          process.exitCode = 1;
+        }
+      },
+    }),
     serve: defineCommand({
       meta: {
         description: "Run the MCP gateway (no server arg) or a single logical server over stdio",

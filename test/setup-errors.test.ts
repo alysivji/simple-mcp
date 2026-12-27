@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -247,5 +247,91 @@ env = { TILT_PORT = "\${TILT_PORT:-10350}", API_SECRET = "\${API_SECRET}" }
     expect(fullText).toContain("TILT_PORT=10350");
     expect(fullText).not.toContain(secret);
     expect(fullText).toContain("[REDACTED]");
+  });
+
+  it("init creates a valid config without overwriting, and serve uses it with no flags", async () => {
+    const repoDir = join(dir, "empty-repo");
+    const initRes = await run(process.execPath, [bin, "init", "--config", repoDir], { env });
+    const createdPath = await realpath(join(repoDir, ".simple-mcp", "config.toml"));
+    expect(initRes.stdout).toContain(".simple-mcp/config.toml");
+
+    // Refuses to overwrite existing file
+    await expect(
+      run(process.execPath, [bin, "init", "--config", repoDir], { env }),
+    ).rejects.toThrow(/Refusing to overwrite/);
+
+    // check passes on the generated file
+    const checkRes = await run(process.execPath, [bin, "check", "--json"], {
+      cwd: repoDir,
+      env,
+    });
+    const parsedCheck = JSON.parse(checkRes.stdout) as { ok: boolean; configPath: string };
+    expect(parsedCheck.ok).toBe(true);
+    expect(parsedCheck.configPath).toBe(createdPath);
+
+    // serve started in repoDir with NO flags uses the created file
+    const client = new Client({ name: "init-agent", version: "1.0.0" });
+    await client.connect(
+      new StdioClientTransport({
+        command: process.execPath,
+        args: [bin, "serve"],
+        cwd: repoDir,
+        env,
+        stderr: "ignore",
+      }),
+    );
+    clients.push(client);
+    const st = JSON.parse((await callGateway(client, "status")).text) as {
+      configPath: string;
+      errors?: string[];
+    };
+    expect(st.configPath).toBe(createdPath);
+    expect(st.errors).toBeUndefined();
+  });
+
+  it("check reports all problems at once (with --json and non-zero exit) and matches gateway text", async () => {
+    const cfgPath = join(dir, "multi-err.toml");
+    await writeFile(
+      cfgPath,
+      `
+version = 1
+
+[servers.bad_schema]
+default = "missing_prof"
+[servers.bad_schema.profiles.a]
+command = "echo"
+
+[servers.needs_env_and_cmd]
+default = "a"
+[servers.needs_env_and_cmd.profiles.a]
+command = "no-such-cmd-check-test"
+args = ["--url", "\${MISSING_CHECK_VAR}"]
+`,
+    );
+
+    let checkErr: { code?: number; stdout?: string } | undefined;
+    try {
+      await run(process.execPath, [bin, "check", "--config", cfgPath, "--json"], { env });
+    } catch (e) {
+      checkErr = e as { code?: number; stdout?: string };
+    }
+    expect(checkErr?.code).toBe(1);
+    const checkJson = JSON.parse(checkErr?.stdout ?? "{}") as {
+      ok: boolean;
+      errors: { code: string }[];
+      formatted: string[];
+    };
+    expect(checkJson.ok).toBe(false);
+    const codes = checkJson.errors.map((e) => e.code);
+    expect(codes).toContain("config_invalid");
+    expect(codes).toContain("command_not_found");
+    expect(codes).toContain("missing_env_var");
+
+    // Verify gateway produces the exact same text for the config problem
+    const client = await connectGateway(cfgPath);
+    const st = JSON.parse((await callGateway(client, "status")).text) as {
+      servers: { bad_schema: { errors: string[] } };
+    };
+    expect(checkJson.formatted).toContain(st.servers.bad_schema.errors[0]);
   });
 });
