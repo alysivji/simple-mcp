@@ -1,6 +1,9 @@
 import { existsSync } from "node:fs";
 import { lstat, readFile, realpath } from "node:fs/promises";
+import { join } from "node:path";
 import { parse as parseToml } from "smol-toml";
+import { ConfigSchema, globalConfigPath } from "./config.js";
+import { STARTER_CONFIG } from "./init.js";
 import {
   HARNESS_NAMES,
   type HarnessName,
@@ -8,6 +11,8 @@ import {
   resolveHarnessConfigPath,
   resolveHomeDir,
 } from "./install.js";
+import { hasChanges, type PlannedFileChange } from "./safe-write.js";
+import { extractTemplateVarNames } from "./templates.js";
 
 export interface DiscoveredServer {
   name: string;
@@ -389,4 +394,510 @@ export async function discoverAgents(
   }
 
   return { homeDir, agents };
+}
+
+export type FolderPlacement = "global" | "repo" | "skip";
+
+export function folderServerKey(directory: string, serverName: string): string {
+  return `${directory}\0${serverName}`;
+}
+
+export interface ConvertedServer {
+  name: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  /** Env var names newly created by redacting secret values (user must set these). */
+  createdEnvVars: string[];
+  /** All `${VAR}` names referenced by this server (created or pre-existing). */
+  referencedEnvVars: string[];
+}
+
+export interface PlannedServerImport {
+  name: string;
+  targetPath: string;
+  scope: "global" | "repo";
+  directory?: string;
+  converted: ConvertedServer;
+  sources: DiscoveredServer[];
+  alreadyInConfig: boolean;
+}
+
+export interface UnimportedServer {
+  name: string;
+  harness: HarnessName;
+  scope: "user" | "local";
+  directory?: string;
+  reason: string;
+}
+
+export interface ConversionResult {
+  imports: PlannedServerImport[];
+  unimported: UnimportedServer[];
+  /** New `${VAR}` variables created by redaction that the user needs to set. */
+  createdEnvVars: string[];
+  /** All `${VAR}` variables referenced across imported servers. */
+  referencedEnvVars: string[];
+  /** Planned changes to global and repo `.simple-mcp/config.toml` files. */
+  configChanges: PlannedFileChange[];
+}
+
+const SECRET_KEY_RE =
+  /(?:key|token|secret|pass|pwd|auth|cred|private|cookie|session|jwt|bearer|pat|sig)/i;
+
+const HARMLESS_ENV_VALUE_RE =
+  /^(?:\d+|true|false|yes|no|on|off|development|production|staging|test|debug|info|warn|warning|error|trace|silent|localhost|127\.0\.0\.1|0\.0\.0\.0|https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?(?:\/[^\s?#]*)?)$/i;
+
+const TEMPLATE_ONLY_RE = /^\$\{[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}$/;
+
+const SECRET_FLAG_RE =
+  /^--?(?:api[-_]?key|token|access[-_]?token|auth[-_]?token|secret|password|passwd|pwd|auth|authorization|bearer|cookie|header|h|key|pat|credentials?|private[-_]?key)$/i;
+
+const KNOWN_SECRET_PREFIX_RE =
+  /^(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|gho_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|glpat-[A-Za-z0-9_-]{10,}|npm_[A-Za-z0-9]{10,}|Bearer\s+\S+|Basic\s+\S+)/;
+
+const URL_CREDENTIALS_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i;
+const URL_SECRET_QUERY_RE = /[?&](?:api[-_]?key|token|access_token|secret|key|auth)=[^&\s]+/i;
+
+function toEnvVarName(raw: string): string {
+  const cleaned = raw
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  if (!cleaned) return "SECRET";
+  return /^[0-9]/.test(cleaned) ? `_${cleaned}` : cleaned;
+}
+
+function isHarmlessEnvValue(key: string, value: string): boolean {
+  if (SECRET_KEY_RE.test(key)) return false;
+  return HARMLESS_ENV_VALUE_RE.test(value.trim());
+}
+
+function looksLikeSecretArgValue(value: string): boolean {
+  if (TEMPLATE_ONLY_RE.test(value)) return false;
+  if (KNOWN_SECRET_PREFIX_RE.test(value)) return true;
+  if (URL_CREDENTIALS_RE.test(value) || URL_SECRET_QUERY_RE.test(value)) return true;
+  // Long opaque token without path separators or whitespace
+  if (
+    value.length >= 24 &&
+    /^[A-Za-z0-9+/=_-]+$/.test(value) &&
+    /[A-Za-z]/.test(value) &&
+    /[0-9]/.test(value)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function allocateVarName(base: string, used: Set<string>): string {
+  if (!used.has(base)) {
+    used.add(base);
+    return base;
+  }
+  let idx = 2;
+  while (used.has(`${base}_${idx}`)) {
+    idx++;
+  }
+  const name = `${base}_${idx}`;
+  used.add(name);
+  return name;
+}
+
+/**
+ * Convert a discovered stdio server into simple-mcp profile fields,
+ * replacing possibly secret values in args and env with `${VAR}`.
+ */
+export function convertDiscoveredServer(server: DiscoveredServer): ConvertedServer {
+  const created = new Set<string>();
+  const referenced = new Set<string>();
+  const usedArgVars = new Set<string>();
+  const serverPrefix = toEnvVarName(server.name);
+
+  // Convert args
+  const convertedArgs: string[] = [];
+  for (let i = 0; i < server.args.length; i++) {
+    const arg = server.args[i] ?? "";
+
+    // Preserve existing ${VAR} templates
+    const existingVars = extractTemplateVarNames(arg);
+    if (existingVars.length > 0) {
+      for (const v of existingVars) referenced.add(v);
+      convertedArgs.push(arg);
+      continue;
+    }
+
+    // Handle --flag=value
+    const eqIdx = arg.indexOf("=");
+    if (eqIdx > 0 && arg.startsWith("-")) {
+      const flag = arg.slice(0, eqIdx);
+      const val = arg.slice(eqIdx + 1);
+      if (SECRET_FLAG_RE.test(flag) || looksLikeSecretArgValue(val)) {
+        const flagPart = toEnvVarName(flag.replace(/^-+/, ""));
+        const varName = allocateVarName(`${serverPrefix}_${flagPart}`, usedArgVars);
+        created.add(varName);
+        referenced.add(varName);
+        convertedArgs.push(`${flag}=\${${varName}}`);
+        continue;
+      }
+    }
+
+    // Handle --flag value (two separate args)
+    if (SECRET_FLAG_RE.test(arg) && i + 1 < server.args.length) {
+      const nextVal = server.args[i + 1] ?? "";
+      const nextVars = extractTemplateVarNames(nextVal);
+      if (nextVars.length > 0) {
+        for (const v of nextVars) referenced.add(v);
+        convertedArgs.push(arg, nextVal);
+        i++;
+        continue;
+      }
+      const flagPart = toEnvVarName(arg.replace(/^-+/, ""));
+      const varName = allocateVarName(`${serverPrefix}_${flagPart}`, usedArgVars);
+      created.add(varName);
+      referenced.add(varName);
+      convertedArgs.push(arg, `\${${varName}}`);
+      i++;
+      continue;
+    }
+
+    // Handle standalone secret-looking arg
+    if (looksLikeSecretArgValue(arg)) {
+      const varName = allocateVarName(`${serverPrefix}_SECRET`, usedArgVars);
+      created.add(varName);
+      referenced.add(varName);
+      convertedArgs.push(`\${${varName}}`);
+      continue;
+    }
+
+    convertedArgs.push(arg);
+  }
+
+  // Convert env
+  const convertedEnv: Record<string, string> = {};
+  for (const [k, v] of Object.entries(server.env)) {
+    const existingVars = extractTemplateVarNames(v);
+    if (existingVars.length > 0) {
+      for (const name of existingVars) referenced.add(name);
+      convertedEnv[k] = v;
+      continue;
+    }
+    if (isHarmlessEnvValue(k, v)) {
+      convertedEnv[k] = v;
+      continue;
+    }
+    const varName = toEnvVarName(k);
+    created.add(varName);
+    referenced.add(varName);
+    convertedEnv[k] = `\${${varName}}`;
+  }
+
+  // Convert Codex env_vars pass-throughs into env = { VAR = "${VAR}" }
+  for (const varName of server.envVars) {
+    referenced.add(varName);
+    if (!Object.hasOwn(convertedEnv, varName)) {
+      convertedEnv[varName] = `\${${varName}}`;
+    }
+  }
+
+  return {
+    name: server.name,
+    command: server.command ?? "",
+    args: convertedArgs,
+    env: convertedEnv,
+    createdEnvVars: [...created].sort(),
+    referencedEnvVars: [...referenced].sort(),
+  };
+}
+
+function sameConvertedServer(a: ConvertedServer, b: ConvertedServer): boolean {
+  if (a.command !== b.command) return false;
+  if (a.args.length !== b.args.length) return false;
+  for (let i = 0; i < a.args.length; i++) {
+    if (a.args[i] !== b.args[i]) return false;
+  }
+  const aKeys = Object.keys(a.env).sort();
+  const bKeys = Object.keys(b.env).sort();
+  if (aKeys.length !== bKeys.length) return false;
+  for (let i = 0; i < aKeys.length; i++) {
+    const k = aKeys[i];
+    if (k !== bKeys[i]) return false;
+    if (k && a.env[k] !== b.env[k]) return false;
+  }
+  return true;
+}
+
+function formatTomlKey(key: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(key) ? key : JSON.stringify(key);
+}
+
+function renderConvertedServerBlock(server: ConvertedServer): string {
+  const serverKey = formatTomlKey(server.name);
+  const lines: string[] = [
+    `[servers.${serverKey}]`,
+    'default = "default"',
+    "",
+    `[servers.${serverKey}.profiles.default]`,
+    `command = ${JSON.stringify(server.command)}`,
+  ];
+  if (server.args.length > 0) {
+    lines.push(`args = [${server.args.map((a) => JSON.stringify(a)).join(", ")}]`);
+  }
+  const envEntries = Object.entries(server.env).sort(([a], [b]) => a.localeCompare(b));
+  if (envEntries.length > 0) {
+    lines.push("");
+    lines.push(`[servers.${serverKey}.profiles.default.env]`);
+    for (const [k, v] of envEntries) {
+      lines.push(`${formatTomlKey(k)} = ${JSON.stringify(v)}`);
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function readExistingProfile(
+  rawToml: string,
+  serverName: string,
+): { exists: false } | { exists: true; converted?: ConvertedServer } {
+  const parsed = parseToml(rawToml) as Record<string, unknown>;
+  const servers = isRecord(parsed.servers) ? parsed.servers : {};
+  const entry = servers[serverName];
+  if (!isRecord(entry)) return { exists: false };
+
+  const defaultName = typeof entry.default === "string" ? entry.default : "default";
+  const profiles = isRecord(entry.profiles) ? entry.profiles : {};
+  const profile = profiles[defaultName];
+  if (!isRecord(profile) || typeof profile.command !== "string") {
+    return { exists: true };
+  }
+  const args = Array.isArray(profile.args)
+    ? profile.args.filter((a): a is string => typeof a === "string")
+    : [];
+  const env: Record<string, string> = {};
+  if (isRecord(profile.env)) {
+    for (const [k, v] of Object.entries(profile.env)) {
+      if (typeof v === "string") env[k] = v;
+    }
+  }
+  return {
+    exists: true,
+    converted: {
+      name: serverName,
+      command: profile.command,
+      args,
+      env,
+      createdEnvVars: [],
+      referencedEnvVars: [],
+    },
+  };
+}
+
+/**
+ * Convert discovered servers from selected agents into simple-mcp configs,
+ * merging identical definitions, reporting conflicts/unsupported/skipped servers,
+ * and planning `.simple-mcp/config.toml` file changes. Never writes to disk.
+ */
+export async function planServerConversions(options: {
+  homeDir: string;
+  env?: NodeJS.ProcessEnv;
+  servers: readonly DiscoveredServer[];
+  folderPlacements?: Readonly<Record<string, FolderPlacement>>;
+}): Promise<ConversionResult> {
+  const env = { ...(options.env ?? process.env), SIMPLE_MCP_HOME: options.homeDir };
+  const globalPath = globalConfigPath({ env });
+  const folderPlacements = options.folderPlacements ?? {};
+
+  const unimported: UnimportedServer[] = [];
+  const grouped = new Map<
+    string,
+    {
+      name: string;
+      targetPath: string;
+      scope: "global" | "repo";
+      directory?: string;
+      items: Array<{ source: DiscoveredServer; converted: ConvertedServer }>;
+    }
+  >();
+
+  for (const server of options.servers) {
+    if (server.transport !== "stdio") {
+      unimported.push({
+        name: server.name,
+        harness: server.harness,
+        scope: server.scope,
+        ...(server.directory ? { directory: server.directory } : {}),
+        reason: server.unsupportedReason ?? "unsupported server",
+      });
+      continue;
+    }
+
+    let targetPath = globalPath;
+    let scope: "global" | "repo" = "global";
+    let targetDir: string | undefined;
+
+    if (server.scope === "local") {
+      const dir = server.directory ?? "";
+      const placement = folderPlacements[folderServerKey(dir, server.name)] ?? "skip";
+      if (placement === "skip") {
+        unimported.push({
+          name: server.name,
+          harness: server.harness,
+          scope: server.scope,
+          directory: dir,
+          reason: "skipped",
+        });
+        continue;
+      }
+      if (placement === "repo") {
+        if (server.folderExists === false) {
+          unimported.push({
+            name: server.name,
+            harness: server.harness,
+            scope: server.scope,
+            directory: dir,
+            reason: "folder no longer exists",
+          });
+          continue;
+        }
+        targetPath = join(dir, ".simple-mcp", "config.toml");
+        scope = "repo";
+        targetDir = dir;
+      }
+    }
+
+    const converted = convertDiscoveredServer(server);
+    const groupKey = `${targetPath}\0${server.name}`;
+    const existing = grouped.get(groupKey);
+    if (existing) {
+      existing.items.push({ source: server, converted });
+    } else {
+      grouped.set(groupKey, {
+        name: server.name,
+        targetPath,
+        scope,
+        ...(targetDir ? { directory: targetDir } : {}),
+        items: [{ source: server, converted }],
+      });
+    }
+  }
+
+  // Read existing target config files once
+  const existingContents = new Map<string, string | null>();
+  for (const group of grouped.values()) {
+    if (!existingContents.has(group.targetPath)) {
+      existingContents.set(group.targetPath, await readOptionalFile(group.targetPath));
+    }
+  }
+
+  const imports: PlannedServerImport[] = [];
+  const createdEnvVars = new Set<string>();
+  const referencedEnvVars = new Set<string>();
+
+  for (const group of grouped.values()) {
+    const first = group.items[0];
+    if (!first) continue;
+
+    // Check for conflicts across agents
+    const allMatch = group.items.every((item) =>
+      sameConvertedServer(first.converted, item.converted),
+    );
+    if (!allMatch) {
+      const agents = [...new Set(group.items.map((i) => i.source.harness))].join(", ");
+      for (const item of group.items) {
+        unimported.push({
+          name: item.source.name,
+          harness: item.source.harness,
+          scope: item.source.scope,
+          ...(item.source.directory ? { directory: item.source.directory } : {}),
+          reason: `conflicting definitions across agents (${agents})`,
+        });
+      }
+      continue;
+    }
+
+    // Check against existing simple-mcp config
+    const before = existingContents.get(group.targetPath) ?? null;
+    let alreadyInConfig = false;
+    if (before !== null && before.trim() !== "") {
+      const existing = readExistingProfile(before, group.name);
+      if (existing.exists) {
+        if (existing.converted && sameConvertedServer(existing.converted, first.converted)) {
+          alreadyInConfig = true;
+        } else {
+          for (const item of group.items) {
+            unimported.push({
+              name: item.source.name,
+              harness: item.source.harness,
+              scope: item.source.scope,
+              ...(item.source.directory ? { directory: item.source.directory } : {}),
+              reason: `already exists in ${group.targetPath} with different settings`,
+            });
+          }
+          continue;
+        }
+      }
+    }
+
+    for (const v of first.converted.createdEnvVars) createdEnvVars.add(v);
+    for (const v of first.converted.referencedEnvVars) referencedEnvVars.add(v);
+
+    imports.push({
+      name: group.name,
+      targetPath: group.targetPath,
+      scope: group.scope,
+      ...(group.directory ? { directory: group.directory } : {}),
+      converted: first.converted,
+      sources: group.items.map((i) => i.source),
+      alreadyInConfig,
+    });
+  }
+
+  // Build planned config file changes
+  const importsByFile = new Map<string, PlannedServerImport[]>();
+  for (const imp of imports) {
+    if (imp.alreadyInConfig) continue;
+    const list = importsByFile.get(imp.targetPath);
+    if (list) list.push(imp);
+    else importsByFile.set(imp.targetPath, [imp]);
+  }
+
+  const configChanges: PlannedFileChange[] = [];
+  for (const [targetPath, fileImports] of importsByFile) {
+    const before = existingContents.get(targetPath) ?? null;
+    const blocks = fileImports.map((imp) => renderConvertedServerBlock(imp.converted)).join("\n");
+    let after: string;
+    if (before === null) {
+      after = `${STARTER_CONFIG.trimEnd()}\n\n${blocks}`;
+    } else if (before.trim().length === 0) {
+      after = `version = 1\n\n${blocks}`;
+    } else {
+      const normalized = before.endsWith("\n") ? before : `${before}\n`;
+      after = `${normalized}\n${blocks}`;
+    }
+
+    const parsedAfter = parseToml(after);
+    const validated = ConfigSchema.safeParse(parsedAfter);
+    if (!validated.success) {
+      throw new Error(
+        `Generated config for ${targetPath} failed validation: ${validated.error.issues[0]?.message ?? "invalid config"}`,
+      );
+    }
+
+    const scopeLabel = targetPath === globalPath ? "global" : "repo";
+    const change: PlannedFileChange = {
+      path: targetPath,
+      before,
+      after,
+      description: before === null ? `Create ${scopeLabel} config` : `Update ${scopeLabel} config`,
+    };
+    if (hasChanges(change)) {
+      configChanges.push(change);
+    }
+  }
+
+  return {
+    imports,
+    unimported,
+    createdEnvVars: [...createdEnvVars].sort(),
+    referencedEnvVars: [...referencedEnvVars].sort(),
+    configChanges,
+  };
 }
