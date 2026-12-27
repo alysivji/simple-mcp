@@ -1,4 +1,14 @@
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { dirname } from "node:path";
 
 export interface PlannedFileChange {
@@ -11,6 +21,10 @@ export interface PlannedFileChange {
   description?: string;
   /** Number of unchanged context lines to show in diff previews (default 2). */
   contextLines?: number;
+  /** File mode to use when creating a new file (e.g. 0o600 for agent configs). */
+  newFileMode?: number;
+  /** Optional custom preview text (used to avoid leaking unrelated settings or secrets). */
+  preview?: string;
 }
 
 export function hasChanges(change: PlannedFileChange): boolean {
@@ -25,6 +39,10 @@ export function formatChangePreview(change: PlannedFileChange): string {
   const header = change.description ? `${change.description} (${change.path})` : change.path;
   if (!hasChanges(change)) {
     return `${header}\n  (no changes)`;
+  }
+
+  if (change.preview !== undefined) {
+    return change.preview;
   }
 
   if (change.before === null) {
@@ -91,7 +109,53 @@ function splitLines(text: string): string[] {
   return lines;
 }
 
+async function resolveWriteTarget(
+  path: string,
+): Promise<{ targetPath: string; existingMode?: number }> {
+  try {
+    const ls = await lstat(path);
+    if (ls.isSymbolicLink()) {
+      let resolved: string;
+      try {
+        resolved = await realpath(path);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          throw new Error(`Refusing to write ${path}: dangling symlink (target does not exist).`);
+        }
+        throw err;
+      }
+      const targetStat = await stat(resolved);
+      return { targetPath: resolved, existingMode: targetStat.mode & 0o777 };
+    }
+    return { targetPath: path, existingMode: ls.mode & 0o777 };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return { targetPath: path };
+    }
+    throw err;
+  }
+}
+
 async function readIfExists(path: string): Promise<string | null> {
+  // Check for dangling symlink before treating ENOENT as a missing file.
+  try {
+    const ls = await lstat(path);
+    if (ls.isSymbolicLink()) {
+      try {
+        await realpath(path);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          throw new Error(`Refusing to read ${path}: dangling symlink (target does not exist).`);
+        }
+        throw err;
+      }
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw err;
+    }
+  }
+
   try {
     return await readFile(path, "utf8");
   } catch (err) {
@@ -104,7 +168,7 @@ async function readIfExists(path: string): Promise<string | null> {
 
 /**
  * Safely apply a planned change: re-verifies the file has not changed since preview,
- * then writes atomically via a temporary file in the same directory.
+ * preserves symlinks and file permissions, and writes atomically via a temporary file.
  */
 export async function applyPlannedChange(change: PlannedFileChange): Promise<void> {
   if (!hasChanges(change)) return;
@@ -114,7 +178,7 @@ export async function applyPlannedChange(change: PlannedFileChange): Promise<voi
       `Refusing to write ${change.path}: file changed after preview. Re-run the command to review the latest contents.`,
     );
   }
-  await atomicWrite(change.path, change.after);
+  await atomicWrite(change.path, change.after, change.newFileMode);
 }
 
 /**
@@ -132,16 +196,24 @@ export async function applyPlannedChanges(changes: PlannedFileChange[]): Promise
     }
   }
   for (const change of actionable) {
-    await atomicWrite(change.path, change.after);
+    await atomicWrite(change.path, change.after, change.newFileMode);
   }
 }
 
-async function atomicWrite(path: string, content: string): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  const tmpPath = `${path}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+async function atomicWrite(path: string, content: string, newFileMode?: number): Promise<void> {
+  const { targetPath, existingMode } = await resolveWriteTarget(path);
+  const finalMode = existingMode ?? newFileMode;
+  // Never create the temp file more readable than the original (or 0600 for new files with restricted mode).
+  const createMode = finalMode !== undefined ? finalMode & 0o600 : 0o600;
+
+  await mkdir(dirname(targetPath), { recursive: true });
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   try {
-    await writeFile(tmpPath, content, "utf8");
-    await rename(tmpPath, path);
+    await writeFile(tmpPath, content, { encoding: "utf8", mode: createMode });
+    if (finalMode !== undefined) {
+      await chmod(tmpPath, finalMode);
+    }
+    await rename(tmpPath, targetPath);
   } catch (err) {
     await rm(tmpPath, { force: true }).catch(() => {});
     throw err;

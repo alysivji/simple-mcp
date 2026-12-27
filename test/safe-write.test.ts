@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -129,5 +129,49 @@ describe("safe-write helpers", () => {
     // Neither file should have been modified
     expect(await readFile(fileA, "utf8")).toBe("a1\n");
     expect(await readFile(fileB, "utf8")).toBe("b-concurrent\n");
+  });
+
+  it("preserves existing file permissions (0600 and 0644) and creates new files with newFileMode", async () => {
+    const secretFile = join(dir, "secret.json");
+    await writeFile(secretFile, "{}\n", { encoding: "utf8", mode: 0o600 });
+    await chmod(secretFile, 0o600);
+    await applyPlannedChange({ path: secretFile, before: "{}\n", after: '{"a":1}\n' });
+    expect((await stat(secretFile)).mode & 0o777).toBe(0o600);
+
+    const normalFile = join(dir, "normal.toml");
+    await writeFile(normalFile, "a = 1\n", { encoding: "utf8", mode: 0o644 });
+    await chmod(normalFile, 0o644);
+    await applyPlannedChange({ path: normalFile, before: "a = 1\n", after: "a = 2\n" });
+    expect((await stat(normalFile)).mode & 0o777).toBe(0o644);
+
+    const newSecret = join(dir, "new-secret.json");
+    await applyPlannedChange({
+      path: newSecret,
+      before: null,
+      after: "{}\n",
+      newFileMode: 0o600,
+    });
+    expect((await stat(newSecret)).mode & 0o777).toBe(0o600);
+  });
+
+  it("writes through symlinks without replacing the link, and refuses dangling symlinks", async () => {
+    const target = join(dir, "dotfiles-target.json");
+    const link = join(dir, "config-link.json");
+    await writeFile(target, "before\n", { encoding: "utf8", mode: 0o600 });
+    await chmod(target, 0o600);
+    await symlink(target, link);
+
+    await applyPlannedChange({ path: link, before: "before\n", after: "after\n" });
+    expect((await lstat(link)).isSymbolicLink()).toBe(true);
+    expect(await readFile(target, "utf8")).toBe("after\n");
+    expect((await stat(target)).mode & 0o777).toBe(0o600);
+
+    // Dangling symlink must error clearly and stay untouched
+    const dangling = join(dir, "dangling.json");
+    await symlink(join(dir, "does-not-exist.json"), dangling);
+    await expect(
+      applyPlannedChange({ path: dangling, before: null, after: "nope\n" }),
+    ).rejects.toThrow(/dangling symlink/);
+    expect((await lstat(dangling)).isSymbolicLink()).toBe(true);
   });
 });
