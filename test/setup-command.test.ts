@@ -1,8 +1,9 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  applySetupPlan,
   convertDiscoveredServer,
   discoverAgents,
   folderServerKey,
@@ -474,5 +475,72 @@ describe("setup agent edits and idempotency", () => {
     for (const change of upgradePlan.agentChanges) {
       expect(change.after).toContain("v0.2.0/simple-mcp.tgz");
     }
+  });
+});
+
+describe("setup backups, write order, and rollback", () => {
+  const tempDirs: string[] = [];
+
+  async function makeTempHome(): Promise<string> {
+    const dir = await mkdtemp(join(tmpdir(), "simple-mcp-apply-"));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  afterEach(async () => {
+    for (const dir of tempDirs.splice(0)) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("writes user-only backups, writes simple-mcp configs before agent configs, and rolls back on failure", async () => {
+    const home = await makeTempHome();
+    const claudePath = join(home, ".claude.json");
+    const originalClaude = JSON.stringify(
+      {
+        mcpServers: {
+          "chrome-devtools": {
+            type: "stdio",
+            command: "npx",
+            args: ["-y", "chrome-devtools-mcp@latest"],
+          },
+        },
+      },
+      null,
+      2,
+    );
+    await writeFile(claudePath, originalClaude);
+
+    const plan = await planSetup({ homeDir: home, env: { PATH: "" }, pkgVersion: "0.1.0" });
+    const writeOrder: string[] = [];
+
+    // Simulate failure when writing the agent config (second write)
+    await expect(
+      applySetupPlan(plan, {
+        beforeWrite: (change) => {
+          writeOrder.push(change.path);
+          if (change.path === claudePath) {
+            throw new Error("simulated disk full");
+          }
+        },
+      }),
+    ).rejects.toThrow(/Restored original files/);
+
+    // simple-mcp config was attempted before agent config
+    expect(writeOrder).toEqual([join(home, ".simple-mcp", "config.toml"), claudePath]);
+
+    // Rollback removed the newly created simple-mcp config and kept original claude config
+    await expect(readFile(join(home, ".simple-mcp", "config.toml"), "utf8")).rejects.toThrow();
+    expect(await readFile(claudePath, "utf8")).toBe(originalClaude);
+
+    // Now apply cleanly and verify backup permissions (0700 dir, 0600 file)
+    const result = await applySetupPlan(plan);
+    expect(result.backupDir).toBeTruthy();
+    expect(result.backups).toHaveLength(1);
+    const dirStat = await stat(result.backupDir ?? "");
+    expect(dirStat.mode & 0o777).toBe(0o700);
+    const fileStat = await stat(result.backups[0]?.backupPath ?? "");
+    expect(fileStat.mode & 0o777).toBe(0o600);
+    expect(await readFile(result.backups[0]?.backupPath ?? "", "utf8")).toBe(originalClaude);
   });
 });

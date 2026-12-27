@@ -20,7 +20,12 @@ import {
   removeProjectMcpServerEntry,
   spliceMcpServerEntry,
 } from "./json-edit.js";
-import { hasChanges, type PlannedFileChange } from "./safe-write.js";
+import {
+  type ApplyWithBackupResult,
+  applyPlannedChangesWithBackup,
+  hasChanges,
+  type PlannedFileChange,
+} from "./safe-write.js";
 import { extractTemplateVarNames } from "./templates.js";
 
 export interface DiscoveredServer {
@@ -1276,4 +1281,24 @@ export async function planSetup(options: SetupPlanOptions = {}): Promise<SetupPl
     agentChanges,
     warnings,
   };
+}
+
+/**
+ * Apply a planned setup: writes user-only backups first, then simple-mcp configs,
+ * then agent configs, rolling back all changes if any write fails.
+ */
+export async function applySetupPlan(
+  plan: SetupPlan,
+  options: {
+    backupDir?: string;
+    beforeWrite?: (change: PlannedFileChange) => Promise<void> | void;
+  } = {},
+): Promise<ApplyWithBackupResult> {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const backupDir = options.backupDir ?? join(plan.homeDir, ".simple-mcp", "backups", stamp);
+  const ordered = [...plan.configChanges, ...plan.agentChanges];
+  return applyPlannedChangesWithBackup(ordered, {
+    backupDir,
+    ...(options.beforeWrite ? { beforeWrite: options.beforeWrite } : {}),
+  });
 }
