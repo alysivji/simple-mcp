@@ -18,6 +18,8 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const bin = join(root, "dist/cli/main.js");
 const profileFixture = join(root, "test/fixtures/profile-server.ts");
 
+import { fixtureArgs } from "./fixtures/node-args.js";
+
 let dir: string;
 let env: Record<string, string>;
 const clients: Client[] = [];
@@ -49,7 +51,9 @@ async function callGateway(client: Client, name: string, args: Record<string, un
 }
 
 function profileBlock(server: string, profile: string, label: string, extraArgs: string[] = []) {
-  const args = [profileFixture, label, ...extraArgs].map((a) => JSON.stringify(a)).join(", ");
+  const args = fixtureArgs(profileFixture, label, ...extraArgs)
+    .map((a) => JSON.stringify(a))
+    .join(", ");
   return `[servers.${server}.profiles.${profile}]\ncommand = ${JSON.stringify(process.execPath)}\nargs = [${args}]\n`;
 }
 
