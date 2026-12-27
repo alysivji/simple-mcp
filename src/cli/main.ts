@@ -68,6 +68,96 @@ export const main = defineCommand({
         }
       },
     }),
+    add: defineCommand({
+      meta: {
+        description:
+          "Add an MCP server to the closest repo config or global config (`simple-mcp add <name> -- <command...>`)",
+      },
+      args: {
+        name: {
+          type: "positional",
+          required: true,
+          description: "Logical server name",
+        },
+        ...configArg,
+        global: {
+          type: "boolean",
+          description: "Add to the global config at ~/.simple-mcp/config.toml",
+          default: false,
+        },
+        profile: {
+          type: "string",
+          description: "Profile name (default: default)",
+        },
+        description: {
+          type: "string",
+          description: "Short description of the server",
+        },
+        yes: {
+          type: "boolean",
+          alias: "y",
+          description: "Apply changes without prompting",
+          default: false,
+        },
+      },
+      async run({ args, rawArgs }) {
+        const { planAddServer } = await import("../config/add.js");
+        const { applyPlannedChange, formatChangePreview } = await import("../config/safe-write.js");
+        const { confirmAction } = await import("./confirm.js");
+
+        const sepIdx = rawArgs.indexOf("--");
+        const cmdParts = sepIdx >= 0 ? rawArgs.slice(sepIdx + 1) : [];
+        if (cmdParts.length === 0) {
+          console.error(
+            "Missing command. Usage: simple-mcp add <name> [--global] [--yes] -- <command...>",
+          );
+          process.exitCode = 1;
+          return;
+        }
+
+        const [command, ...cmdArgs] = cmdParts;
+        try {
+          const plan = await planAddServer({
+            name: args.name,
+            command: command ?? "",
+            args: cmdArgs,
+            global: args.global,
+            ...(args.config ? { config: args.config } : {}),
+            ...(args.profile ? { profile: args.profile } : {}),
+            ...(args.description ? { description: args.description } : {}),
+          });
+
+          const action = plan.creatingFile ? "Create" : "Update";
+          console.log(`${action} ${plan.scope} config: ${plan.targetPath}`);
+          if (plan.replacesGlobal) {
+            console.log(
+              `Note: "${args.name}" in this repo config will replace the global "${args.name}" server (${plan.globalPath}).`,
+            );
+          }
+          console.log("");
+          console.log(formatChangePreview(plan.change));
+          console.log("");
+
+          const decision = await confirmAction({
+            yes: args.yes,
+            prompt: plan.creatingFile
+              ? `Create ${plan.targetPath}? [y/N] `
+              : `Update ${plan.targetPath}? [y/N] `,
+          });
+          if (!decision.confirmed) {
+            console.error(decision.message);
+            process.exitCode = 1;
+            return;
+          }
+
+          await applyPlannedChange(plan.change);
+          console.log(`Added "${args.name}" to ${plan.targetPath}`);
+        } catch (err) {
+          console.error(err instanceof Error ? err.message : String(err));
+          process.exitCode = 1;
+        }
+      },
+    }),
     list: defineCommand({
       meta: {
         description:

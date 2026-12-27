@@ -173,4 +173,110 @@ env = { TOKEN = "\${MISSING_CHECK_SECRET}" }
     expect(parsed.errors.find((e) => e.server === "gSrv")?.configPath).toBe(globalPath);
     expect(parsed.errors.find((e) => e.server === "rSrv")?.configPath).toBe(repoPath);
   });
+
+  it("add preserves comments and ${VAR}, refuses duplicates, notes global replacement, and never runs the command", async () => {
+    const home = join(dir, "home");
+    const repo = join(dir, "repo");
+    const subdir = join(repo, "packages", "app");
+    await mkdir(join(home, ".simple-mcp"), { recursive: true });
+    await mkdir(join(repo, ".git"), { recursive: true });
+    await mkdir(join(repo, ".simple-mcp"), { recursive: true });
+    await mkdir(subdir, { recursive: true });
+
+    const globalPath = join(home, ".simple-mcp", "config.toml");
+    const repoPath = join(repo, ".simple-mcp", "config.toml");
+    const env = { ...process.env, SIMPLE_MCP_HOME: home, MY_TOKEN: "should-never-expand" };
+
+    // Put a global server named "chrome"
+    await writeFile(
+      globalPath,
+      `version = 1
+[servers.chrome]
+default = "headless"
+[servers.chrome.profiles.headless]
+command = "npx"
+args = ["-y", "chrome-devtools-mcp"]
+`,
+    );
+
+    // Put a repo config with comments and formatting we must preserve
+    const initialRepo = `# Top repo comment\nversion = 1\n\n# Existing server comment\n[servers.existing]\ndefault = "main"\n[servers.existing.profiles.main]\ncommand = "echo"\n`;
+    await writeFile(repoPath, initialRepo);
+
+    // Without --yes in non-TTY, refuses and changes nothing
+    await expect(
+      run(
+        process.execPath,
+        [bin, "add", "chrome", "--", "never-run-binary", "--token", "${MY_TOKEN}"],
+        { cwd: subdir, env },
+      ),
+    ).rejects.toThrow();
+    expect(await readFile(repoPath, "utf8")).toBe(initialRepo);
+
+    // With --yes from a subfolder, adds to closest repo config, notes global replacement, keeps comments and ${MY_TOKEN}
+    const { stdout } = await run(
+      process.execPath,
+      [bin, "add", "chrome", "--yes", "--", "never-run-binary", "--token", "${MY_TOKEN}"],
+      { cwd: subdir, env },
+    );
+    expect(stdout).toContain(repoPath);
+    expect(stdout).toContain("replace the global");
+    expect(stdout).not.toContain("should-never-expand");
+
+    const updated = await readFile(repoPath, "utf8");
+    expect(updated).toContain("# Top repo comment");
+    expect(updated).toContain("# Existing server comment");
+    expect(updated).toContain('command = "never-run-binary"');
+    expect(updated).toContain('args = ["--token", "${MY_TOKEN}"]');
+    expect(updated).not.toContain("should-never-expand");
+
+    // Refuses to overwrite an existing server in the same file
+    await expect(
+      run(process.execPath, [bin, "add", "chrome", "--yes", "--", "other-cmd"], {
+        cwd: subdir,
+        env,
+      }),
+    ).rejects.toThrow(/already exists/);
+  });
+
+  it("add offers to create config at git root when missing, and asks for --global outside git", async () => {
+    const home = join(dir, "home");
+    const repo = join(dir, "repo");
+    const subdir = join(repo, "sub");
+    const nongit = join(dir, "nongit");
+    await mkdir(join(repo, ".git"), { recursive: true });
+    await mkdir(subdir, { recursive: true });
+    await mkdir(nongit, { recursive: true });
+    const env = { ...process.env, SIMPLE_MCP_HOME: home };
+
+    // Inside git repo with no config -> creates at git root
+    const { stdout: repoOut } = await run(
+      process.execPath,
+      [bin, "add", "tilt", "--yes", "--", "npx", "-y", "tilt-mcp"],
+      { cwd: subdir, env },
+    );
+    const repoConfigPath = join(repo, ".simple-mcp", "config.toml");
+    expect(repoOut).toContain(`Create repo config: ${repoConfigPath}`);
+    const repoContent = await readFile(repoConfigPath, "utf8");
+    expect(repoContent).toContain("[servers.tilt]");
+
+    // Outside git repo without --global -> asks for --global
+    await expect(
+      run(process.execPath, [bin, "add", "tilt", "--yes", "--", "npx", "-y", "tilt-mcp"], {
+        cwd: nongit,
+        env,
+      }),
+    ).rejects.toThrow(/--global/);
+
+    // Outside git repo with --global -> creates global config
+    const { stdout: globalOut } = await run(
+      process.execPath,
+      [bin, "add", "tilt", "--global", "--yes", "--", "npx", "-y", "tilt-mcp"],
+      { cwd: nongit, env },
+    );
+    const globalConfigPath = join(home, ".simple-mcp", "config.toml");
+    expect(globalOut).toContain(globalConfigPath);
+    const globalContent = await readFile(globalConfigPath, "utf8");
+    expect(globalContent).toContain("[servers.tilt]");
+  });
 });
