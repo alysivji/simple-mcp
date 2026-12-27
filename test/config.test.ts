@@ -254,6 +254,8 @@ describe("loadConfigLenient and setup error formatting", () => {
     expect(text).toContain("Fix:");
     expect(text).toContain("make sure your agent passes it on");
     expect(text).toContain("Retrying will not help.");
+    expect(text).toContain("Tell the user what is wrong and how to fix it before changing anything");
+    expect(text).toContain("do not work around it by switching profile or using another tool");
   });
 
   it("validates server by server so one broken server does not affect valid servers", async () => {

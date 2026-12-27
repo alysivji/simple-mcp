@@ -39,7 +39,7 @@ export function formatSetupError(err: SetupError): string {
     `Problem: ${err.problem}`,
     `Where:   ${where}`,
     `Fix:     ${err.fix}${reloadHint}`,
-    "Retrying will not help. Tell the user if you cannot fix this yourself.",
+    "Retrying will not help. Tell the user what is wrong and how to fix it before changing anything; do not work around it by switching profile or using another tool.",
   ].join("\n");
 }
 
