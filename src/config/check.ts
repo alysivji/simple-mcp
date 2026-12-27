@@ -1,6 +1,6 @@
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
-import { loadConfigLenient } from "./config.js";
+import { type LoadConfigOptions, loadConfigLenient } from "./config.js";
 import {
   commandNotFoundError,
   findTomlLine,
@@ -52,8 +52,9 @@ export function commandExistsOnPath(
 export async function checkConfig(
   configPath: string,
   env: NodeJS.ProcessEnv = process.env,
+  opts?: LoadConfigOptions,
 ): Promise<CheckResult> {
-  const loaded = await loadConfigLenient(configPath);
+  const loaded = await loadConfigLenient(configPath, opts);
   const errors: SetupError[] = [...loaded.fileErrors, ...Object.values(loaded.serverErrors).flat()];
 
   for (const [serverName, srv] of Object.entries(loaded.config.servers)) {

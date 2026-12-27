@@ -1,3 +1,5 @@
+import { statSync } from "node:fs";
+import { join } from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
@@ -12,7 +14,12 @@ import {
   searchCatalog,
   validateToolArguments,
 } from "../catalog/catalog.js";
-import { type Config, type LoadedConfig, loadConfigLenient } from "../config/config.js";
+import {
+  CONFIG_REL_PATH,
+  type Config,
+  type LoadedConfig,
+  loadConfigLenient,
+} from "../config/config.js";
 import { formatSetupError, formatSetupErrors, type SetupError } from "../config/errors.js";
 import type { SessionTrackedUpstream } from "../runtime/sessions.js";
 import { version } from "../version.js";
@@ -135,6 +142,8 @@ function errorText(message: string) {
 
 export type GatewayOptions = {
   configPath?: string;
+  searchedDirs?: string[];
+  repoRoot?: string;
   fileErrors?: SetupError[];
   serverErrors?: Record<string, SetupError[]>;
   rawText?: string;
@@ -157,10 +166,15 @@ function configFileKey(loaded: { rawText?: string; fileErrors: SetupError[] }): 
 
 export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: GatewayOptions) {
   let config = isLoadedConfig(configOrLoaded) ? configOrLoaded.config : configOrLoaded;
-  const configPath =
+  let configPath =
     opts?.configPath ?? (isLoadedConfig(configOrLoaded) ? configOrLoaded.configPath : undefined);
+  const searchedDirs = opts?.searchedDirs ?? [];
+  const repoRoot = opts?.repoRoot;
   let fileErrors =
     opts?.fileErrors ?? (isLoadedConfig(configOrLoaded) ? configOrLoaded.fileErrors : []);
+  let configPathLocked = !(
+    searchedDirs.length > 0 && fileErrors.some((e) => e.code === "config_missing")
+  );
   let serverErrors =
     opts?.serverErrors ?? (isLoadedConfig(configOrLoaded) ? configOrLoaded.serverErrors : {});
 
@@ -209,7 +223,26 @@ export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: Gate
 
   async function applyReload(): Promise<ReloadNotice | null> {
     if (!configPath || closed) return null;
-    const loaded = await loadConfigLenient(configPath);
+    if (!configPathLocked && searchedDirs.length > 0) {
+      for (const dir of searchedDirs) {
+        const candidate = join(dir, CONFIG_REL_PATH);
+        try {
+          if (statSync(candidate).isFile()) {
+            configPath = candidate;
+            configPathLocked = true;
+            break;
+          }
+        } catch {
+          // Not created yet
+        }
+      }
+    }
+    const loaded = await loadConfigLenient(
+      configPath,
+      !configPathLocked && searchedDirs.length > 0
+        ? { searchedDirs, ...(repoRoot ? { repoRoot } : {}) }
+        : undefined,
+    );
     const nextKey = configFileKey(loaded);
     if (nextKey === lastFileKey) return null;
     lastFileKey = nextKey;

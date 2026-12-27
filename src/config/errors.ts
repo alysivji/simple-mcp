@@ -47,13 +47,25 @@ export function formatSetupErrors(errors: SetupError[]): string {
   return errors.map(formatSetupError).join("\n\n");
 }
 
-export function configMissingError(configPath: string): SetupError {
+export function configMissingError(
+  configPath: string,
+  opts?: { searchedDirs?: string[]; repoRoot?: string },
+): SetupError {
+  const searched =
+    opts?.searchedDirs && opts.searchedDirs.length > 0 ? opts.searchedDirs : undefined;
+  const problem = searched
+    ? `config file not found at ${configPath} (searched: ${searched.join(", ")}).`
+    : `config file not found at ${configPath}.`;
+  const initDir = opts?.repoRoot ?? (searched && searched.length === 1 ? searched[0] : undefined);
+  const fix = initDir
+    ? `run "simple-mcp init" in ${initDir} to create ${configPath}, or pass --config <path>.`
+    : 'run "simple-mcp init" in the repository root to create .simple-mcp/config.toml, or pass --config <path>.';
   return {
     code: "config_missing",
     subject: "config",
-    problem: `config file not found at ${configPath}.`,
+    problem,
     configPath,
-    fix: 'run "simple-mcp init" in the repository root to create .simple-mcp/config.toml, or pass --config <path>.',
+    fix,
   };
 }
 

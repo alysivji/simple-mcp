@@ -1,5 +1,11 @@
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { getServer, loadConfig, loadConfigLenient, resolveConfigPath } from "../config/config.js";
+import {
+  discoverConfigPath,
+  getServer,
+  loadConfig,
+  loadConfigLenient,
+  resolveConfigPath,
+} from "../config/config.js";
 import { createGateway } from "../proxy/gateway.js";
 import { createProxy } from "../proxy/proxy.js";
 import { listenControlSocket } from "./control.js";
@@ -47,10 +53,19 @@ export async function serveServer(serverName: string, configPath?: string): Prom
 
 /** Gateway mode: one MCP server exposing search, describe, call, use_profile, status. */
 export async function serveGateway(configPath?: string): Promise<void> {
-  const resolvedPath = resolveConfigPath(configPath);
-  const loaded = await loadConfigLenient(resolvedPath);
-  const session = await registerSession({ mode: "gateway", configPath: resolvedPath });
+  const discovery = discoverConfigPath(configPath);
+  const loaded = await loadConfigLenient(discovery.configPath, {
+    searchedDirs: discovery.searchedDirs,
+    ...(discovery.repoRoot ? { repoRoot: discovery.repoRoot } : {}),
+  });
+  const session = await registerSession({ mode: "gateway", configPath: discovery.configPath });
   const gateway = createGateway(loaded, {
+    ...(!discovery.found && !discovery.explicit
+      ? {
+          searchedDirs: discovery.searchedDirs,
+          ...(discovery.repoRoot ? { repoRoot: discovery.repoRoot } : {}),
+        }
+      : {}),
     onTrackedProcessesChange: (upstreams) => {
       void session.updateTrackedUpstreams(upstreams);
     },

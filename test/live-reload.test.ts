@@ -341,4 +341,77 @@ describe("live config reload", () => {
       await gw.close();
     }
   });
+
+  it("finds a config created mid-session from a subfolder and locks the path once found", async () => {
+    const repoDir = join(dir, "repo-sub");
+    const subDir = join(repoDir, "packages", "app");
+    await mkdir(join(repoDir, ".git"), { recursive: true });
+    await mkdir(subDir, { recursive: true });
+
+    const { discoverConfigPath } = await import("../src/config/config.js");
+    const { checkConfig } = await import("../src/config/check.js");
+
+    const discovery = discoverConfigPath(undefined, { cwd: subDir, env: {} });
+    const checkRes = await checkConfig(
+      discovery.configPath,
+      {},
+      {
+        searchedDirs: discovery.searchedDirs,
+        ...(discovery.repoRoot ? { repoRoot: discovery.repoRoot } : {}),
+      },
+    );
+    expect(checkRes.ok).toBe(false);
+    expect(checkRes.formatted[0]).toContain(subDir);
+    expect(checkRes.formatted[0]).toContain(repoDir);
+    expect(checkRes.formatted[0]).toContain(`run "simple-mcp init" in ${repoDir}`);
+
+    const loaded = await loadConfigLenient(discovery.configPath, {
+      searchedDirs: discovery.searchedDirs,
+      ...(discovery.repoRoot ? { repoRoot: discovery.repoRoot } : {}),
+    });
+    const gw = createGateway(loaded, {
+      searchedDirs: discovery.searchedDirs,
+      ...(discovery.repoRoot ? { repoRoot: discovery.repoRoot } : {}),
+    });
+    try {
+      expect((gw.status() as { configPath?: string }).configPath).toBe(checkRes.configPath);
+
+      // Create config at the repo root mid-session.
+      const rootCfg = join(repoDir, ".simple-mcp", "config.toml");
+      await mkdir(join(repoDir, ".simple-mcp"), { recursive: true });
+      await writeFile(
+        rootCfg,
+        [
+          "version = 1",
+          "",
+          "[servers.a]",
+          'default = "p1"',
+          profileBlock("a", "p1", "from-root"),
+        ].join("\n"),
+      );
+
+      const notice = await gw.checkConfigReload();
+      expect(notice?.reloaded).toBe(true);
+      expect((gw.status() as { configPath?: string }).configPath).toBe(rootCfg);
+
+      // Creating a closer config later does NOT switch the locked path.
+      const subCfg = join(subDir, ".simple-mcp", "config.toml");
+      await mkdir(join(subDir, ".simple-mcp"), { recursive: true });
+      await writeFile(
+        subCfg,
+        [
+          "version = 1",
+          "",
+          "[servers.b]",
+          'default = "p1"',
+          profileBlock("b", "p1", "from-sub"),
+        ].join("\n"),
+      );
+      const second = await gw.checkConfigReload();
+      expect(second).toBeNull();
+      expect((gw.status() as { configPath?: string }).configPath).toBe(rootCfg);
+    } finally {
+      await gw.close();
+    }
+  });
 });

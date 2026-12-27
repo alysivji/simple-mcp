@@ -288,10 +288,16 @@ command = "echo"
   });
 
   it("reports missing file and TOML syntax errors with line numbers", async () => {
-    const missing = await loadConfigLenient(join(dir, "nope.toml"));
+    const missing = await loadConfigLenient(join(dir, "nope.toml"), {
+      searchedDirs: [join(dir, "sub"), dir],
+      repoRoot: dir,
+    });
     expect(missing.fileErrors).toHaveLength(1);
     expect(missing.fileErrors[0]?.code).toBe("config_missing");
-    expect(formatSetupError(missing.fileErrors[0]!)).toContain("simple-mcp init");
+    const missingText = formatSetupError(missing.fileErrors[0]!);
+    expect(missingText).toContain("simple-mcp init");
+    expect(missingText).toContain(join(dir, "sub"));
+    expect(missingText).toContain(dir);
 
     const badToml = join(dir, "bad.toml");
     await writeFile(badToml, "version = 1\n[servers.broken\n");

@@ -279,11 +279,19 @@ function zodIssuesToSetupErrors(
   });
 }
 
+export type LoadConfigOptions = {
+  searchedDirs?: string[];
+  repoRoot?: string;
+};
+
 /**
  * Load and validate a config file server by server without throwing.
  * Valid servers remain usable even when another server has configuration errors.
  */
-export async function loadConfigLenient(path: string): Promise<LoadedConfig> {
+export async function loadConfigLenient(
+  path: string,
+  opts?: LoadConfigOptions,
+): Promise<LoadedConfig> {
   let raw: string;
   try {
     raw = await readFile(path, "utf8");
@@ -291,7 +299,7 @@ export async function loadConfigLenient(path: string): Promise<LoadedConfig> {
     const code = (err as NodeJS.ErrnoException).code;
     const setupErr =
       code === "ENOENT"
-        ? configMissingError(path)
+        ? configMissingError(path, opts)
         : configUnreadableError(path, err instanceof Error ? err.message : String(err));
     return {
       configPath: path,
@@ -411,8 +419,8 @@ export async function loadConfigLenient(path: string): Promise<LoadedConfig> {
   };
 }
 
-export async function loadConfig(path: string): Promise<Config> {
-  const loaded = await loadConfigLenient(path);
+export async function loadConfig(path: string, opts?: LoadConfigOptions): Promise<Config> {
+  const loaded = await loadConfigLenient(path, opts);
   const allErrors = [...loaded.fileErrors, ...Object.values(loaded.serverErrors).flat()];
   if (allErrors.length > 0) {
     throw new Error(formatSetupErrors(allErrors));
