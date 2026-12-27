@@ -108,7 +108,7 @@ export function missingEnvVarError(opts: {
     server: opts.server,
     profile: opts.profile,
     field: opts.field,
-    fix: `set ${opts.variable}, make sure your agent passes it on (it may be set in your shell and still not reach simple-mcp), and restart the agent; or write a default/value in the file.`,
+    fix: `set ${opts.variable} in your shell and restart the agent. In Codex, variables are stripped unless listed in env_vars — run "simple-mcp install codex" to add ${opts.variable} to env_vars and restart Codex (or write a default/value in the file).`,
   };
 }
 
