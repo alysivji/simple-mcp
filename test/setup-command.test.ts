@@ -770,4 +770,34 @@ describe("setup regression fixes", () => {
       expect(allText).not.toContain(s);
     }
   });
+
+  it("4. does not redact file paths or long npm package names, while still redacting known prefixes, secret flags, and URL credentials", () => {
+    const converted = convertDiscoveredServer({
+      name: "pkg-srv",
+      harness: "claude-code",
+      scope: "user",
+      configPath: "/tmp/.claude.json",
+      transport: "stdio",
+      command: "npx",
+      args: [
+        "-y",
+        "my-company-long-name-mcp-server2",
+        "/Users/someone/projects/server1/index",
+        "--token",
+        "FAKE_FLAG_VAL",
+        "ghp_FAKEgithubtoken12345",
+      ],
+      env: {},
+      envVars: [],
+    });
+
+    expect(converted.args).toEqual([
+      "-y",
+      "my-company-long-name-mcp-server2",
+      "/Users/someone/projects/server1/index",
+      "--token",
+      "${PKG_SRV_TOKEN}",
+      "${PKG_SRV_SECRET}",
+    ]);
+  });
 });

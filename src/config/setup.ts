@@ -617,15 +617,6 @@ function looksLikeSecretArgValue(value: string): boolean {
   if (TEMPLATE_ONLY_RE.test(value)) return false;
   if (KNOWN_SECRET_PREFIX_RE.test(value)) return true;
   if (URL_CREDENTIALS_RE.test(value) || URL_SECRET_QUERY_RE.test(value)) return true;
-  // Long opaque token without path separators or whitespace
-  if (
-    value.length >= 24 &&
-    /^[A-Za-z0-9+/=_-]+$/.test(value) &&
-    /[A-Za-z]/.test(value) &&
-    /[0-9]/.test(value)
-  ) {
-    return true;
-  }
   return false;
 }
 
