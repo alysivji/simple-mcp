@@ -33,15 +33,18 @@ flowchart LR
         R["Session record<br/>src/runtime/sessions.ts"]
     end
 
+    subgraph Repo["Repository root"]
+        CFG[(".simple-mcp/config.toml<br/>committed config")]
+    end
+
     subgraph Disk["~/.simple-mcp/"]
-        CFG[(simple-mcp.json<br/>config)]
         CAT[(cache/*.json<br/>tool catalog)]
         RUN[(run/session-*.json<br/>run/*.sock)]
     end
 
     U1["Upstream: chrome-devtools-mcp<br/>(active profile)"]
     U2["Upstream: other MCP server"]
-    CLI["simple-mcp CLI<br/>sessions / status / switch / index"]
+    CLI["simple-mcp CLI<br/>init / check / schema / sessions / status / switch / index"]
 
     M <-- "stdio JSON-RPC<br/>5 gateway tools" --> G
     G --> S1 & S2
@@ -58,7 +61,12 @@ flowchart LR
 
 | Module | Responsibility |
 | --- | --- |
-| `src/config/config.ts` | Zod schema for config (`version: 1`, servers and profiles), config path resolution, runtime and cache directories. |
+| `src/config/config.ts` | Strict Zod schema for `.simple-mcp/config.toml` (`version: 1`, servers and profiles), server-by-server lenient loading, path resolution (`--config` folder/file, `$SIMPLE_MCP_CONFIG`, starting folder), runtime and cache directories. |
+| `src/config/templates.ts` | Launch-time `${VAR}` and `${VAR:-default}` expansion in `args` and `env` (never `command`, never cached). |
+| `src/config/errors.ts` | Single setup-error format (`Problem`, `Where`, `Fix`, no-retry notice) shared by the gateway, `status`, and `check`. |
+| `src/config/schema.ts` | Generates `schema/v1.json` from the Zod schema for editor validation and `simple-mcp schema`. |
+| `src/config/init.ts` | Creates a commented starter `.simple-mcp/config.toml` without overwriting existing files. |
+| `src/config/check.ts` | Offline validation for `simple-mcp check` (syntax, schema, unknown keys, missing env vars, missing commands). |
 | `src/catalog/catalog.ts` | Per-profile tool cache, keyed by a hash of `{command, args, env}`. Keyword search. Minimal argument validation (required fields, basic types, enums). |
 | `src/proxy/gateway.ts` | The 5 gateway tools, generated `instructions`, `server.tool` namespacing. |
 | `src/proxy/supervisor-core.ts` | The supervisor actor's brain ([ADR 004](decisions/004-actor-supervisor.md)): a pure `step(state, msg) → [state, effects]` that owns every lifecycle rule (lazy start, backoff, switch, idle stop, close). No I/O. |
