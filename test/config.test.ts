@@ -594,7 +594,96 @@ command = "global-chrome"
     expect(loaded.fileErrors).toHaveLength(1);
     expect(loaded.fileErrors[0]?.code).toBe("toml_syntax");
     expect(loaded.fileErrors[0]?.configPath).toBe(rPath);
+    expect(loaded.useGlobal).toBe(true);
     expect(Object.keys(loaded.config.servers)).toEqual(["chrome"]);
     expect(loaded.serverSources.chrome).toEqual({ scope: "global", configPath: gPath });
+  });
+
+  it("loads only repo servers and ignores global errors when repo sets useGlobal = false", async () => {
+    const home = join(dir, "home");
+    await writeGlobal(home, "version = 1\n[servers.broken\n");
+    const repo = join(dir, "repo");
+    await mkdir(join(repo, ".git"), { recursive: true });
+    const rPath = await writeRepo(
+      repo,
+      `version = 1
+useGlobal = false
+
+[servers.repoOnly]
+default = "a"
+[servers.repoOnly.profiles.a]
+command = "r"
+`,
+    );
+
+    const loaded = await loadLayeredConfig(undefined, { cwd: repo, homeDir: home, env: {} });
+    expect(loaded.fileErrors).toEqual([]);
+    expect(loaded.serverErrors).toEqual({});
+    expect(loaded.useGlobal).toBe(false);
+    expect(loaded.useGlobalSource).toBe(rPath);
+    expect(loaded.globalFound).toBe(true);
+    expect(Object.keys(loaded.config.servers)).toEqual(["repoOnly"]);
+    expect(loaded.serverSources.repoOnly).toEqual({ scope: "repo", configPath: rPath });
+  });
+
+  it("rejects useGlobal in the global config, including when starting in the home directory", async () => {
+    const home = join(dir, "home");
+    const gPath = await writeGlobal(
+      home,
+      `version = 1
+useGlobal = false
+
+[servers.chrome]
+default = "a"
+[servers.chrome.profiles.a]
+command = "c"
+`,
+    );
+    const repo = join(dir, "repo");
+    await mkdir(join(repo, ".git"), { recursive: true });
+
+    const fromRepo = await loadLayeredConfig(undefined, { cwd: repo, homeDir: home, env: {} });
+    expect(fromRepo.fileErrors).toHaveLength(1);
+    expect(fromRepo.fileErrors[0]?.code).toBe("config_invalid");
+    expect(fromRepo.fileErrors[0]?.field).toBe("useGlobal");
+    expect(fromRepo.fileErrors[0]?.configPath).toBe(gPath);
+    expect(fromRepo.useGlobal).toBe(true);
+
+    const fromHome = await loadLayeredConfig(undefined, { cwd: home, homeDir: home, env: {} });
+    expect(fromHome.fileErrors).toHaveLength(1);
+    expect(fromHome.fileErrors[0]?.code).toBe("config_invalid");
+    expect(fromHome.fileErrors[0]?.field).toBe("useGlobal");
+    expect(fromHome.fileErrors[0]?.configPath).toBe(gPath);
+    expect(fromHome.repoPath).toBeUndefined();
+  });
+
+  it("reports a clear error for non-boolean useGlobal in repo config", async () => {
+    const home = join(dir, "home");
+    await writeGlobal(
+      home,
+      `version = 1
+[servers.chrome]
+default = "a"
+[servers.chrome.profiles.a]
+command = "c"
+`,
+    );
+    const repo = join(dir, "repo");
+    await mkdir(join(repo, ".git"), { recursive: true });
+    const rPath = await writeRepo(
+      repo,
+      `version = 1
+useGlobal = "no"
+[servers]
+`,
+    );
+
+    const loaded = await loadLayeredConfig(undefined, { cwd: repo, homeDir: home, env: {} });
+    expect(loaded.fileErrors).toHaveLength(1);
+    expect(loaded.fileErrors[0]?.code).toBe("config_invalid");
+    expect(loaded.fileErrors[0]?.field).toBe("useGlobal");
+    expect(loaded.fileErrors[0]?.configPath).toBe(rPath);
+    expect(loaded.useGlobal).toBe(true);
+    expect(Object.keys(loaded.config.servers)).toEqual(["chrome"]);
   });
 });

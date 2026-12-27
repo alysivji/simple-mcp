@@ -103,6 +103,12 @@ export const ServerSchema = z
 export const ConfigSchema = z
   .strictObject({
     version: z.literal(1).describe("Configuration schema version. Must be 1."),
+    useGlobal: z
+      .boolean()
+      .default(true)
+      .describe(
+        "Whether to load servers from the global config (~/.simple-mcp/config.toml). Repo config only; default true.",
+      ),
     servers: z
       .record(z.string(), ServerSchema)
       .describe("Map of logical server names to their configurations."),
@@ -331,6 +337,8 @@ export type LoadedLayeredConfig = LoadedConfig & {
   repoPath?: string;
   repoFound: boolean;
   repoExplicit: boolean;
+  useGlobal: boolean;
+  useGlobalSource?: string;
   serverSources: Record<string, ServerSource>;
   replacedServers: ReplacedServer[];
   globalConfig: LoadedConfig;
@@ -377,6 +385,7 @@ function zodIssuesToSetupErrors(
 export type LoadConfigOptions = {
   searchedDirs?: string[];
   repoRoot?: string;
+  scope?: ConfigScope;
 };
 
 /**
@@ -398,7 +407,7 @@ export async function loadConfigLenient(
         : configUnreadableError(path, err instanceof Error ? err.message : String(err));
     return {
       configPath: path,
-      config: { version: 1, servers: {} },
+      config: { version: 1, useGlobal: true, servers: {} },
       fileErrors: [setupErr],
       serverErrors: {},
     };
@@ -412,7 +421,7 @@ export async function loadConfigLenient(
     const msg = err instanceof Error ? err.message : String(err);
     return {
       configPath: path,
-      config: { version: 1, servers: {} },
+      config: { version: 1, useGlobal: true, servers: {} },
       fileErrors: [tomlSyntaxError(path, msg, line)],
       serverErrors: {},
       rawText: raw,
@@ -422,7 +431,7 @@ export async function loadConfigLenient(
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     return {
       configPath: path,
-      config: { version: 1, servers: {} },
+      config: { version: 1, useGlobal: true, servers: {} },
       fileErrors: [
         {
           code: "config_invalid",
@@ -440,8 +449,8 @@ export async function loadConfigLenient(
   const rootObj = parsed as Record<string, unknown>;
   const fileErrors: SetupError[] = [];
 
-  // Validate top-level keys (strict: only `version` and `servers` allowed).
-  const allowedTop = new Set(["version", "servers"]);
+  // Validate top-level keys (strict: only `version`, `useGlobal`, and `servers` allowed).
+  const allowedTop = new Set(["version", "useGlobal", "servers"]);
   const unknownTop = Object.keys(rootObj).filter((k) => !allowedTop.has(k));
   if (unknownTop.length > 0) {
     fileErrors.push({
@@ -465,6 +474,34 @@ export async function loadConfigLenient(
     });
   }
 
+  let useGlobal = true;
+  if (rootObj.useGlobal !== undefined) {
+    const line = findTomlLine(raw, { field: "useGlobal" });
+    if (opts?.scope === "global") {
+      fileErrors.push({
+        code: "config_invalid",
+        subject: "config",
+        problem: '"useGlobal" is only allowed in a repo config, not in the global config.',
+        configPath: path,
+        ...(line !== undefined ? { line } : {}),
+        field: "useGlobal",
+        fix: `remove "useGlobal" from ${path}.`,
+      });
+    } else if (typeof rootObj.useGlobal !== "boolean") {
+      fileErrors.push({
+        code: "config_invalid",
+        subject: "config",
+        problem: `useGlobal must be a boolean (got ${JSON.stringify(rootObj.useGlobal)}).`,
+        configPath: path,
+        ...(line !== undefined ? { line } : {}),
+        field: "useGlobal",
+        fix: `set "useGlobal = false" or "useGlobal = true" (or remove it) in ${path}.`,
+      });
+    } else {
+      useGlobal = rootObj.useGlobal;
+    }
+  }
+
   const rawServers = rootObj.servers;
   if (
     rawServers !== undefined &&
@@ -480,7 +517,7 @@ export async function loadConfigLenient(
     });
     return {
       configPath: path,
-      config: { version: 1, servers: {} },
+      config: { version: 1, useGlobal, servers: {} },
       fileErrors,
       serverErrors: {},
       rawText: raw,
@@ -507,7 +544,7 @@ export async function loadConfigLenient(
 
   return {
     configPath: path,
-    config: { version: 1, servers: validServers },
+    config: { version: 1, useGlobal, servers: validServers },
     fileErrors,
     serverErrors,
     rawText: raw,
@@ -517,7 +554,7 @@ export async function loadConfigLenient(
 function emptyLoadedConfig(path: string): LoadedConfig {
   return {
     configPath: path,
-    config: { version: 1, servers: {} },
+    config: { version: 1, useGlobal: true, servers: {} },
     fileErrors: [],
     serverErrors: {},
   };
@@ -578,9 +615,10 @@ export function mergeLayeredConfigs(
     }
   }
 
+  const useGlobal = repoConfig?.config.useGlobal ?? true;
   const fileErrors = [...globalConfig.fileErrors, ...(repoConfig?.fileErrors ?? [])];
   return {
-    config: { version: 1, servers },
+    config: { version: 1, useGlobal, servers },
     fileErrors,
     serverErrors,
     serverSources,
@@ -597,16 +635,14 @@ export function mergeLayeredConfigs(
  * - A broken repo server with the same name as a global server shadows the global server
  *   and surfaces its error rather than falling back.
  * - A broken repo file leaves valid global servers working while reporting the repo file error.
+ * - When the repo config sets `useGlobal = false`, the global config is skipped so its
+ *   servers and errors do not affect the repo.
  */
 export async function loadLayeredConfig(
   explicit?: string,
   opts?: ResolveConfigOptions,
 ): Promise<LoadedLayeredConfig> {
   const sources = discoverConfigSources(explicit, opts);
-
-  const globalConfig = sources.globalFound
-    ? await loadConfigLenient(sources.globalPath)
-    : emptyLoadedConfig(sources.globalPath);
 
   const loadRepo =
     sources.repoPath !== undefined &&
@@ -616,10 +652,19 @@ export async function loadLayeredConfig(
   const repoConfig =
     loadRepo && sources.repoPath
       ? await loadConfigLenient(sources.repoPath, {
+          scope: "repo",
           searchedDirs: sources.searchedDirs,
           ...(sources.repoRoot ? { repoRoot: sources.repoRoot } : {}),
         })
       : undefined;
+
+  const useGlobal = repoConfig?.config.useGlobal ?? true;
+  const useGlobalSource = useGlobal ? undefined : repoConfig?.configPath;
+
+  const globalConfig =
+    useGlobal && sources.globalFound
+      ? await loadConfigLenient(sources.globalPath, { scope: "global" })
+      : emptyLoadedConfig(sources.globalPath);
 
   const merged = mergeLayeredConfigs(sources.globalPath, globalConfig, repoConfig);
   const primaryPath =
@@ -639,6 +684,8 @@ export async function loadLayeredConfig(
     ...(sources.repoPath ? { repoPath: sources.repoPath } : {}),
     repoFound: sources.repoFound,
     repoExplicit: sources.repoExplicit,
+    useGlobal,
+    ...(useGlobalSource ? { useGlobalSource } : {}),
     serverSources: merged.serverSources,
     replacedServers: merged.replacedServers,
     globalConfig,
