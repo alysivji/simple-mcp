@@ -23,23 +23,29 @@ No machine-specific paths or secrets belong in `.simple-mcp/config.toml`. Machin
 
 ## Install
 
-Requires Node.js 22+ on macOS or Linux. Run directly from a GitHub release with `npx` — no cloning or building required:
+Requires Node.js 22+ on macOS or Linux. Install the CLI globally from a GitHub release (no cloning or building required):
+
+```sh
+npm install -g https://github.com/alysivji/simple-mcp/releases/download/v0.1.0/simple-mcp.tgz
+simple-mcp version
+simple-mcp install claude-code   # or codex, or agy
+```
+
+> **Note:** Always use the release URL above rather than an unscoped npm package name, which belongs to an unrelated project on npm.
+
+To run a command without installing globally, use `npx` with the same release URL:
 
 ```sh
 npx -y https://github.com/alysivji/simple-mcp/releases/download/v0.1.0/simple-mcp.tgz version
 ```
 
-> **Note:** Always use the release URL above rather than an unscoped npm package name.
+Agents start their own pinned copy through `npx`, so they do not depend on the global `simple-mcp` command. If you use a Node version manager such as `asdf` or `nvm`, the global `simple-mcp` command exists only for the Node version you installed it under; agents are unaffected.
 
-To configure an agent (`claude-code`, `codex`, or `agy`), run `install` with the same release URL:
+### Updating
 
-```sh
-npx -y https://github.com/alysivji/simple-mcp/releases/download/v0.1.0/simple-mcp.tgz install claude-code
-npx -y https://github.com/alysivji/simple-mcp/releases/download/v0.1.0/simple-mcp.tgz install codex
-npx -y https://github.com/alysivji/simple-mcp/releases/download/v0.1.0/simple-mcp.tgz install agy
-```
+Install the new release URL globally, then rerun `simple-mcp install <agent>` to update each user-level agent entry to the new pinned version. Per-repo entries (`.mcp.json`, `.codex/config.toml`, `.agents/mcp_config.json`) are updated by hand.
 
-For local development from a git checkout, you can also run `npm ci && npm run build && npm link` and use `simple-mcp` directly.
+For local development from a git checkout, you can also run `npm ci && npm run build && npm link`.
 
 ## Quick start (global and per-repo)
 
@@ -93,9 +99,9 @@ You can set up `simple-mcp` **once per computer** (user-level) or **once per rep
 Install a single user-level `simple-mcp` entry into one harness at a time (`claude-code`, `codex`, or `agy`). Each command writes a pinned `npx` release URL entry, previews the exact changes, warns about any existing MCP servers (without removing them or printing secrets), and asks before writing:
 
 ```sh
-npx -y https://github.com/alysivji/simple-mcp/releases/download/v0.1.0/simple-mcp.tgz install claude-code   # updates ~/.claude.json
-npx -y https://github.com/alysivji/simple-mcp/releases/download/v0.1.0/simple-mcp.tgz install codex         # updates ~/.codex/config.toml (including env_vars names)
-npx -y https://github.com/alysivji/simple-mcp/releases/download/v0.1.0/simple-mcp.tgz install agy           # updates ~/.gemini/config/mcp_config.json
+simple-mcp install claude-code   # updates ~/.claude.json
+simple-mcp install codex         # updates ~/.codex/config.toml (including env_vars names)
+simple-mcp install agy           # updates ~/.gemini/config/mcp_config.json
 ```
 
 > **PATH note:** User-level entries invoke `npx -y https://github.com/alysivji/simple-mcp/releases/download/v0.1.0/simple-mcp.tgz serve`. When launching an agent from a GUI outside your login shell, make sure `npx` (Node.js 22+) is on the `PATH` seen by that app.
@@ -109,7 +115,7 @@ To load **only** the repo's own servers and ignore `~/.simple-mcp/config.toml`, 
 ### Claude Code
 
 ```sh
-claude mcp add --scope project simple-mcp -- simple-mcp serve
+claude mcp add --scope project simple-mcp -- npx -y https://github.com/alysivji/simple-mcp/releases/download/v0.1.0/simple-mcp.tgz serve
 ```
 
 This writes `.mcp.json` at the repo root:
@@ -119,8 +125,12 @@ This writes `.mcp.json` at the repo root:
   "mcpServers": {
     "simple-mcp": {
       "type": "stdio",
-      "command": "simple-mcp",
-      "args": ["serve"]
+      "command": "npx",
+      "args": [
+        "-y",
+        "https://github.com/alysivji/simple-mcp/releases/download/v0.1.0/simple-mcp.tgz",
+        "serve"
+      ]
     }
   }
 }
@@ -135,8 +145,12 @@ Create `.codex/config.toml` at the repo root:
 
 ```toml
 [mcp_servers.simple-mcp]
-command = "simple-mcp"
-args = ["serve"]
+command = "npx"
+args = [
+  "-y",
+  "https://github.com/alysivji/simple-mcp/releases/download/v0.1.0/simple-mcp.tgz",
+  "serve",
+]
 env_vars = ["TILT_PORT", "CHROME_BROWSER_URL"]
 ```
 
@@ -151,8 +165,12 @@ Create `.agents/mcp_config.json` at the repo root:
 {
   "mcpServers": {
     "simple-mcp": {
-      "command": "simple-mcp",
-      "args": ["serve"]
+      "command": "npx",
+      "args": [
+        "-y",
+        "https://github.com/alysivji/simple-mcp/releases/download/v0.1.0/simple-mcp.tgz",
+        "serve"
+      ]
     }
   }
 }
