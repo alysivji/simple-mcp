@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { buildServeEntry, releaseTarballUrl } from "../src/config/install.js";
 import { version } from "../src/version.js";
 
@@ -12,17 +12,12 @@ const expectedServe = buildServeEntry();
 const expectedUrl = releaseTarballUrl(version);
 
 const run = promisify(execFile);
-const root = fileURLToPath(new URL("..", import.meta.url));
 const bin = fileURLToPath(new URL("../dist/cli/main.js", import.meta.url));
 
 describe("simple-mcp install", () => {
   let dir: string;
   let home: string;
   let repo: string;
-
-  beforeAll(async () => {
-    await run("npm", ["run", "build"], { cwd: root });
-  }, 60_000);
 
   beforeEach(async () => {
     dir = await realpath(await mkdtemp(join(tmpdir(), "smcp-install-")));
