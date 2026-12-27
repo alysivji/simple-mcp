@@ -41,6 +41,8 @@ export interface DiscoveredServer {
   env: Record<string, string>;
   /** Codex `env_vars` pass-through names on an imported server, if any. */
   envVars: string[];
+  /** Startup timeout in milliseconds (converted from `startup_timeout_sec`). */
+  startTimeout?: number;
   unsupportedReason?: string;
 }
 
@@ -235,11 +237,107 @@ function parseServerEntry(
     }
   }
 
+  if (raw.enabled !== undefined) {
+    if (typeof raw.enabled !== "boolean") {
+      return {
+        ...base,
+        transport: "unsupported",
+        unsupportedReason: 'malformed "enabled" setting (expected boolean)',
+      };
+    }
+    if (raw.enabled === false) {
+      return {
+        ...base,
+        transport: "unsupported",
+        unsupportedReason: "server is disabled (enabled = false)",
+      };
+    }
+  }
+
+  if (raw.disabled !== undefined) {
+    if (typeof raw.disabled !== "boolean") {
+      return {
+        ...base,
+        transport: "unsupported",
+        unsupportedReason: 'malformed "disabled" setting (expected boolean)',
+      };
+    }
+    if (raw.disabled === true) {
+      return {
+        ...base,
+        transport: "unsupported",
+        unsupportedReason: "server is disabled (disabled = true)",
+      };
+    }
+  }
+
+  for (const limitKey of ["disabled_tools", "enabled_tools"] as const) {
+    if (raw[limitKey] !== undefined) {
+      if (
+        !Array.isArray(raw[limitKey]) ||
+        !(raw[limitKey] as unknown[]).every((v) => typeof v === "string")
+      ) {
+        return {
+          ...base,
+          transport: "unsupported",
+          unsupportedReason: `malformed "${limitKey}" setting (expected array of strings)`,
+        };
+      }
+      if ((raw[limitKey] as string[]).length > 0) {
+        return {
+          ...base,
+          transport: "unsupported",
+          unsupportedReason: `uses tool limits ("${limitKey}"), which simple-mcp cannot represent`,
+        };
+      }
+    }
+  }
+
+  let startTimeout: number | undefined;
+  if (raw.startup_timeout_sec !== undefined) {
+    if (
+      typeof raw.startup_timeout_sec !== "number" ||
+      !Number.isFinite(raw.startup_timeout_sec) ||
+      raw.startup_timeout_sec <= 0
+    ) {
+      return {
+        ...base,
+        transport: "unsupported",
+        unsupportedReason: 'malformed "startup_timeout_sec" setting (expected positive number)',
+      };
+    }
+    startTimeout = Math.round(raw.startup_timeout_sec * 1000);
+  }
+
+  if (raw.tool_timeout_sec !== undefined) {
+    if (
+      typeof raw.tool_timeout_sec !== "number" ||
+      !Number.isFinite(raw.tool_timeout_sec) ||
+      raw.tool_timeout_sec <= 0
+    ) {
+      return {
+        ...base,
+        transport: "unsupported",
+        unsupportedReason: 'malformed "tool_timeout_sec" setting (expected positive number)',
+      };
+    }
+    return {
+      ...base,
+      transport: "unsupported",
+      unsupportedReason: 'uses "tool_timeout_sec", which simple-mcp cannot represent',
+    };
+  }
+
   const envVars: string[] = [];
   if (raw.env_vars !== undefined) {
-    if (Array.isArray(raw.env_vars) && raw.env_vars.every((v) => typeof v === "string")) {
-      envVars.push(...raw.env_vars);
+    if (!Array.isArray(raw.env_vars) || !raw.env_vars.every((v) => typeof v === "string")) {
+      return {
+        ...base,
+        transport: "unsupported",
+        unsupportedReason: 'malformed "env_vars" setting (expected array of strings)',
+      };
     }
+    envVars.push(...raw.env_vars);
   }
 
   return {
@@ -249,6 +347,7 @@ function parseServerEntry(
     args,
     env,
     envVars,
+    ...(startTimeout !== undefined ? { startTimeout } : {}),
   };
 }
 
@@ -421,6 +520,7 @@ export interface ConvertedServer {
   command: string;
   args: string[];
   env: Record<string, string>;
+  startTimeout?: number;
   /** Env var names newly created by redacting secret values (user must set these). */
   createdEnvVars: string[];
   /** All `${VAR}` names referenced by this server (created or pre-existing). */
@@ -634,6 +734,7 @@ export function convertDiscoveredServer(
     command: server.command ?? "",
     args: convertedArgs,
     env: convertedEnv,
+    ...(server.startTimeout !== undefined ? { startTimeout: server.startTimeout } : {}),
     createdEnvVars: [...created].sort(),
     referencedEnvVars: [...referenced].sort(),
   };
@@ -641,6 +742,7 @@ export function convertDiscoveredServer(
 
 function sameRawDiscoveredServer(a: DiscoveredServer, b: DiscoveredServer): boolean {
   if (a.command !== b.command) return false;
+  if (a.startTimeout !== b.startTimeout) return false;
   if (a.args.length !== b.args.length) return false;
   for (let i = 0; i < a.args.length; i++) {
     if (a.args[i] !== b.args[i]) return false;
@@ -664,6 +766,7 @@ function sameRawDiscoveredServer(a: DiscoveredServer, b: DiscoveredServer): bool
 
 function sameConvertedServer(a: ConvertedServer, b: ConvertedServer): boolean {
   if (a.command !== b.command) return false;
+  if (a.startTimeout !== b.startTimeout) return false;
   if (a.args.length !== b.args.length) return false;
   for (let i = 0; i < a.args.length; i++) {
     if (a.args[i] !== b.args[i]) return false;
@@ -688,6 +791,7 @@ function renderConvertedServerBlock(server: ConvertedServer): string {
   const lines: string[] = [
     `[servers.${serverKey}]`,
     'default = "default"',
+    ...(server.startTimeout !== undefined ? [`startTimeout = ${server.startTimeout}`] : []),
     "",
     `[servers.${serverKey}.profiles.default]`,
     `command = ${JSON.stringify(server.command)}`,
@@ -730,6 +834,7 @@ function readExistingProfile(
       if (typeof v === "string") env[k] = v;
     }
   }
+  const startTimeout = typeof entry.startTimeout === "number" ? entry.startTimeout : undefined;
   return {
     exists: true,
     converted: {
@@ -737,6 +842,7 @@ function readExistingProfile(
       command: profile.command,
       args,
       env,
+      ...(startTimeout !== undefined ? { startTimeout } : {}),
       createdEnvVars: [],
       referencedEnvVars: [],
     },

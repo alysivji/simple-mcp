@@ -644,4 +644,62 @@ describe("setup regression fixes", () => {
       expect(allText).not.toContain(s);
     }
   });
+
+  it("2. leaves disabled, tool-limited, tool_timeout_sec, and malformed servers untouched, and converts startup_timeout_sec to startTimeout ms", async () => {
+    const home = await makeTempHome();
+
+    await writeFile(
+      join(home, ".claude.json"),
+      JSON.stringify(
+        {
+          mcpServers: {
+            "disabled-claude": { type: "stdio", command: "x", disabled: true },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    await mkdir(join(home, ".codex"), { recursive: true });
+    await writeFile(
+      join(home, ".codex", "config.toml"),
+      [
+        "[mcp_servers.disabled-codex]",
+        'command = "x"',
+        "enabled = false",
+        "",
+        "[mcp_servers.limited]",
+        'command = "x"',
+        'disabled_tools = ["delete_all"]',
+        "",
+        "[mcp_servers.tool-timeout]",
+        'command = "x"',
+        "tool_timeout_sec = 30",
+        "",
+        "[mcp_servers.bad-env-vars]",
+        'command = "x"',
+        'env_vars = "NOT_AN_ARRAY"',
+        "",
+        "[mcp_servers.slow-start]",
+        'command = "x"',
+        "startup_timeout_sec = 15",
+        "",
+      ].join("\n"),
+    );
+
+    const plan = await planSetup({ homeDir: home, env: { PATH: "" }, pkgVersion: "0.1.0" });
+
+    expect(plan.imports.map((i) => i.name)).toEqual(["slow-start"]);
+    expect(plan.imports[0]?.converted.startTimeout).toBe(15000);
+    expect(plan.configChanges[0]?.after).toContain("startTimeout = 15000");
+
+    expect(plan.unimported.find((u) => u.name === "disabled-claude")?.reason).toMatch(/disabled/i);
+    expect(plan.unimported.find((u) => u.name === "disabled-codex")?.reason).toMatch(/disabled/i);
+    expect(plan.unimported.find((u) => u.name === "limited")?.reason).toMatch(/disabled_tools/i);
+    expect(plan.unimported.find((u) => u.name === "tool-timeout")?.reason).toMatch(
+      /tool_timeout_sec/i,
+    );
+    expect(plan.unimported.find((u) => u.name === "bad-env-vars")?.reason).toMatch(/env_vars/i);
+  });
 });
