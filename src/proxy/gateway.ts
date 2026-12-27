@@ -12,7 +12,8 @@ import {
   searchCatalog,
   validateToolArguments,
 } from "../catalog/catalog.js";
-import type { Config } from "../config/config.js";
+import type { Config, LoadedConfig } from "../config/config.js";
+import { formatSetupError, formatSetupErrors, type SetupError } from "../config/errors.js";
 import type { SessionTrackedUpstream } from "../runtime/sessions.js";
 import { version } from "../version.js";
 import { createServerSupervisor, type ServerSupervisor } from "./supervisor.js";
@@ -90,15 +91,28 @@ const GATEWAY_TOOLS: Tool[] = [
   },
 ];
 
-export function buildInstructions(config: Config): string {
+export function buildInstructions(
+  config: Config,
+  problems?: { fileErrors?: SetupError[]; serverErrors?: Record<string, SetupError[]> },
+): string {
   const lines = [
     "You are connected to simple-mcp, a local MCP gateway.",
     "Workflow: call search_tools(query) to find tools, describe_tool(name) for the input schema, then call_tool(name, arguments).",
-    "Configured servers:",
   ];
-  for (const [name, srv] of Object.entries(config.servers)) {
-    const desc = srv.description ? `: ${srv.description}` : "";
-    lines.push(`- ${name}${desc}`);
+  const serverEntries = Object.entries(config.servers);
+  if (serverEntries.length > 0) {
+    lines.push("Configured servers:");
+    for (const [name, srv] of serverEntries) {
+      const desc = srv.description ? `: ${srv.description}` : "";
+      lines.push(`- ${name}${desc}`);
+    }
+  }
+  const allErrors = [
+    ...(problems?.fileErrors ?? []),
+    ...Object.values(problems?.serverErrors ?? {}).flat(),
+  ];
+  if (allErrors.length > 0) {
+    lines.push("", "Setup problems:", formatSetupErrors(allErrors));
   }
   return lines.join("\n");
 }
@@ -121,10 +135,25 @@ function errorText(message: string) {
 
 export type GatewayOptions = {
   configPath?: string;
+  fileErrors?: SetupError[];
+  serverErrors?: Record<string, SetupError[]>;
+  rawText?: string;
   onTrackedProcessesChange?: (upstreams: Record<string, SessionTrackedUpstream>) => void;
 };
 
-export function createGateway(config: Config, opts?: GatewayOptions) {
+function isLoadedConfig(input: Config | LoadedConfig): input is LoadedConfig {
+  return "fileErrors" in input && "serverErrors" in input;
+}
+
+export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: GatewayOptions) {
+  const config = isLoadedConfig(configOrLoaded) ? configOrLoaded.config : configOrLoaded;
+  const configPath =
+    opts?.configPath ?? (isLoadedConfig(configOrLoaded) ? configOrLoaded.configPath : undefined);
+  const fileErrors =
+    opts?.fileErrors ?? (isLoadedConfig(configOrLoaded) ? configOrLoaded.fileErrors : []);
+  const serverErrors =
+    opts?.serverErrors ?? (isLoadedConfig(configOrLoaded) ? configOrLoaded.serverErrors : {});
+
   const trackedUpstreams: Record<string, SessionTrackedUpstream> = {};
   const supervisors = new Map<string, ServerSupervisor>();
   for (const [name, srvConfig] of Object.entries(config.servers)) {
@@ -146,15 +175,22 @@ export function createGateway(config: Config, opts?: GatewayOptions) {
   const indexing = new Set<string>();
   let closed = false;
 
-  const instructions = buildInstructions(config);
+  const instructions = buildInstructions(config, { fileErrors, serverErrors });
   const server = new Server(
     { name: "simple-mcp", version },
     { capabilities: { tools: {} }, instructions },
   );
 
   function getSupervisor(name: string): ServerSupervisor {
+    const srvErrs = serverErrors[name];
+    if (srvErrs && srvErrs.length > 0) {
+      throw new Error(formatSetupErrors(srvErrs));
+    }
     const sup = supervisors.get(name);
     if (!sup) {
+      if (fileErrors.length > 0) {
+        throw new Error(formatSetupErrors(fileErrors));
+      }
       const known = [...supervisors.keys()].join(", ") || "(none)";
       throw new Error(`Unknown server "${name}". Known servers: ${known}`);
     }
@@ -172,6 +208,9 @@ export function createGateway(config: Config, opts?: GatewayOptions) {
     try {
       switch (name) {
         case "search_tools": {
+          if (fileErrors.length > 0 && supervisors.size === 0) {
+            return errorText(formatSetupErrors(fileErrors));
+          }
           const query = typeof args.query === "string" ? args.query : "";
           const candidates: SearchCandidate[] = [];
           const uncached: string[] = [];
@@ -202,8 +241,12 @@ export function createGateway(config: Config, opts?: GatewayOptions) {
           }
 
           const results = searchCatalog(candidates, query);
+          const knownErrors = [...fileErrors, ...Object.values(serverErrors).flat()].map(
+            formatSetupError,
+          );
           return jsonText({
             results,
+            ...(knownErrors.length > 0 ? { errors: knownErrors } : {}),
             ...(stillIndexing.length > 0
               ? {
                   indexing: stillIndexing,
@@ -293,14 +336,30 @@ export function createGateway(config: Config, opts?: GatewayOptions) {
 
   function status(serverName?: string) {
     if (serverName) {
+      const srvErrs = serverErrors[serverName];
+      if (srvErrs && srvErrs.length > 0) {
+        return {
+          server: serverName,
+          state: "error",
+          errors: srvErrs.map(formatSetupError),
+        };
+      }
       return getSupervisor(serverName).status();
     }
-    const servers: Record<string, ReturnType<ServerSupervisor["status"]>> = {};
+    const servers: Record<string, unknown> = {};
     for (const [name, sup] of supervisors) {
       servers[name] = sup.status();
     }
+    for (const [name, errs] of Object.entries(serverErrors)) {
+      servers[name] = {
+        server: name,
+        state: "error",
+        errors: errs.map(formatSetupError),
+      };
+    }
     return {
-      ...(opts?.configPath ? { configPath: opts.configPath } : {}),
+      ...(configPath ? { configPath } : {}),
+      ...(fileErrors.length > 0 ? { errors: fileErrors.map(formatSetupError) } : {}),
       servers,
     };
   }
