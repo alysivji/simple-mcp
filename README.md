@@ -47,6 +47,13 @@ Or create `.simple-mcp/config.toml` at your repo root for project-specific serve
 simple-mcp init
 ```
 
+Or add a server from the CLI (shows a diff preview and asks before writing; pass `--yes` for non-interactive use):
+
+```sh
+simple-mcp add chrome --global -- npx -y chrome-devtools-mcp@1.17.0 --headless
+simple-mcp add tilt -- npx -y @0xbigboss/tilt-mcp@0.1.0
+```
+
 Or start from the Tilt + Chrome example in [examples/config.toml](examples/config.toml).
 
 See which config files apply in the current folder, where each server comes from, and any global servers replaced by the repo (without starting a session):
@@ -69,9 +76,25 @@ To inspect the JSON Schema for `.simple-mcp/config.toml` (also referenced via `#
 simple-mcp schema
 ```
 
-## Agent setup (once per repo)
+## Agent setup (global or per-repo)
 
-`simple-mcp serve` searches the starting folder and each parent folder up to the git repository root for `.simple-mcp/config.toml` (using the closest file, never merging), so you can open your agent from the repo root or any subfolder. Pass `--config <path>` (or set `SIMPLE_MCP_CONFIG`) to override.
+You can set up `simple-mcp` **once per computer** (user-level) or **once per repo** — both are supported.
+
+### User-level setup (recommended for global + repo configs)
+
+Install a single user-level `simple-mcp` entry into one harness at a time (`claude-code`, `codex`, or `agy`). Each command previews the exact changes, warns about any existing MCP servers (without removing them or printing secrets), and asks before writing:
+
+```sh
+simple-mcp install claude-code   # updates ~/.claude.json
+simple-mcp install codex         # updates ~/.codex/config.toml (including env_vars names)
+simple-mcp install agy           # updates ~/.gemini/config/mcp_config.json
+```
+
+> **PATH note:** User-level entries invoke `simple-mcp serve` via `PATH`. When launching an agent from a GUI outside your login shell, make sure `simple-mcp` is on the `PATH` seen by that app.
+
+### Per-repo setup (once per repo)
+
+`simple-mcp serve` searches the starting folder and each parent folder up to the git repository root for `.simple-mcp/config.toml` (using the closest file, never merging), then adds `~/.simple-mcp/config.toml` as the global layer (repo servers win). Pass `--config <path>` (or set `SIMPLE_MCP_CONFIG`) to override.
 
 ### Claude Code
 

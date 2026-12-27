@@ -148,7 +148,8 @@ async function collectConfigEnvVarNames(
     }
   }
 
-  // Also scan raw files in case a server had a validation error but still references ${VAR}.
+  // Also scan non-comment lines of raw files in case a server had a validation error
+  // but still references ${VAR}.
   const gPath = globalConfigPath(resolveOpts);
   const discovery = discoverConfigPath(explicitConfig, resolveOpts);
   const rawPaths = [
@@ -158,7 +159,11 @@ async function collectConfigEnvVarNames(
   for (const p of rawPaths) {
     const raw = await readOptionalFile(p);
     if (raw) {
-      for (const v of extractTemplateVarNames(raw)) names.add(v);
+      const nonCommentText = raw
+        .split("\n")
+        .filter((line) => !line.trimStart().startsWith("#"))
+        .join("\n");
+      for (const v of extractTemplateVarNames(nonCommentText)) names.add(v);
     }
   }
 

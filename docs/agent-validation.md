@@ -47,3 +47,18 @@ Tested both workflows from `.agents/skills/simple-mcp-config/SKILL.md`:
 - **Live reload:** Editing `.simple-mcp/config.toml` mid-session took effect on the next call in all three agents with zero restarts.
 - **Subfolder discovery:** All three agents resolved the repo-root `.simple-mcp/config.toml` when opened in a nested subfolder.
 - **Setup errors:** All three agents surfaced the exact file, line number, problem, and fix, and waited for user confirmation instead of silently editing the config or switching profiles.
+
+---
+
+## User-level install and CLI flow validation
+
+Validated the end-to-end CLI setup flow (`simple-mcp add --global`, `simple-mcp add`, `simple-mcp install <harness-name>`, `simple-mcp list`) in isolated home folders across all three harnesses (`claude-code` `2.1.341`, `codex` `0.177.1`, `agy` `1.6.3`) and three folder types:
+
+| Folder type | `simple-mcp list` | Claude Code `2.1.341` (`claude mcp list`) | Codex `0.177.1` (`codex mcp list` + `codex exec`) | Antigravity `agy` `1.6.3` (`agy mcp list` + `agy -p`) |
+| --- | --- | --- | --- | --- |
+| **Repo with `.simple-mcp/config.toml`** | Shows both global (`global-srv`) and repo (`repo-srv`) servers | Pass (`simple-mcp` — `✔ Connected`) | Pass (`simple-mcp` enabled, starts with repo `cwd`) | Pass (`simple-mcp` enabled, starts with repo `cwd`) |
+| **Repo without `.simple-mcp/config.toml`** | Shows global (`global-srv`), `repo: (none)` | Pass (`simple-mcp` — `✔ Connected`) | Pass (`simple-mcp` enabled, starts with repo `cwd`) | Pass (`simple-mcp` enabled, starts with repo `cwd`) |
+| **Non-git folder** | Shows global (`global-srv`), `repo: (none)` | Pass (`simple-mcp` — `✔ Connected`) | Pass (`simple-mcp` enabled, starts with folder `cwd`) | Pass (`simple-mcp` enabled, starts with folder `cwd`) |
+
+- All tests ran in isolated homes (`.context/tmp/live-validation/`) without modifying real user harness configs.
+- `simple-mcp install <harness-name>` wrote only the named harness's user-level config, preserved comments/unrelated settings, and listed existing MCP servers by name only with removal commands.

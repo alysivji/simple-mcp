@@ -102,11 +102,10 @@ Add an interactive terminal UI after the MVP and persistent servers, calling the
 - Declared options with types and explanations, and precedence between several sources.
 - The agent or CLI setting option values during a session.
 - Community-provided server definitions and reusable templates.
-- Additional CLI commands: `add`, `list`, `doctor`, `import`, and `install` (for now, each agent's own setup is documented).
+- Additional CLI commands: `doctor`, `import`, `uninstall`, and automatically finding installed harnesses (currently `install <harness-name>`, `add`, `list`, `check`, and `init --global` are implemented).
 - Remote/HTTP upstream connections, config writes, pinned servers, and per-tool allow rules.
 - Agents other than Claude Code, Codex, and `agy`.
-- One install covering every repo on a machine, user-level config, and merging it with a repository's config.
-- Other files in `.simple-mcp/`, such as personal overrides.
+- Other files in `.simple-mcp/`, such as private per-repo overrides.
 - Listing the published JSON Schema in the public SchemaStore catalog.
 - Team config sharing (Git-based import with explicit trust gate) and npm publishing.
 - Semantic (embedding) search if keyword search proves insufficient.

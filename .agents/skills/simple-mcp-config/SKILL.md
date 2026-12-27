@@ -9,11 +9,15 @@ Use this skill whenever a user asks to configure MCP servers for a repository, a
 
 ## Workflow
 
-1. **Create the file if it does not exist:**
+1. **Create or add to the config:**
    ```sh
-   simple-mcp init
+   simple-mcp init            # create repo .simple-mcp/config.toml
+   simple-mcp init --global   # create global ~/.simple-mcp/config.toml
+   simple-mcp add <name> -- <command...>          # add to closest repo config
+   simple-mcp add <name> --global -- <command...> # add to global config
+   simple-mcp list            # see active config files and server sources
    ```
-   `init` creates `.simple-mcp/config.toml` with comments and the `#:schema` header, and never overwrites an existing file.
+   `init` creates a starter config with comments and the `#:schema` header, and never overwrites an existing file. `add` previews the diff, preserves comments and `${VAR}` templates, and asks before writing.
 
 2. **Read the exact schema before editing:**
    ```sh
@@ -50,7 +54,7 @@ Once the user agrees (or when the user asked you to repair the config), use the 
   - If a safe local default makes sense (for example a local port), use `${VAR:-default}`.
   - Otherwise, do **not** hardcode secrets in `.simple-mcp/config.toml`. Tell the user:
     1. Which variable name is missing and which profile needs it.
-    2. To set it in their shell (and, if using Codex, to include the variable name in `env_vars` in `.codex/config.toml`).
+    2. To set it in their shell (and, if using Codex, to include the variable name in `env_vars` by running `simple-mcp install codex` or editing `.codex/config.toml`).
     3. To restart the agent so `simple-mcp serve` inherits the new environment.
 - **Command not found (`command_not_found`):** Check for a typo in `command`. If the executable is simply not installed, tell the user what to install.
 - **Server failed to start or tool returned an error with default fallback:** Read the reported stderr lines, active profile, and any variables that fell back to defaults. Fix wrong flags in `.simple-mcp/config.toml`, or tell the user what external service/variable needs attention (for example, `TILT_PORT`).
