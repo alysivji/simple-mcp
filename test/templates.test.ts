@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { cacheFilePath, profileCacheKey, writeCachedTools } from "../src/catalog/catalog.js";
 import type { Profile } from "../src/config/config.js";
-import { expandProfileTemplates } from "../src/config/templates.js";
+import { expandProfileTemplates, sameLaunchSettings } from "../src/config/templates.js";
 
 let dir: string;
 const origCacheDir = process.env.SIMPLE_MCP_CACHE_DIR;
@@ -101,5 +101,62 @@ describe("expandProfileTemplates", () => {
 
     delete process.env.TILT_PORT;
     delete process.env.MY_SECRET;
+  });
+});
+
+describe("sameLaunchSettings", () => {
+  const base: Profile = {
+    command: "npx",
+    args: ["-y", "tilt-mcp", "--port", "${TILT_PORT:-10350}"],
+    env: { TOKEN: "${API_TOKEN}" },
+    description: "old desc",
+    usage: "old usage",
+    agentSelectable: true,
+    shutdownGraceMs: 500,
+  };
+
+  it("returns true when command, expanded args, and expanded env match, ignoring metadata", () => {
+    const edited: Profile = {
+      command: "npx",
+      args: ["-y", "tilt-mcp", "--port", "55642"],
+      env: { TOKEN: "secret-val" },
+      description: "new desc",
+      usage: "new usage",
+      agentSelectable: false,
+      shutdownGraceMs: 2000,
+    };
+    const res = sameLaunchSettings(base, edited, {
+      TILT_PORT: "55642",
+      API_TOKEN: "secret-val",
+    });
+    expect(res).toBe(true);
+    expect(typeof res).toBe("boolean");
+  });
+
+  it("returns false when command, expanded args, or expanded env differ", () => {
+    const env = { TILT_PORT: "55642", API_TOKEN: "secret-val" };
+    expect(sameLaunchSettings(base, { ...base, command: "node" }, env)).toBe(false);
+    expect(
+      sameLaunchSettings(
+        base,
+        { ...base, args: ["-y", "tilt-mcp", "--port", "${TILT_PORT:-9999}"] },
+        { API_TOKEN: "secret-val" },
+      ),
+    ).toBe(false);
+    expect(sameLaunchSettings(base, { ...base, env: { TOKEN: "other-val" } }, env)).toBe(false);
+    expect(
+      sameLaunchSettings(base, { ...base, env: { TOKEN: "${API_TOKEN}", EXTRA: "1" } }, env),
+    ).toBe(false);
+  });
+
+  it("returns false when either profile has unresolved required variables", () => {
+    expect(sameLaunchSettings(base, base, {})).toBe(false);
+    expect(
+      sameLaunchSettings(
+        { command: "npx", args: [], agentSelectable: true },
+        { command: "npx", args: ["${MISSING}"], agentSelectable: true },
+        {},
+      ),
+    ).toBe(false);
   });
 });

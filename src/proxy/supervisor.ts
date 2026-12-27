@@ -15,7 +15,9 @@
 import { Effect, Exit, type Fiber, Queue, Scope } from "effect";
 import { writeCachedTools } from "../catalog/catalog.js";
 import type { Profile, ServerConfig } from "../config/config.js";
+import { sameLaunchSettings } from "../config/templates.js";
 import {
+  type ConfigChangeResult,
   type CoreConfig,
   type Effect as CoreEffect,
   initialState,
@@ -96,19 +98,11 @@ function annotateToolError(
 
 type Reply = { resolve: (value: unknown) => void; reject: (err: Error) => void };
 type CallRequest = { tool: string; args: Record<string, unknown>; signal?: AbortSignal };
+type PendingConfigUpdate = { config: ServerConfig; rawText?: string };
 type Live = { upstream: Upstream; scope: Scope.Closeable };
 
-export function createServerSupervisor(
-  serverName: string,
-  config: ServerConfig,
-  opts?: SupervisorOptions,
-) {
-  const now = opts?.now ?? Date.now;
-  const defaultShutdownGraceMs =
-    config.shutdownGraceMs ?? opts?.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
-  const startTimeoutMs = config.startTimeout ?? DEFAULT_START_TIMEOUT_MS;
-
-  const core: CoreConfig = {
+function toCoreConfig(serverName: string, config: ServerConfig): CoreConfig {
+  return {
     serverName,
     defaultProfile: config.default,
     profiles: Object.fromEntries(
@@ -119,12 +113,24 @@ export function createServerSupervisor(
     ),
     ...(config.idleTimeout ? { idleTimeoutMs: config.idleTimeout } : {}),
   };
+}
+
+export function createServerSupervisor(
+  serverName: string,
+  initialConfig: ServerConfig,
+  opts?: SupervisorOptions,
+) {
+  const now = opts?.now ?? Date.now;
+  let currentConfig = initialConfig;
+  let currentRawText = opts?.rawText;
+  let core = toCoreConfig(serverName, initialConfig);
 
   // Owned by the actor loop. `status()` only reads the latest snapshot.
   let state = initialState(core);
   const live = new Map<number, Live>();
   const replies = new Map<string, Reply>();
   const calls = new Map<string, CallRequest>();
+  const pendingConfigs = new Map<string, PendingConfigUpdate>();
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
   let seq = 0;
 
@@ -169,7 +175,7 @@ export function createServerSupervisor(
   }
 
   function getProfile(name: string): Profile {
-    const profile = config.profiles[name];
+    const profile = currentConfig.profiles[name];
     if (!profile) throw new Error(`Unknown profile "${name}"`);
     return profile;
   }
@@ -180,6 +186,10 @@ export function createServerSupervisor(
   const spawn = (gen: number, profileName: string) =>
     Effect.gen(function* () {
       const profile = getProfile(profileName);
+      const defaultShutdownGraceMs =
+        currentConfig.shutdownGraceMs ?? opts?.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
+      const startTimeoutMs = currentConfig.startTimeout ?? DEFAULT_START_TIMEOUT_MS;
+      const rawText = currentRawText;
       const scope = yield* Scope.fork(root);
       const acquired = yield* Effect.acquireRelease(
         Effect.promise(() =>
@@ -188,7 +198,7 @@ export function createServerSupervisor(
             shutdownGraceMs: profile.shutdownGraceMs ?? defaultShutdownGraceMs,
             serverName,
             ...(opts?.configPath ? { configPath: opts.configPath } : {}),
-            ...(opts?.rawText ? { rawText: opts.rawText } : {}),
+            ...(rawText ? { rawText } : {}),
           }).then(
             (upstream) => ({ ok: true as const, upstream }),
             (err: unknown) => ({
@@ -305,7 +315,24 @@ export function createServerSupervisor(
 
   const loop = Effect.gen(function* () {
     while (true) {
-      const msg = yield* Queue.take(mailbox);
+      let msg = yield* Queue.take(mailbox);
+      if (msg.type === "configChanged") {
+        const pending = pendingConfigs.get(msg.id);
+        pendingConfigs.delete(msg.id);
+        if (pending) {
+          const changedProfiles: string[] = [];
+          for (const [name, nextProfile] of Object.entries(pending.config.profiles)) {
+            const prevProfile = currentConfig.profiles[name];
+            if (!prevProfile || !sameLaunchSettings(prevProfile, nextProfile)) {
+              changedProfiles.push(name);
+            }
+          }
+          currentConfig = pending.config;
+          currentRawText = pending.rawText;
+          core = toCoreConfig(serverName, pending.config);
+          msg = { type: "configChanged", id: msg.id, config: core, changedProfiles };
+        }
+      }
       const [next, effects] = step(state, msg, core, { now: now() });
       state = next;
       for (const e of effects) yield* run(e);
@@ -333,13 +360,20 @@ export function createServerSupervisor(
     }));
   }
 
+  function updateConfig(newConfig: ServerConfig, rawText?: string): Promise<ConfigChangeResult> {
+    return request<ConfigChangeResult>((id) => {
+      pendingConfigs.set(id, { config: newConfig, ...(rawText !== undefined ? { rawText } : {}) });
+      return { type: "configChanged", id, config: core, changedProfiles: [] };
+    });
+  }
+
   function getActiveProfile(): { name: string; profile: Profile } {
     return { name: state.active, profile: getProfile(state.active) };
   }
 
   function status(): ServerStatus {
     const profiles: ServerStatus["profiles"] = {};
-    for (const [name, p] of Object.entries(config.profiles)) {
+    for (const [name, p] of Object.entries(currentConfig.profiles)) {
       profiles[name] = {
         ...(p.description ? { description: p.description } : {}),
         agentSelectable: p.agentSelectable,
@@ -377,10 +411,13 @@ export function createServerSupervisor(
 
   return {
     serverName,
-    config,
+    get config() {
+      return currentConfig;
+    },
     getActiveProfile,
     callTool,
     switchProfile,
+    updateConfig,
     status,
     close,
   };

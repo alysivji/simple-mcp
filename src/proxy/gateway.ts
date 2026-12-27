@@ -12,7 +12,7 @@ import {
   searchCatalog,
   validateToolArguments,
 } from "../catalog/catalog.js";
-import type { Config, LoadedConfig } from "../config/config.js";
+import { type Config, type LoadedConfig, loadConfigLenient } from "../config/config.js";
 import { formatSetupError, formatSetupErrors, type SetupError } from "../config/errors.js";
 import type { SessionTrackedUpstream } from "../runtime/sessions.js";
 import { version } from "../version.js";
@@ -145,26 +145,41 @@ function isLoadedConfig(input: Config | LoadedConfig): input is LoadedConfig {
   return "fileErrors" in input && "serverErrors" in input;
 }
 
+export type ReloadNotice = {
+  reloaded: true;
+  profileFallbacks: { server: string; from: string; to: string }[];
+};
+
+function configFileKey(loaded: { rawText?: string; fileErrors: SetupError[] }): string {
+  if (loaded.rawText !== undefined) return `ok:${loaded.rawText}`;
+  return `err:${loaded.fileErrors.map((e) => `${e.code}:${e.problem}`).join("|")}`;
+}
+
 export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: GatewayOptions) {
-  const config = isLoadedConfig(configOrLoaded) ? configOrLoaded.config : configOrLoaded;
+  let config = isLoadedConfig(configOrLoaded) ? configOrLoaded.config : configOrLoaded;
   const configPath =
     opts?.configPath ?? (isLoadedConfig(configOrLoaded) ? configOrLoaded.configPath : undefined);
-  const fileErrors =
+  let fileErrors =
     opts?.fileErrors ?? (isLoadedConfig(configOrLoaded) ? configOrLoaded.fileErrors : []);
-  const serverErrors =
+  let serverErrors =
     opts?.serverErrors ?? (isLoadedConfig(configOrLoaded) ? configOrLoaded.serverErrors : {});
 
-  const rawText =
+  let rawText =
     opts?.rawText ?? (isLoadedConfig(configOrLoaded) ? configOrLoaded.rawText : undefined);
+  let lastFileKey = configFileKey({ ...(rawText !== undefined ? { rawText } : {}), fileErrors });
+  let loadedAt = new Date().toISOString();
+  /** Non-empty when the file became unreadable/unparseable mid-session while servers keep running. */
+  let staleFileErrors: SetupError[] = [];
 
   const trackedUpstreams: Record<string, SessionTrackedUpstream> = {};
   const supervisors = new Map<string, ServerSupervisor>();
-  for (const [name, srvConfig] of Object.entries(config.servers)) {
+
+  function addSupervisor(name: string, srvConfig: Config["servers"][string]) {
     supervisors.set(
       name,
       createServerSupervisor(name, srvConfig, {
         ...(configPath ? { configPath } : {}),
-        ...(rawText ? { rawText } : {}),
+        ...(rawText !== undefined ? { rawText } : {}),
         onTrackedProcessesChange: (tracked) => {
           if (tracked && tracked.processes.length > 0) {
             trackedUpstreams[name] = tracked;
@@ -177,14 +192,85 @@ export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: Gate
     );
   }
 
+  for (const [name, srvConfig] of Object.entries(config.servers)) {
+    addSupervisor(name, srvConfig);
+  }
+
   const indexing = new Set<string>();
   let closed = false;
+  let reloadInFlight: Promise<ReloadNotice | null> | null = null;
+  let reloadCount = 0;
 
   const instructions = buildInstructions(config, { fileErrors, serverErrors });
   const server = new Server(
     { name: "simple-mcp", version },
     { capabilities: { tools: {} }, instructions },
   );
+
+  async function applyReload(): Promise<ReloadNotice | null> {
+    if (!configPath || closed) return null;
+    const loaded = await loadConfigLenient(configPath);
+    const nextKey = configFileKey(loaded);
+    if (nextKey === lastFileKey) return null;
+    lastFileKey = nextKey;
+    reloadCount++;
+
+    // Unreadable or unparseable file: keep running servers on last valid config,
+    // and surface the file error on every gateway response until fixed.
+    const unparseable =
+      loaded.fileErrors.length > 0 &&
+      Object.keys(loaded.config.servers).length === 0 &&
+      Object.keys(loaded.serverErrors).length === 0;
+    if (unparseable) {
+      fileErrors = loaded.fileErrors;
+      if (supervisors.size > 0) {
+        staleFileErrors = loaded.fileErrors;
+      }
+      return null;
+    }
+
+    config = loaded.config;
+    fileErrors = loaded.fileErrors;
+    staleFileErrors = [];
+    serverErrors = loaded.serverErrors;
+    rawText = loaded.rawText;
+    loadedAt = new Date().toISOString();
+
+    const profileFallbacks: { server: string; from: string; to: string }[] = [];
+
+    for (const [name, sup] of [...supervisors.entries()]) {
+      const nextSrv = loaded.config.servers[name];
+      if (nextSrv) {
+        const res = await sup.updateConfig(nextSrv, rawText);
+        if (res.profileFallback) {
+          profileFallbacks.push({ server: name, ...res.profileFallback });
+        }
+      } else {
+        supervisors.delete(name);
+        delete trackedUpstreams[name];
+        opts?.onTrackedProcessesChange?.({ ...trackedUpstreams });
+        await sup.close();
+      }
+    }
+
+    for (const [name, srvConfig] of Object.entries(loaded.config.servers)) {
+      if (!supervisors.has(name)) {
+        addSupervisor(name, srvConfig);
+      }
+    }
+
+    indexProfiles(loaded.config);
+    return { reloaded: true, profileFallbacks };
+  }
+
+  function checkConfigReload(): Promise<ReloadNotice | null> {
+    if (!configPath || closed) return Promise.resolve(null);
+    if (reloadInFlight) return reloadInFlight;
+    reloadInFlight = applyReload().finally(() => {
+      reloadInFlight = null;
+    });
+    return reloadInFlight;
+  }
 
   function getSupervisor(name: string): ServerSupervisor {
     const srvErrs = serverErrors[name];
@@ -210,11 +296,44 @@ export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: Gate
     const { name, arguments: rawArgs } = req.params;
     const args = (rawArgs ?? {}) as Record<string, unknown>;
 
+    const reloadNotice = await checkConfigReload();
+
+    const decorate = <T extends Record<string, unknown>>(res: T): T => {
+      const prefix: { type: "text"; text: string }[] = [];
+      const existing = Array.isArray(res.content) ? res.content : [];
+      if (staleFileErrors.length > 0) {
+        const errMsg = formatSetupErrors(staleFileErrors);
+        const first = existing[0];
+        const firstText =
+          first &&
+          typeof first === "object" &&
+          "text" in first &&
+          typeof (first as { text?: unknown }).text === "string"
+            ? (first as { text: string }).text
+            : "";
+        if (!firstText.includes(errMsg)) {
+          prefix.push({ type: "text", text: errMsg });
+        }
+      }
+      if (reloadNotice) {
+        const parts = [`[simple-mcp] Reloaded config from ${configPath}.`];
+        if (reloadNotice.profileFallbacks.length > 0) {
+          const fb = reloadNotice.profileFallbacks
+            .map((f) => `${f.server} (${f.from} -> ${f.to})`)
+            .join(", ");
+          parts.push(`Active profile removed; fell back to default: ${fb}.`);
+        }
+        prefix.push({ type: "text", text: parts.join(" ") });
+      }
+      if (prefix.length === 0) return res;
+      return { ...res, content: [...prefix, ...existing] };
+    };
+
     try {
       switch (name) {
         case "search_tools": {
           if (fileErrors.length > 0 && supervisors.size === 0) {
-            return errorText(formatSetupErrors(fileErrors));
+            return decorate(errorText(formatSetupErrors(fileErrors)));
           }
           const query = typeof args.query === "string" ? args.query : "";
           const candidates: SearchCandidate[] = [];
@@ -249,17 +368,19 @@ export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: Gate
           const knownErrors = [...fileErrors, ...Object.values(serverErrors).flat()].map(
             formatSetupError,
           );
-          return jsonText({
-            results,
-            ...(knownErrors.length > 0 ? { errors: knownErrors } : {}),
-            ...(stillIndexing.length > 0
-              ? {
-                  indexing: stillIndexing,
-                  note: `Catalog is still being indexed for: ${stillIndexing.join(", ")}. Retry search_tools shortly.`,
-                }
-              : {}),
-            ...(uncached.length > 0 ? { uncached } : {}),
-          });
+          return decorate(
+            jsonText({
+              results,
+              ...(knownErrors.length > 0 ? { errors: knownErrors } : {}),
+              ...(stillIndexing.length > 0
+                ? {
+                    indexing: stillIndexing,
+                    note: `Catalog is still being indexed for: ${stillIndexing.join(", ")}. Retry search_tools shortly.`,
+                  }
+                : {}),
+              ...(uncached.length > 0 ? { uncached } : {}),
+            }),
+          );
         }
 
         case "describe_tool": {
@@ -271,25 +392,33 @@ export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: Gate
           if (!tools) {
             const key = `${serverName}:${profName}`;
             if (indexing.has(key)) {
-              return errorText(
-                `Tool catalog for ${key} is still being indexed. Retry describe_tool shortly.`,
+              return decorate(
+                errorText(
+                  `Tool catalog for ${key} is still being indexed. Retry describe_tool shortly.`,
+                ),
               );
             }
-            return errorText(`No cached tool catalog for ${key}. Run "simple-mcp index" first.`);
+            return decorate(
+              errorText(`No cached tool catalog for ${key}. Run "simple-mcp index" first.`),
+            );
           }
           const tool = tools.find((t) => t.name === toolName);
           if (!tool) {
-            return errorText(`Tool "${fullName}" not found on active profile "${profName}".`);
+            return decorate(
+              errorText(`Tool "${fullName}" not found on active profile "${profName}".`),
+            );
           }
           const usage = [sup.config.usage, profile.usage].filter(Boolean).join(" ") || undefined;
-          return jsonText({
-            name: fullName,
-            description: tool.description ?? "",
-            inputSchema: tool.inputSchema,
-            server: serverName,
-            profile: profName,
-            ...(usage ? { usage } : {}),
-          });
+          return decorate(
+            jsonText({
+              name: fullName,
+              description: tool.description ?? "",
+              inputSchema: tool.inputSchema,
+              server: serverName,
+              profile: profName,
+              ...(usage ? { usage } : {}),
+            }),
+          );
         }
 
         case "call_tool": {
@@ -298,7 +427,7 @@ export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: Gate
           const sup = getSupervisor(serverName);
           const toolArgs = (args.arguments ?? {}) as Record<string, unknown>;
           if (typeof toolArgs !== "object" || toolArgs === null || Array.isArray(toolArgs)) {
-            return errorText(`"arguments" must be an object`);
+            return decorate(errorText(`"arguments" must be an object`));
           }
 
           const { profile } = sup.getActiveProfile();
@@ -306,17 +435,21 @@ export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: Gate
           if (cached) {
             const tool = cached.find((t) => t.name === toolName);
             if (!tool) {
-              return errorText(
-                `Tool "${fullName}" not found in catalog for active profile "${sup.getActiveProfile().name}".`,
+              return decorate(
+                errorText(
+                  `Tool "${fullName}" not found in catalog for active profile "${sup.getActiveProfile().name}".`,
+                ),
               );
             }
             const errors = validateToolArguments(tool.inputSchema, toolArgs);
             if (errors.length > 0) {
-              return errorText(`Invalid arguments for "${fullName}": ${errors.join("; ")}`);
+              return decorate(
+                errorText(`Invalid arguments for "${fullName}": ${errors.join("; ")}`),
+              );
             }
           }
 
-          return await sup.callTool(toolName, toolArgs, extra.signal);
+          return decorate(await sup.callTool(toolName, toolArgs, extra.signal));
         }
 
         case "use_profile": {
@@ -324,18 +457,18 @@ export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: Gate
           const profileName = typeof args.profile === "string" ? args.profile : "";
           const sup = getSupervisor(serverName);
           const result = await sup.switchProfile(profileName, { fromAgent: true });
-          return jsonText(result);
+          return decorate(jsonText(result));
         }
 
         case "status": {
-          return jsonText(status());
+          return decorate(jsonText(status()));
         }
 
         default:
-          return errorText(`Unknown gateway tool "${name}"`);
+          return decorate(errorText(`Unknown gateway tool "${name}"`));
       }
     } catch (err) {
-      return errorText(err instanceof Error ? err.message : String(err));
+      return decorate(errorText(err instanceof Error ? err.message : String(err)));
     }
   });
 
@@ -364,31 +497,35 @@ export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: Gate
     }
     return {
       ...(configPath ? { configPath } : {}),
+      configLoadedAt: loadedAt,
       ...(fileErrors.length > 0 ? { errors: fileErrors.map(formatSetupError) } : {}),
       servers,
     };
   }
 
   async function switchProfile(serverName: string, profileName: string) {
+    await checkConfigReload();
     const sup = getSupervisor(serverName);
     return sup.switchProfile(profileName, { fromAgent: false });
   }
 
-  /** Index any uncached server/profile in the background without blocking startup. */
-  function startBackgroundIndexing(): void {
+  function indexProfiles(targetConfig: Config): void {
     const targets: {
       key: string;
       serverName: string;
       profileName: string;
       profile: Config["servers"][string]["profiles"][string];
     }[] = [];
-    for (const [serverName, srvConfig] of Object.entries(config.servers)) {
+    for (const [serverName, srvConfig] of Object.entries(targetConfig.servers)) {
       for (const [profileName, profile] of Object.entries(srvConfig.profiles)) {
         const key = `${serverName}:${profileName}`;
+        if (indexing.has(key)) continue;
         indexing.add(key);
         targets.push({ key, serverName, profileName, profile });
       }
     }
+
+    if (targets.length === 0) return;
 
     void (async () => {
       for (const { key, profileName, profile } of targets) {
@@ -411,11 +548,18 @@ export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: Gate
     })();
   }
 
+  /** Index any uncached server/profile in the background without blocking startup. */
+  function startBackgroundIndexing(): void {
+    indexProfiles(config);
+  }
+
   return {
     server,
     instructions,
     connect: (transport: Transport) => server.connect(transport),
     startBackgroundIndexing,
+    checkConfigReload,
+    getReloadCount: () => reloadCount,
     status,
     switchProfile,
     close: async () => {

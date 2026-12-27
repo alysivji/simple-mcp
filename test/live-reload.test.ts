@@ -1,0 +1,344 @@
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import {
+  getDefaultEnvironment,
+  StdioClientTransport,
+} from "@modelcontextprotocol/sdk/client/stdio.js";
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { loadConfigLenient } from "../src/config/config.js";
+import { createGateway } from "../src/proxy/gateway.js";
+
+const run = promisify(execFile);
+const root = fileURLToPath(new URL("..", import.meta.url));
+const bin = join(root, "dist/cli/main.js");
+const profileFixture = join(root, "test/fixtures/profile-server.ts");
+
+let dir: string;
+let env: Record<string, string>;
+const clients: Client[] = [];
+
+async function connectGateway(configArg: string, extraEnv?: Record<string, string>) {
+  const client = new Client({ name: "test-agent", version: "1.0.0" });
+  await client.connect(
+    new StdioClientTransport({
+      command: process.execPath,
+      args: [bin, "serve", "--config", configArg],
+      env: { ...env, ...extraEnv },
+      stderr: "ignore",
+    }),
+  );
+  clients.push(client);
+  return client;
+}
+
+async function callGateway(client: Client, name: string, args: Record<string, unknown> = {}) {
+  const res = (await client.callTool({ name, arguments: args })) as {
+    isError?: boolean;
+    content: { type: string; text: string }[];
+  };
+  return {
+    isError: Boolean(res.isError),
+    blocks: res.content.map((c) => c.text),
+    text: res.content.map((c) => c.text).join("\n"),
+  };
+}
+
+function profileBlock(server: string, profile: string, label: string, extraArgs: string[] = []) {
+  const args = [profileFixture, label, ...extraArgs].map((a) => JSON.stringify(a)).join(", ");
+  return `[servers.${server}.profiles.${profile}]\ncommand = ${JSON.stringify(process.execPath)}\nargs = [${args}]\n`;
+}
+
+beforeAll(() => run("npm", ["run", "build"], { cwd: root }), 60_000);
+
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), "smcp-reload-"));
+  env = {
+    ...getDefaultEnvironment(),
+    SIMPLE_MCP_RUNTIME_DIR: join(dir, "run"),
+    SIMPLE_MCP_CACHE_DIR: join(dir, "cache"),
+  };
+});
+
+afterEach(async () => {
+  while (clients.length > 0) {
+    const c = clients.pop();
+    await c?.close().catch(() => {});
+  }
+  await rm(dir, { recursive: true, force: true });
+});
+
+describe("live config reload", () => {
+  it("applies edited settings on the next call, keeps unrelated server PID, and reports reload + load time", async () => {
+    const cfgPath = join(dir, "config.toml");
+    await writeFile(
+      cfgPath,
+      [
+        "version = 1",
+        "",
+        "[servers.a]",
+        'default = "p1"',
+        profileBlock("a", "p1", "a-v1"),
+        "",
+        "[servers.b]",
+        'default = "p1"',
+        profileBlock("b", "p1", "b-v1"),
+      ].join("\n"),
+    );
+
+    const client = await connectGateway(cfgPath);
+
+    const st1 = JSON.parse((await callGateway(client, "status")).blocks[0] ?? "{}") as {
+      configLoadedAt: string;
+    };
+    expect(typeof st1.configLoadedAt).toBe("string");
+
+    const a1 = (await callGateway(client, "call_tool", { name: "a.whoami" })).blocks[0];
+    const a1Pid = (await callGateway(client, "call_tool", { name: "a.pid" })).blocks[0];
+    const b1 = (await callGateway(client, "call_tool", { name: "b.whoami" })).blocks[0];
+    const b1Pid = (await callGateway(client, "call_tool", { name: "b.pid" })).blocks[0];
+    expect(a1).toBe("a-v1");
+    expect(b1).toBe("b-v1");
+
+    // Edit server a's launch settings; leave server b unchanged.
+    await writeFile(
+      cfgPath,
+      [
+        "version = 1",
+        "",
+        "[servers.a]",
+        'default = "p1"',
+        profileBlock("a", "p1", "a-v2"),
+        "",
+        "[servers.b]",
+        'default = "p1"',
+        profileBlock("b", "p1", "b-v1"),
+      ].join("\n"),
+    );
+
+    const a2Res = await callGateway(client, "call_tool", { name: "a.whoami" });
+    expect(a2Res.isError).toBe(false);
+    expect(a2Res.blocks[0]).toContain("Reloaded config");
+    expect(a2Res.blocks[1]).toBe("a-v2");
+    const a2Pid = (await callGateway(client, "call_tool", { name: "a.pid" })).blocks[0];
+    expect(a2Pid).not.toBe(a1Pid);
+
+    // Unrelated server b kept the exact same process ID.
+    const b2Res = await callGateway(client, "call_tool", { name: "b.pid" });
+    expect(b2Res.blocks).toHaveLength(1);
+    expect(b2Res.blocks[0]).toBe(b1Pid);
+
+    const st2 = JSON.parse((await callGateway(client, "status")).blocks[0] ?? "{}") as {
+      configLoadedAt: string;
+    };
+    expect(st2.configLoadedAt >= st1.configLoadedAt).toBe(true);
+  }, 20_000);
+
+  it("lets a call in progress finish on the old process before the next call uses new settings", async () => {
+    const cfgPath = join(dir, "config.toml");
+    await writeFile(
+      cfgPath,
+      ["version = 1", "", "[servers.a]", 'default = "p1"', profileBlock("a", "p1", "slow-v1")].join(
+        "\n",
+      ),
+    );
+
+    const client = await connectGateway(cfgPath);
+
+    // Warm up server a.
+    const warm = (await callGateway(client, "call_tool", { name: "a.whoami" })).blocks[0];
+    expect(warm).toBe("slow-v1");
+
+    // Start an in-flight slow call on slow-v1.
+    const inFlight = callGateway(client, "call_tool", {
+      name: "a.slow",
+      arguments: { ms: 400 },
+    });
+
+    // Give the slow call a moment to enter the upstream, then edit config and trigger reload.
+    await new Promise((r) => setTimeout(r, 80));
+    await writeFile(
+      cfgPath,
+      ["version = 1", "", "[servers.a]", 'default = "p1"', profileBlock("a", "p1", "slow-v2")].join(
+        "\n",
+      ),
+    );
+
+    const nextCall = callGateway(client, "call_tool", { name: "a.whoami" });
+
+    const [slowRes, nextRes] = await Promise.all([inFlight, nextCall]);
+    expect(slowRes.isError).toBe(false);
+    expect(slowRes.text).toContain("slow-v1");
+
+    expect(nextRes.isError).toBe(false);
+    expect(nextRes.text).toContain("Reloaded config");
+    expect(nextRes.text).toContain("slow-v2");
+  }, 20_000);
+
+  it("falls back to the default profile when the active profile is removed and says so", async () => {
+    const cfgPath = join(dir, "config.toml");
+    await writeFile(
+      cfgPath,
+      [
+        "version = 1",
+        "",
+        "[servers.a]",
+        'default = "p1"',
+        profileBlock("a", "p1", "one"),
+        profileBlock("a", "p2", "two"),
+      ].join("\n"),
+    );
+
+    const client = await connectGateway(cfgPath);
+    await callGateway(client, "use_profile", { server: "a", profile: "p2" });
+    const before = (await callGateway(client, "call_tool", { name: "a.whoami" })).blocks[0];
+    expect(before).toBe("two");
+
+    // Remove p2 from config.
+    await writeFile(
+      cfgPath,
+      ["version = 1", "", "[servers.a]", 'default = "p1"', profileBlock("a", "p1", "one")].join(
+        "\n",
+      ),
+    );
+
+    const afterRes = await callGateway(client, "call_tool", { name: "a.whoami" });
+    expect(afterRes.isError).toBe(false);
+    expect(afterRes.blocks[0]).toContain("Reloaded config");
+    expect(afterRes.blocks[0]).toContain("p2 -> p1");
+    expect(afterRes.blocks[1]).toBe("one");
+  }, 20_000);
+
+  it("returns an error when new settings are bad instead of falling back to the old ones", async () => {
+    const cfgPath = join(dir, "config.toml");
+    await writeFile(
+      cfgPath,
+      ["version = 1", "", "[servers.a]", 'default = "p1"', profileBlock("a", "p1", "good")].join(
+        "\n",
+      ),
+    );
+
+    const client = await connectGateway(cfgPath);
+    const ok = await callGateway(client, "call_tool", { name: "a.whoami" });
+    expect(ok.isError).toBe(false);
+    expect(ok.text).toContain("good");
+
+    // Edit server a to use a command that does not exist.
+    await writeFile(
+      cfgPath,
+      [
+        "version = 1",
+        "",
+        "[servers.a]",
+        'default = "p1"',
+        "[servers.a.profiles.p1]",
+        'command = "no-such-cmd-reload-xyz"',
+        "args = []",
+      ].join("\n"),
+    );
+
+    const bad = await callGateway(client, "call_tool", { name: "a.whoami" });
+    expect(bad.isError).toBe(true);
+    expect(bad.text).toContain("SIMPLE-MCP SETUP ERROR");
+    expect(bad.text).toContain("no-such-cmd-reload-xyz");
+  }, 20_000);
+
+  it("keeps running servers going when file becomes unparseable, prefixes every response with the error, and recovers when fixed", async () => {
+    const cfgPath = join(dir, "config.toml");
+    await writeFile(
+      cfgPath,
+      ["version = 1", "", "[servers.a]", 'default = "p1"', profileBlock("a", "p1", "v1")].join(
+        "\n",
+      ),
+    );
+
+    const client = await connectGateway(cfgPath);
+    const first = (await callGateway(client, "call_tool", { name: "a.whoami" })).blocks[0];
+    const firstPid = (await callGateway(client, "call_tool", { name: "a.pid" })).blocks[0];
+    expect(first).toBe("v1");
+
+    // Break the file with a TOML syntax error.
+    await writeFile(cfgPath, "version = 1\n[servers.a\n");
+
+    // Running server keeps working, and response starts with the setup error.
+    const duringBroken = await callGateway(client, "call_tool", { name: "a.pid" });
+    expect(duringBroken.isError).toBe(false);
+    expect(duringBroken.blocks[0]).toContain("SIMPLE-MCP SETUP ERROR");
+    expect(duringBroken.blocks[0]).toContain("TOML syntax error");
+    expect(duringBroken.blocks[1]).toBe(firstPid);
+
+    // Fix the file with updated settings.
+    await writeFile(
+      cfgPath,
+      ["version = 1", "", "[servers.a]", 'default = "p1"', profileBlock("a", "p1", "v2")].join(
+        "\n",
+      ),
+    );
+
+    const recovered = await callGateway(client, "call_tool", { name: "a.whoami" });
+    expect(recovered.isError).toBe(false);
+    expect(recovered.blocks[0]).toContain("Reloaded config");
+    expect(recovered.text).not.toContain("SIMPLE-MCP SETUP ERROR");
+    expect(recovered.blocks[1]).toBe("v2");
+  }, 20_000);
+
+  it("recovers when a missing config file is created mid-session", async () => {
+    const repoDir = join(dir, "repo");
+    const cfgPath = join(repoDir, ".simple-mcp", "config.toml");
+    await mkdir(repoDir, { recursive: true });
+
+    const client = await connectGateway(repoDir);
+    const missing = await callGateway(client, "call_tool", { name: "a.whoami" });
+    expect(missing.isError).toBe(true);
+    expect(missing.text).toContain("SIMPLE-MCP SETUP ERROR");
+
+    // Create the config file mid-session.
+    await mkdir(join(repoDir, ".simple-mcp"), { recursive: true });
+    await writeFile(
+      cfgPath,
+      ["version = 1", "", "[servers.a]", 'default = "p1"', profileBlock("a", "p1", "created")].join(
+        "\n",
+      ),
+    );
+
+    const created = await callGateway(client, "call_tool", { name: "a.whoami" });
+    expect(created.isError).toBe(false);
+    expect(created.blocks[0]).toContain("Reloaded config");
+    expect(created.text).toContain("created");
+  }, 20_000);
+
+  it("coalesces simultaneous calls into a single reload", async () => {
+    const cfgPath = join(dir, "config.toml");
+    await writeFile(
+      cfgPath,
+      ["version = 1", "", "[servers.a]", 'default = "p1"', profileBlock("a", "p1", "v1")].join(
+        "\n",
+      ),
+    );
+
+    const loaded = await loadConfigLenient(cfgPath);
+    const gw = createGateway(loaded);
+    try {
+      await writeFile(
+        cfgPath,
+        ["version = 1", "", "[servers.a]", 'default = "p1"', profileBlock("a", "p1", "v2")].join(
+          "\n",
+        ),
+      );
+
+      const results = await Promise.all([
+        gw.checkConfigReload(),
+        gw.checkConfigReload(),
+        gw.checkConfigReload(),
+      ]);
+      expect(gw.getReloadCount()).toBe(1);
+      expect(results[0]?.reloaded).toBe(true);
+    } finally {
+      await gw.close();
+    }
+  });
+});
