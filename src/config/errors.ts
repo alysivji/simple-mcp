@@ -210,3 +210,36 @@ export function findTomlLine(
 
   return startIdx > 0 ? startIdx + 1 : undefined;
 }
+
+/**
+ * Format a JSON or TOML parse error safely without including raw source snippets
+ * that could leak secrets. Includes line and column numbers when available.
+ */
+export function formatSafeParseError(format: "JSON" | "TOML", err: unknown): string {
+  let line: number | undefined;
+  let column: number | undefined;
+
+  if (typeof err === "object" && err !== null) {
+    const rec = err as Record<string, unknown>;
+    if (typeof rec.line === "number" && Number.isFinite(rec.line)) {
+      line = rec.line;
+    }
+    if (typeof rec.column === "number" && Number.isFinite(rec.column)) {
+      column = rec.column;
+    }
+  }
+
+  if (line === undefined && err instanceof Error) {
+    const match = /\bline\s+(\d+)(?:[,\s]+column\s+(\d+))?/i.exec(err.message);
+    if (match?.[1]) {
+      line = Number(match[1]);
+      if (match[2]) column = Number(match[2]);
+    }
+  }
+
+  if (line !== undefined) {
+    const loc = column !== undefined ? `line ${line}, column ${column}` : `line ${line}`;
+    return `not valid ${format} (${loc})`;
+  }
+  return `not valid ${format}`;
+}

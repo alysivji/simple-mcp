@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { version } from "../version.js";
 import { ConfigSchema, globalConfigPath } from "./config.js";
+import { formatSafeParseError } from "./errors.js";
 import { STARTER_CONFIG } from "./init.js";
 import {
   buildServeEntry,
@@ -41,6 +42,8 @@ export interface DiscoveredServer {
   env: Record<string, string>;
   /** Codex `env_vars` pass-through names on an imported server, if any. */
   envVars: string[];
+  /** Startup timeout in milliseconds (converted from `startup_timeout_sec`). */
+  startTimeout?: number;
   unsupportedReason?: string;
 }
 
@@ -209,6 +212,14 @@ function parseServerEntry(
       };
     }
     args.push(...raw.args);
+    if (args.some((a) => hasUnsafeInlineSecretAssignment(a))) {
+      return {
+        ...base,
+        transport: "unsupported",
+        unsupportedReason:
+          "args contain an inline secret assignment inside a longer string that cannot be safely redacted",
+      };
+    }
   }
 
   const env: Record<string, string> = {};
@@ -235,11 +246,107 @@ function parseServerEntry(
     }
   }
 
+  if (raw.enabled !== undefined) {
+    if (typeof raw.enabled !== "boolean") {
+      return {
+        ...base,
+        transport: "unsupported",
+        unsupportedReason: 'malformed "enabled" setting (expected boolean)',
+      };
+    }
+    if (raw.enabled === false) {
+      return {
+        ...base,
+        transport: "unsupported",
+        unsupportedReason: "server is disabled (enabled = false)",
+      };
+    }
+  }
+
+  if (raw.disabled !== undefined) {
+    if (typeof raw.disabled !== "boolean") {
+      return {
+        ...base,
+        transport: "unsupported",
+        unsupportedReason: 'malformed "disabled" setting (expected boolean)',
+      };
+    }
+    if (raw.disabled === true) {
+      return {
+        ...base,
+        transport: "unsupported",
+        unsupportedReason: "server is disabled (disabled = true)",
+      };
+    }
+  }
+
+  for (const limitKey of ["disabled_tools", "enabled_tools"] as const) {
+    if (raw[limitKey] !== undefined) {
+      if (
+        !Array.isArray(raw[limitKey]) ||
+        !(raw[limitKey] as unknown[]).every((v) => typeof v === "string")
+      ) {
+        return {
+          ...base,
+          transport: "unsupported",
+          unsupportedReason: `malformed "${limitKey}" setting (expected array of strings)`,
+        };
+      }
+      if ((raw[limitKey] as string[]).length > 0) {
+        return {
+          ...base,
+          transport: "unsupported",
+          unsupportedReason: `uses tool limits ("${limitKey}"), which simple-mcp cannot represent`,
+        };
+      }
+    }
+  }
+
+  let startTimeout: number | undefined;
+  if (raw.startup_timeout_sec !== undefined) {
+    if (
+      typeof raw.startup_timeout_sec !== "number" ||
+      !Number.isFinite(raw.startup_timeout_sec) ||
+      raw.startup_timeout_sec <= 0
+    ) {
+      return {
+        ...base,
+        transport: "unsupported",
+        unsupportedReason: 'malformed "startup_timeout_sec" setting (expected positive number)',
+      };
+    }
+    startTimeout = Math.round(raw.startup_timeout_sec * 1000);
+  }
+
+  if (raw.tool_timeout_sec !== undefined) {
+    if (
+      typeof raw.tool_timeout_sec !== "number" ||
+      !Number.isFinite(raw.tool_timeout_sec) ||
+      raw.tool_timeout_sec <= 0
+    ) {
+      return {
+        ...base,
+        transport: "unsupported",
+        unsupportedReason: 'malformed "tool_timeout_sec" setting (expected positive number)',
+      };
+    }
+    return {
+      ...base,
+      transport: "unsupported",
+      unsupportedReason: 'uses "tool_timeout_sec", which simple-mcp cannot represent',
+    };
+  }
+
   const envVars: string[] = [];
   if (raw.env_vars !== undefined) {
-    if (Array.isArray(raw.env_vars) && raw.env_vars.every((v) => typeof v === "string")) {
-      envVars.push(...raw.env_vars);
+    if (!Array.isArray(raw.env_vars) || !raw.env_vars.every((v) => typeof v === "string")) {
+      return {
+        ...base,
+        transport: "unsupported",
+        unsupportedReason: 'malformed "env_vars" setting (expected array of strings)',
+      };
     }
+    envVars.push(...raw.env_vars);
   }
 
   return {
@@ -249,6 +356,7 @@ function parseServerEntry(
     args,
     env,
     envVars,
+    ...(startTimeout !== undefined ? { startTimeout } : {}),
   };
 }
 
@@ -265,8 +373,7 @@ function discoverJsonAgentServers(
   try {
     raw = JSON.parse(content);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return { servers: [], hasSimpleMcp: false, parseError: `invalid JSON (${msg})` };
+    return { servers: [], hasSimpleMcp: false, parseError: formatSafeParseError("JSON", err) };
   }
   if (!isRecord(raw)) {
     return {
@@ -332,8 +439,7 @@ function discoverCodexAgentServers(
   try {
     parsed = parseToml(content) as Record<string, unknown>;
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return { servers: [], hasSimpleMcp: false, parseError: `invalid TOML (${msg})` };
+    return { servers: [], hasSimpleMcp: false, parseError: formatSafeParseError("TOML", err) };
   }
 
   const servers: DiscoveredServer[] = [];
@@ -421,6 +527,7 @@ export interface ConvertedServer {
   command: string;
   args: string[];
   env: Record<string, string>;
+  startTimeout?: number;
   /** Env var names newly created by redacting secret values (user must set these). */
   createdEnvVars: string[];
   /** All `${VAR}` names referenced by this server (created or pre-existing). */
@@ -471,6 +578,24 @@ const KNOWN_SECRET_PREFIX_RE =
   /^(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|gho_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|glpat-[A-Za-z0-9_-]{10,}|npm_[A-Za-z0-9]{10,}|Bearer\s+\S+|Basic\s+\S+)/;
 
 const URL_CREDENTIALS_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i;
+const ENV_ASSIGNMENT_ARG_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/;
+const ENV_FLAG_ASSIGNMENT_RE = /^(--env|-e)=([A-Za-z_][A-Za-z0-9_]*)=(.+)$/;
+const INLINE_ASSIGNMENT_RE = /(?:^|[\s;|&])([A-Za-z_][A-Za-z0-9_]*)=([^\s;|&]+)/g;
+
+function hasUnsafeInlineSecretAssignment(arg: string): boolean {
+  if (!/\s/.test(arg)) return false;
+  INLINE_ASSIGNMENT_RE.lastIndex = 0;
+  let match: RegExpExecArray | null = INLINE_ASSIGNMENT_RE.exec(arg);
+  while (match !== null) {
+    const key = match[1] ?? "";
+    const val = match[2] ?? "";
+    if (extractTemplateVarNames(val).length === 0 && !isHarmlessEnvValue(key, val)) {
+      return true;
+    }
+    match = INLINE_ASSIGNMENT_RE.exec(arg);
+  }
+  return false;
+}
 const URL_SECRET_QUERY_RE = /[?&](?:api[-_]?key|token|access_token|secret|key|auth)=[^&\s]+/i;
 
 function toEnvVarName(raw: string): string {
@@ -491,15 +616,6 @@ function looksLikeSecretArgValue(value: string): boolean {
   if (TEMPLATE_ONLY_RE.test(value)) return false;
   if (KNOWN_SECRET_PREFIX_RE.test(value)) return true;
   if (URL_CREDENTIALS_RE.test(value) || URL_SECRET_QUERY_RE.test(value)) return true;
-  // Long opaque token without path separators or whitespace
-  if (
-    value.length >= 24 &&
-    /^[A-Za-z0-9+/=_-]+$/.test(value) &&
-    /[A-Za-z]/.test(value) &&
-    /[0-9]/.test(value)
-  ) {
-    return true;
-  }
   return false;
 }
 
@@ -517,14 +633,25 @@ function allocateVarName(base: string, used: Set<string>): string {
   return name;
 }
 
+export interface ConvertOptions {
+  /** Env keys that must be prefixed with the server name to avoid clashing with another server or existing config. */
+  disambiguateEnvKeys?: ReadonlySet<string>;
+  /** Variable names already in use in the target config or other servers. */
+  reservedVarNames?: Set<string>;
+}
+
 /**
  * Convert a discovered stdio server into simple-mcp profile fields,
  * replacing possibly secret values in args and env with `${VAR}`.
  */
-export function convertDiscoveredServer(server: DiscoveredServer): ConvertedServer {
+export function convertDiscoveredServer(
+  server: DiscoveredServer,
+  options: ConvertOptions = {},
+): ConvertedServer {
   const created = new Set<string>();
   const referenced = new Set<string>();
-  const usedArgVars = new Set<string>();
+  const usedVars = options.reservedVarNames ?? new Set<string>();
+  const disambiguateEnvKeys = options.disambiguateEnvKeys ?? new Set<string>();
   const serverPrefix = toEnvVarName(server.name);
 
   // Convert args
@@ -540,6 +667,51 @@ export function convertDiscoveredServer(server: DiscoveredServer): ConvertedServ
       continue;
     }
 
+    // Handle --env=NAME=value or -e=NAME=value
+    const envFlagMatch = ENV_FLAG_ASSIGNMENT_RE.exec(arg);
+    if (envFlagMatch) {
+      const flag = envFlagMatch[1] ?? "--env";
+      const key = envFlagMatch[2] ?? "";
+      const val = envFlagMatch[3] ?? "";
+      if (isHarmlessEnvValue(key, val)) {
+        convertedArgs.push(arg);
+      } else {
+        const baseName = toEnvVarName(key);
+        const preferred =
+          disambiguateEnvKeys.has(baseName) || usedVars.has(baseName)
+            ? `${serverPrefix}_${baseName}`
+            : baseName;
+        const varName = allocateVarName(preferred, usedVars);
+        created.add(varName);
+        referenced.add(varName);
+        convertedArgs.push(`${flag}=${key}=\${${varName}}`);
+      }
+      continue;
+    }
+
+    // Handle standalone NAME=value arg (e.g. after `-e` in `docker run -e API_TOKEN=secret img`)
+    if (!arg.startsWith("-") && !/\s/.test(arg)) {
+      const assignMatch = ENV_ASSIGNMENT_ARG_RE.exec(arg);
+      if (assignMatch) {
+        const key = assignMatch[1] ?? "";
+        const val = assignMatch[2] ?? "";
+        if (isHarmlessEnvValue(key, val)) {
+          convertedArgs.push(arg);
+        } else {
+          const baseName = toEnvVarName(key);
+          const preferred =
+            disambiguateEnvKeys.has(baseName) || usedVars.has(baseName)
+              ? `${serverPrefix}_${baseName}`
+              : baseName;
+          const varName = allocateVarName(preferred, usedVars);
+          created.add(varName);
+          referenced.add(varName);
+          convertedArgs.push(`${key}=\${${varName}}`);
+        }
+        continue;
+      }
+    }
+
     // Handle --flag=value
     const eqIdx = arg.indexOf("=");
     if (eqIdx > 0 && arg.startsWith("-")) {
@@ -547,7 +719,7 @@ export function convertDiscoveredServer(server: DiscoveredServer): ConvertedServ
       const val = arg.slice(eqIdx + 1);
       if (SECRET_FLAG_RE.test(flag) || looksLikeSecretArgValue(val)) {
         const flagPart = toEnvVarName(flag.replace(/^-+/, ""));
-        const varName = allocateVarName(`${serverPrefix}_${flagPart}`, usedArgVars);
+        const varName = allocateVarName(`${serverPrefix}_${flagPart}`, usedVars);
         created.add(varName);
         referenced.add(varName);
         convertedArgs.push(`${flag}=\${${varName}}`);
@@ -566,7 +738,7 @@ export function convertDiscoveredServer(server: DiscoveredServer): ConvertedServ
         continue;
       }
       const flagPart = toEnvVarName(arg.replace(/^-+/, ""));
-      const varName = allocateVarName(`${serverPrefix}_${flagPart}`, usedArgVars);
+      const varName = allocateVarName(`${serverPrefix}_${flagPart}`, usedVars);
       created.add(varName);
       referenced.add(varName);
       convertedArgs.push(arg, `\${${varName}}`);
@@ -576,7 +748,7 @@ export function convertDiscoveredServer(server: DiscoveredServer): ConvertedServ
 
     // Handle standalone secret-looking arg
     if (looksLikeSecretArgValue(arg)) {
-      const varName = allocateVarName(`${serverPrefix}_SECRET`, usedArgVars);
+      const varName = allocateVarName(`${serverPrefix}_SECRET`, usedVars);
       created.add(varName);
       referenced.add(varName);
       convertedArgs.push(`\${${varName}}`);
@@ -599,7 +771,12 @@ export function convertDiscoveredServer(server: DiscoveredServer): ConvertedServ
       convertedEnv[k] = v;
       continue;
     }
-    const varName = toEnvVarName(k);
+    const baseName = toEnvVarName(k);
+    const preferred =
+      disambiguateEnvKeys.has(baseName) || usedVars.has(baseName)
+        ? `${serverPrefix}_${baseName}`
+        : baseName;
+    const varName = allocateVarName(preferred, usedVars);
     created.add(varName);
     referenced.add(varName);
     convertedEnv[k] = `\${${varName}}`;
@@ -618,13 +795,39 @@ export function convertDiscoveredServer(server: DiscoveredServer): ConvertedServ
     command: server.command ?? "",
     args: convertedArgs,
     env: convertedEnv,
+    ...(server.startTimeout !== undefined ? { startTimeout: server.startTimeout } : {}),
     createdEnvVars: [...created].sort(),
     referencedEnvVars: [...referenced].sort(),
   };
 }
 
+function sameRawDiscoveredServer(a: DiscoveredServer, b: DiscoveredServer): boolean {
+  if (a.command !== b.command) return false;
+  if (a.startTimeout !== b.startTimeout) return false;
+  if (a.args.length !== b.args.length) return false;
+  for (let i = 0; i < a.args.length; i++) {
+    if (a.args[i] !== b.args[i]) return false;
+  }
+  const aKeys = Object.keys(a.env).sort();
+  const bKeys = Object.keys(b.env).sort();
+  if (aKeys.length !== bKeys.length) return false;
+  for (let i = 0; i < aKeys.length; i++) {
+    const k = aKeys[i];
+    if (k !== bKeys[i]) return false;
+    if (k && a.env[k] !== b.env[k]) return false;
+  }
+  const aVars = [...a.envVars].sort();
+  const bVars = [...b.envVars].sort();
+  if (aVars.length !== bVars.length) return false;
+  for (let i = 0; i < aVars.length; i++) {
+    if (aVars[i] !== bVars[i]) return false;
+  }
+  return true;
+}
+
 function sameConvertedServer(a: ConvertedServer, b: ConvertedServer): boolean {
   if (a.command !== b.command) return false;
+  if (a.startTimeout !== b.startTimeout) return false;
   if (a.args.length !== b.args.length) return false;
   for (let i = 0; i < a.args.length; i++) {
     if (a.args[i] !== b.args[i]) return false;
@@ -649,6 +852,7 @@ function renderConvertedServerBlock(server: ConvertedServer): string {
   const lines: string[] = [
     `[servers.${serverKey}]`,
     'default = "default"',
+    ...(server.startTimeout !== undefined ? [`startTimeout = ${server.startTimeout}`] : []),
     "",
     `[servers.${serverKey}.profiles.default]`,
     `command = ${JSON.stringify(server.command)}`,
@@ -691,6 +895,7 @@ function readExistingProfile(
       if (typeof v === "string") env[k] = v;
     }
   }
+  const startTimeout = typeof entry.startTimeout === "number" ? entry.startTimeout : undefined;
   return {
     exists: true,
     converted: {
@@ -698,6 +903,7 @@ function readExistingProfile(
       command: profile.command,
       args,
       env,
+      ...(startTimeout !== undefined ? { startTimeout } : {}),
       createdEnvVars: [],
       referencedEnvVars: [],
     },
@@ -727,7 +933,7 @@ export async function planServerConversions(options: {
       targetPath: string;
       scope: "global" | "repo";
       directory?: string;
-      items: Array<{ source: DiscoveredServer; converted: ConvertedServer }>;
+      sources: DiscoveredServer[];
     }
   >();
 
@@ -777,89 +983,157 @@ export async function planServerConversions(options: {
       }
     }
 
-    const converted = convertDiscoveredServer(server);
     const groupKey = `${targetPath}\0${server.name}`;
     const existing = grouped.get(groupKey);
     if (existing) {
-      existing.items.push({ source: server, converted });
+      existing.sources.push(server);
     } else {
       grouped.set(groupKey, {
         name: server.name,
         targetPath,
         scope,
         ...(targetDir ? { directory: targetDir } : {}),
-        items: [{ source: server, converted }],
+        sources: [server],
       });
     }
   }
 
-  // Read existing target config files once
+  // Read existing target config files once and collect already-used ${VAR} names
   const existingContents = new Map<string, string | null>();
+  const reservedVarsByTarget = new Map<string, Set<string>>();
   for (const group of grouped.values()) {
     if (!existingContents.has(group.targetPath)) {
-      existingContents.set(group.targetPath, await readOptionalFile(group.targetPath));
+      const content = await readOptionalFile(group.targetPath);
+      existingContents.set(group.targetPath, content);
+      const used = new Set<string>();
+      if (content) {
+        const nonComment = content
+          .split("\n")
+          .filter((line) => !line.trimStart().startsWith("#"))
+          .join("\n");
+        for (const v of extractTemplateVarNames(nonComment)) used.add(v);
+      }
+      reservedVarsByTarget.set(group.targetPath, used);
     }
+  }
+
+  // Filter out conflicting groups BEFORE redaction by comparing original values
+  const nonConflictingGroups: Array<{
+    name: string;
+    targetPath: string;
+    scope: "global" | "repo";
+    directory?: string;
+    sources: DiscoveredServer[];
+  }> = [];
+
+  for (const group of grouped.values()) {
+    const first = group.sources[0];
+    if (!first) continue;
+
+    const allMatch = group.sources.every((src) => sameRawDiscoveredServer(first, src));
+    if (!allMatch) {
+      const agents = [...new Set(group.sources.map((s) => s.harness))].join(", ");
+      for (const src of group.sources) {
+        unimported.push({
+          name: src.name,
+          harness: src.harness,
+          scope: src.scope,
+          ...(src.directory ? { directory: src.directory } : {}),
+          reason: `conflicting definitions across agents (${agents})`,
+        });
+      }
+      continue;
+    }
+    nonConflictingGroups.push(group);
+  }
+
+  // Detect env keys used with different secret values across different servers in the same target file
+  const disambiguateByTarget = new Map<string, Set<string>>();
+  const envValueByTargetAndKey = new Map<string, Map<string, Set<string>>>();
+  for (const group of nonConflictingGroups) {
+    const first = group.sources[0];
+    if (!first) continue;
+    let keyMap = envValueByTargetAndKey.get(group.targetPath);
+    if (!keyMap) {
+      keyMap = new Map();
+      envValueByTargetAndKey.set(group.targetPath, keyMap);
+    }
+    for (const [k, v] of Object.entries(first.env)) {
+      if (extractTemplateVarNames(v).length > 0 || isHarmlessEnvValue(k, v)) continue;
+      const varKey = toEnvVarName(k);
+      let vals = keyMap.get(varKey);
+      if (!vals) {
+        vals = new Set();
+        keyMap.set(varKey, vals);
+      }
+      vals.add(v);
+    }
+  }
+  for (const [targetPath, keyMap] of envValueByTargetAndKey) {
+    const disambig = new Set<string>();
+    for (const [varKey, vals] of keyMap) {
+      if (vals.size > 1) disambig.add(varKey);
+    }
+    disambiguateByTarget.set(targetPath, disambig);
   }
 
   const imports: PlannedServerImport[] = [];
   const createdEnvVars = new Set<string>();
   const referencedEnvVars = new Set<string>();
 
-  for (const group of grouped.values()) {
-    const first = group.items[0];
+  for (const group of nonConflictingGroups) {
+    const first = group.sources[0];
     if (!first) continue;
 
-    // Check for conflicts across agents
-    const allMatch = group.items.every((item) =>
-      sameConvertedServer(first.converted, item.converted),
-    );
-    if (!allMatch) {
-      const agents = [...new Set(group.items.map((i) => i.source.harness))].join(", ");
-      for (const item of group.items) {
-        unimported.push({
-          name: item.source.name,
-          harness: item.source.harness,
-          scope: item.source.scope,
-          ...(item.source.directory ? { directory: item.source.directory } : {}),
-          reason: `conflicting definitions across agents (${agents})`,
-        });
-      }
-      continue;
-    }
-
-    // Check against existing simple-mcp config
     const before = existingContents.get(group.targetPath) ?? null;
+    const reservedVars = reservedVarsByTarget.get(group.targetPath) ?? new Set<string>();
+    const disambiguateEnvKeys = disambiguateByTarget.get(group.targetPath) ?? new Set<string>();
+
+    // Check against existing simple-mcp config first (using a fresh copy of reservedVars if checking match)
     let alreadyInConfig = false;
+    let converted: ConvertedServer;
     if (before !== null && before.trim() !== "") {
       const existing = readExistingProfile(before, group.name);
       if (existing.exists) {
-        if (existing.converted && sameConvertedServer(existing.converted, first.converted)) {
+        const probe = convertDiscoveredServer(first, { disambiguateEnvKeys });
+        if (existing.converted && sameConvertedServer(existing.converted, probe)) {
           alreadyInConfig = true;
+          converted = probe;
         } else {
-          for (const item of group.items) {
+          for (const src of group.sources) {
             unimported.push({
-              name: item.source.name,
-              harness: item.source.harness,
-              scope: item.source.scope,
-              ...(item.source.directory ? { directory: item.source.directory } : {}),
+              name: src.name,
+              harness: src.harness,
+              scope: src.scope,
+              ...(src.directory ? { directory: src.directory } : {}),
               reason: `already exists in ${group.targetPath} with different settings`,
             });
           }
           continue;
         }
+      } else {
+        converted = convertDiscoveredServer(first, {
+          disambiguateEnvKeys,
+          reservedVarNames: reservedVars,
+        });
       }
+    } else {
+      converted = convertDiscoveredServer(first, {
+        disambiguateEnvKeys,
+        reservedVarNames: reservedVars,
+      });
     }
 
-    for (const v of first.converted.createdEnvVars) createdEnvVars.add(v);
-    for (const v of first.converted.referencedEnvVars) referencedEnvVars.add(v);
+    for (const v of converted.createdEnvVars) createdEnvVars.add(v);
+    for (const v of converted.referencedEnvVars) referencedEnvVars.add(v);
 
     imports.push({
       name: group.name,
       targetPath: group.targetPath,
       scope: group.scope,
       ...(group.directory ? { directory: group.directory } : {}),
-      converted: first.converted,
-      sources: group.items.map((i) => i.source),
+      converted,
+      sources: group.sources,
       alreadyInConfig,
     });
   }
@@ -963,27 +1237,56 @@ export function removeCodexServerTable(before: string, serverName: string): stri
   const lines = before.split("\n");
   const kept: string[] = [];
   let skipping = false;
+  let skippedBlock: string[] = [];
+
+  const flushTrailingForNextTable = () => {
+    // Walk backwards over comments directly above the next table, plus blank lines before them
+    let cut = skippedBlock.length;
+    while (cut > 0 && (skippedBlock[cut - 1] ?? "").trimStart().startsWith("#")) {
+      cut--;
+    }
+    const trailingComments = skippedBlock.slice(cut);
+    let blankStart = cut;
+    while (blankStart > 0 && (skippedBlock[blankStart - 1] ?? "").trim() === "") {
+      blankStart--;
+    }
+    const hadBlankBeforeNext = blankStart < cut;
+
+    if (kept.length > 0 && (hadBlankBeforeNext || trailingComments.length > 0)) {
+      if ((kept[kept.length - 1] ?? "").trim() !== "") {
+        kept.push("");
+      }
+    }
+    kept.push(...trailingComments);
+    skippedBlock = [];
+  };
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? "";
     if (ANY_TOML_TABLE_RE.test(line)) {
       if (matchesCodexServerHeader(line, serverName)) {
-        skipping = true;
-        // Drop a single preceding blank line that separated this table from the previous one
-        if (kept.length > 0 && kept[kept.length - 1]?.trim() === "") {
+        if (skipping) {
+          skippedBlock = [];
+        } else if (kept.length > 0 && (kept[kept.length - 1] ?? "").trim() === "") {
           kept.pop();
         }
+        skipping = true;
         continue;
       }
-      skipping = false;
+      if (skipping) {
+        flushTrailingForNextTable();
+        skipping = false;
+      }
     }
-    if (!skipping) {
+    if (skipping) {
+      skippedBlock.push(line);
+    } else {
       kept.push(line);
     }
   }
 
   // Trim leading blank lines left behind if the first table was removed
-  while (kept.length > 0 && kept[0]?.trim() === "") {
+  while (kept.length > 0 && (kept[0] ?? "").trim() === "") {
     kept.shift();
   }
 

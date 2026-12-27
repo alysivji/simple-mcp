@@ -2,6 +2,8 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { planAddServer } from "../src/config/add.js";
+import { planInstall } from "../src/config/install.js";
 import {
   applySetupPlan,
   convertDiscoveredServer,
@@ -542,5 +544,435 @@ describe("setup backups, write order, and rollback", () => {
     const fileStat = await stat(result.backups[0]?.backupPath ?? "");
     expect(fileStat.mode & 0o777).toBe(0o600);
     expect(await readFile(result.backups[0]?.backupPath ?? "", "utf8")).toBe(originalClaude);
+  });
+});
+
+describe("setup regression fixes", () => {
+  const tempDirs: string[] = [];
+
+  async function makeTempHome(): Promise<string> {
+    const dir = await mkdtemp(join(tmpdir(), "simple-mcp-reg-"));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  afterEach(async () => {
+    for (const dir of tempDirs.splice(0)) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("1. reports conflict when same server has different secrets across agents, and disambiguates shared env names across servers and existing config", async () => {
+    const home = await makeTempHome();
+    const secretOne = "FAKE_SECRET_ONE_111";
+    const secretThree = "FAKE_SECRET_THREE_333";
+    const secretAlpha = "FAKE_ALPHA_KEY_AAA";
+    const secretBeta = "FAKE_BETA_KEY_BBB";
+    const secretGamma = "FAKE_GAMMA_KEY_CCC";
+
+    // Pre-existing global config already uses ${SHARED_TOKEN}
+    await mkdir(join(home, ".simple-mcp"), { recursive: true });
+    await writeFile(
+      join(home, ".simple-mcp", "config.toml"),
+      [
+        "version = 1",
+        "",
+        "[servers.existing]",
+        'default = "default"',
+        "",
+        "[servers.existing.profiles.default]",
+        'command = "existing-bin"',
+        "",
+        "[servers.existing.profiles.default.env]",
+        'SHARED_TOKEN = "${SHARED_TOKEN}"',
+        "",
+      ].join("\n"),
+    );
+
+    await writeFile(
+      join(home, ".claude.json"),
+      JSON.stringify(
+        {
+          mcpServers: {
+            svc: { type: "stdio", command: "svc-bin", env: { API_KEY: secretOne } },
+            alpha: { type: "stdio", command: "alpha-bin", env: { API_KEY: secretAlpha } },
+            beta: { type: "stdio", command: "beta-bin", env: { API_KEY: secretBeta } },
+            gamma: { type: "stdio", command: "gamma-bin", env: { SHARED_TOKEN: secretGamma } },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    await mkdir(join(home, ".codex"), { recursive: true });
+    await writeFile(
+      join(home, ".codex", "config.toml"),
+      [
+        "[mcp_servers.svc]",
+        'command = "svc-bin"',
+        "",
+        "[mcp_servers.svc.env]",
+        `API_KEY = "${secretThree}"`,
+        "",
+      ].join("\n"),
+    );
+
+    const plan = await planSetup({ homeDir: home, env: { PATH: "" }, pkgVersion: "0.1.0" });
+
+    // svc has different secret values across Claude Code and Codex -> conflict, both left untouched
+    expect(plan.imports.find((i) => i.name === "svc")).toBeUndefined();
+    const svcConflicts = plan.unimported.filter((u) => u.name === "svc");
+    expect(svcConflicts).toHaveLength(2);
+    expect(svcConflicts[0]?.reason).toMatch(/conflicting/i);
+
+    // alpha and beta each get distinct variables for API_KEY
+    const alpha = plan.imports.find((i) => i.name === "alpha");
+    const beta = plan.imports.find((i) => i.name === "beta");
+    expect(alpha?.converted.env.API_KEY).toBe("${ALPHA_API_KEY}");
+    expect(beta?.converted.env.API_KEY).toBe("${BETA_API_KEY}");
+
+    // gamma avoids clashing with existing ${SHARED_TOKEN} in global config
+    const gamma = plan.imports.find((i) => i.name === "gamma");
+    expect(gamma?.converted.env.SHARED_TOKEN).toBe("${GAMMA_SHARED_TOKEN}");
+
+    // No fake secret appears in any generated config, preview, or unimported reason
+    const allText = [
+      ...plan.configChanges.map((c) => c.after),
+      ...plan.agentChanges.map((c) => c.preview ?? ""),
+      ...plan.unimported.map((u) => u.reason),
+    ].join("\n");
+    for (const s of [secretOne, secretThree, secretAlpha, secretBeta, secretGamma]) {
+      expect(allText).not.toContain(s);
+    }
+  });
+
+  it("2. leaves disabled, tool-limited, tool_timeout_sec, and malformed servers untouched, and converts startup_timeout_sec to startTimeout ms", async () => {
+    const home = await makeTempHome();
+
+    await writeFile(
+      join(home, ".claude.json"),
+      JSON.stringify(
+        {
+          mcpServers: {
+            "disabled-claude": { type: "stdio", command: "x", disabled: true },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    await mkdir(join(home, ".codex"), { recursive: true });
+    await writeFile(
+      join(home, ".codex", "config.toml"),
+      [
+        "[mcp_servers.disabled-codex]",
+        'command = "x"',
+        "enabled = false",
+        "",
+        "[mcp_servers.limited]",
+        'command = "x"',
+        'disabled_tools = ["delete_all"]',
+        "",
+        "[mcp_servers.tool-timeout]",
+        'command = "x"',
+        "tool_timeout_sec = 30",
+        "",
+        "[mcp_servers.bad-env-vars]",
+        'command = "x"',
+        'env_vars = "NOT_AN_ARRAY"',
+        "",
+        "[mcp_servers.slow-start]",
+        'command = "x"',
+        "startup_timeout_sec = 15",
+        "",
+      ].join("\n"),
+    );
+
+    const plan = await planSetup({ homeDir: home, env: { PATH: "" }, pkgVersion: "0.1.0" });
+
+    expect(plan.imports.map((i) => i.name)).toEqual(["slow-start"]);
+    expect(plan.imports[0]?.converted.startTimeout).toBe(15000);
+    expect(plan.configChanges[0]?.after).toContain("startTimeout = 15000");
+
+    expect(plan.unimported.find((u) => u.name === "disabled-claude")?.reason).toMatch(/disabled/i);
+    expect(plan.unimported.find((u) => u.name === "disabled-codex")?.reason).toMatch(/disabled/i);
+    expect(plan.unimported.find((u) => u.name === "limited")?.reason).toMatch(/disabled_tools/i);
+    expect(plan.unimported.find((u) => u.name === "tool-timeout")?.reason).toMatch(
+      /tool_timeout_sec/i,
+    );
+    expect(plan.unimported.find((u) => u.name === "bad-env-vars")?.reason).toMatch(/env_vars/i);
+  });
+
+  it("3. redacts NAME=value and --env=NAME=value args, and leaves inline shell secret assignments untouched without leaking", async () => {
+    const home = await makeTempHome();
+    const fakeDockerSecret = "FAKEsecret9";
+    const fakeEnvFlagSecret = "FAKEenvflag8";
+    const fakeShellSecret = "FAKEshell9";
+
+    await writeFile(
+      join(home, ".claude.json"),
+      JSON.stringify(
+        {
+          mcpServers: {
+            docker: {
+              type: "stdio",
+              command: "docker",
+              args: [
+                "run",
+                "-e",
+                `API_TOKEN=${fakeDockerSecret}`,
+                `--env=DB_PASS=${fakeEnvFlagSecret}`,
+                "-e",
+                "PORT=8080",
+                "img",
+              ],
+            },
+            shell: {
+              type: "stdio",
+              command: "sh",
+              args: ["-c", `API_KEY=${fakeShellSecret} npx x`],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    const plan = await planSetup({ homeDir: home, env: { PATH: "" }, pkgVersion: "0.1.0" });
+
+    // docker imported with only secret values replaced; PORT=8080 kept
+    const docker = plan.imports.find((i) => i.name === "docker");
+    expect(docker).toBeDefined();
+    expect(docker?.converted.args).toEqual([
+      "run",
+      "-e",
+      "API_TOKEN=${API_TOKEN}",
+      "--env=DB_PASS=${DB_PASS}",
+      "-e",
+      "PORT=8080",
+      "img",
+    ]);
+
+    // shell left untouched with generic reason
+    expect(plan.imports.find((i) => i.name === "shell")).toBeUndefined();
+    const shellUnimported = plan.unimported.find((u) => u.name === "shell");
+    expect(shellUnimported).toBeDefined();
+    expect(shellUnimported?.reason).toMatch(/inline secret/i);
+
+    // No fake secrets appear anywhere
+    const allText = [
+      ...plan.configChanges.map((c) => c.after),
+      ...plan.agentChanges.map((c) => c.preview ?? ""),
+      ...plan.unimported.map((u) => u.reason),
+    ].join("\n");
+    for (const s of [fakeDockerSecret, fakeEnvFlagSecret, fakeShellSecret]) {
+      expect(allText).not.toContain(s);
+    }
+  });
+
+  it("4. does not redact file paths or long npm package names, while still redacting known prefixes, secret flags, and URL credentials", () => {
+    const converted = convertDiscoveredServer({
+      name: "pkg-srv",
+      harness: "claude-code",
+      scope: "user",
+      configPath: "/tmp/.claude.json",
+      transport: "stdio",
+      command: "npx",
+      args: [
+        "-y",
+        "my-company-long-name-mcp-server2",
+        "/Users/someone/projects/server1/index",
+        "--token",
+        "FAKE_FLAG_VAL",
+        "ghp_FAKEgithubtoken12345",
+      ],
+      env: {},
+      envVars: [],
+    });
+
+    expect(converted.args).toEqual([
+      "-y",
+      "my-company-long-name-mcp-server2",
+      "/Users/someone/projects/server1/index",
+      "--token",
+      "${PKG_SRV_TOKEN}",
+      "${PKG_SRV_SECRET}",
+    ]);
+  });
+
+  it("5. preserves comments and blank line belonging to the next unrelated Codex table", async () => {
+    const home = await makeTempHome();
+    await mkdir(join(home, ".codex"), { recursive: true });
+    await writeFile(
+      join(home, ".codex", "config.toml"),
+      [
+        'model = "o3"',
+        "",
+        "[mcp_servers.chrome-devtools]",
+        'command = "npx"',
+        'args = ["-y", "chrome-devtools-mcp@latest"]',
+        "",
+        "# Keep this comment for profiles",
+        "[profiles.fast]",
+        'model = "o4-mini"',
+        "",
+      ].join("\n"),
+    );
+
+    const plan = await planSetup({ homeDir: home, env: { PATH: "" }, pkgVersion: "0.1.0" });
+    const codexChange = plan.agentChanges.find(
+      (c) => c.path === join(home, ".codex", "config.toml"),
+    );
+    expect(codexChange?.after).toContain(
+      'model = "o3"\n\n# Keep this comment for profiles\n[profiles.fast]\nmodel = "o4-mini"',
+    );
+  });
+
+  it("6. never leaks secrets in parse errors for broken TOML/JSON across setup, install, and add", async () => {
+    const home = await makeTempHome();
+    const fakeBrokenSecret = "FAKEbrokenSECRET777";
+
+    // Broken Claude JSON with secret
+    await writeFile(join(home, ".claude.json"), `{ "API_KEY": "${fakeBrokenSecret}" oops }`);
+
+    // Broken Codex TOML with secret
+    await mkdir(join(home, ".codex"), { recursive: true });
+    await writeFile(
+      join(home, ".codex", "config.toml"),
+      `[mcp_servers.x]\nAPI_KEY = "${fakeBrokenSecret}" oops\n`,
+    );
+
+    // Broken simple-mcp global config with secret
+    await mkdir(join(home, ".simple-mcp"), { recursive: true });
+    await writeFile(
+      join(home, ".simple-mcp", "config.toml"),
+      `version = 1\nAPI_KEY = "${fakeBrokenSecret}" oops\n`,
+    );
+
+    // setup warnings must not leak the secret
+    const plan = await planSetup({ homeDir: home, env: { PATH: "" }, pkgVersion: "0.1.0" });
+    expect(plan.warnings).toHaveLength(2);
+    const warningsText = plan.warnings.join("\n");
+    expect(warningsText).toContain("not valid JSON");
+    expect(warningsText).toContain("not valid TOML");
+    expect(warningsText).not.toContain(fakeBrokenSecret);
+
+    // install errors must not leak the secret
+    let claudeInstallErr = "";
+    try {
+      await planInstall({ harness: "claude-code", homeDir: home, env: { PATH: "" } });
+    } catch (err) {
+      claudeInstallErr = err instanceof Error ? err.message : String(err);
+    }
+    expect(claudeInstallErr).toContain("not valid JSON");
+    expect(claudeInstallErr).not.toContain(fakeBrokenSecret);
+
+    let codexInstallErr = "";
+    try {
+      await planInstall({ harness: "codex", homeDir: home, env: { PATH: "" } });
+    } catch (err) {
+      codexInstallErr = err instanceof Error ? err.message : String(err);
+    }
+    expect(codexInstallErr).toContain("not valid TOML");
+    expect(codexInstallErr).not.toContain(fakeBrokenSecret);
+
+    // add error must not leak the secret
+    let addErr = "";
+    try {
+      await planAddServer({
+        name: "demo",
+        command: "demo",
+        args: [],
+        global: true,
+        env: { SIMPLE_MCP_HOME: home },
+      });
+    } catch (err) {
+      addErr = err instanceof Error ? err.message : String(err);
+    }
+    expect(addErr).toContain("not valid TOML");
+    expect(addErr).not.toContain(fakeBrokenSecret);
+  });
+
+  it("imports shared chrome-devtools and tilt (TILT_PORT=10350) across Claude Code and Codex plus folder-specific firefox, and is idempotent", async () => {
+    const home = await makeTempHome();
+    const repoDir = join(home, "repos", "web");
+    await mkdir(repoDir, { recursive: true });
+
+    await writeFile(
+      join(home, ".claude.json"),
+      JSON.stringify(
+        {
+          mcpServers: {
+            "chrome-devtools": {
+              type: "stdio",
+              command: "npx",
+              args: ["-y", "chrome-devtools-mcp@latest", "--autoConnect", "--no-usage-statistics"],
+            },
+            tilt: {
+              type: "stdio",
+              command: "npx",
+              args: ["-y", "@0xbigboss/tilt-mcp"],
+              env: { TILT_PORT: "10350" },
+            },
+          },
+          projects: {
+            [repoDir]: {
+              mcpServers: {
+                firefox: {
+                  type: "stdio",
+                  command: "npx",
+                  args: ["-y", "firefox-devtools-mcp"],
+                },
+              },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    await mkdir(join(home, ".codex"), { recursive: true });
+    await writeFile(
+      join(home, ".codex", "config.toml"),
+      [
+        "[mcp_servers.chrome-devtools]",
+        'command = "npx"',
+        'args = ["-y", "chrome-devtools-mcp@latest", "--autoConnect", "--no-usage-statistics"]',
+        "",
+        "[mcp_servers.tilt]",
+        'command = "npx"',
+        'args = ["-y", "@0xbigboss/tilt-mcp"]',
+        "",
+        "[mcp_servers.tilt.env]",
+        'TILT_PORT = "10350"',
+        "",
+      ].join("\n"),
+    );
+
+    const plan = await planSetup({
+      homeDir: home,
+      env: { PATH: "" },
+      folderPlacements: { [folderServerKey(repoDir, "firefox")]: "repo" },
+      pkgVersion: "0.1.0",
+    });
+
+    expect(plan.unimported).toEqual([]);
+    expect(plan.imports.map((i) => i.name).sort()).toEqual(["chrome-devtools", "firefox", "tilt"]);
+    const tilt = plan.imports.find((i) => i.name === "tilt");
+    expect(tilt?.converted.env.TILT_PORT).toBe("10350");
+
+    await applySetupPlan(plan);
+
+    const secondPlan = await planSetup({
+      homeDir: home,
+      env: { PATH: "" },
+      pkgVersion: "0.1.0",
+    });
+    expect(secondPlan.configChanges).toEqual([]);
+    expect(secondPlan.agentChanges).toEqual([]);
   });
 });
