@@ -800,4 +800,32 @@ describe("setup regression fixes", () => {
       "${PKG_SRV_SECRET}",
     ]);
   });
+
+  it("5. preserves comments and blank line belonging to the next unrelated Codex table", async () => {
+    const home = await makeTempHome();
+    await mkdir(join(home, ".codex"), { recursive: true });
+    await writeFile(
+      join(home, ".codex", "config.toml"),
+      [
+        'model = "o3"',
+        "",
+        "[mcp_servers.chrome-devtools]",
+        'command = "npx"',
+        'args = ["-y", "chrome-devtools-mcp@latest"]',
+        "",
+        "# Keep this comment for profiles",
+        "[profiles.fast]",
+        'model = "o4-mini"',
+        "",
+      ].join("\n"),
+    );
+
+    const plan = await planSetup({ homeDir: home, env: { PATH: "" }, pkgVersion: "0.1.0" });
+    const codexChange = plan.agentChanges.find(
+      (c) => c.path === join(home, ".codex", "config.toml"),
+    );
+    expect(codexChange?.after).toContain(
+      'model = "o3"\n\n# Keep this comment for profiles\n[profiles.fast]\nmodel = "o4-mini"',
+    );
+  });
 });

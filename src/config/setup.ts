@@ -1238,27 +1238,56 @@ export function removeCodexServerTable(before: string, serverName: string): stri
   const lines = before.split("\n");
   const kept: string[] = [];
   let skipping = false;
+  let skippedBlock: string[] = [];
+
+  const flushTrailingForNextTable = () => {
+    // Walk backwards over comments directly above the next table, plus blank lines before them
+    let cut = skippedBlock.length;
+    while (cut > 0 && (skippedBlock[cut - 1] ?? "").trimStart().startsWith("#")) {
+      cut--;
+    }
+    const trailingComments = skippedBlock.slice(cut);
+    let blankStart = cut;
+    while (blankStart > 0 && (skippedBlock[blankStart - 1] ?? "").trim() === "") {
+      blankStart--;
+    }
+    const hadBlankBeforeNext = blankStart < cut;
+
+    if (kept.length > 0 && (hadBlankBeforeNext || trailingComments.length > 0)) {
+      if ((kept[kept.length - 1] ?? "").trim() !== "") {
+        kept.push("");
+      }
+    }
+    kept.push(...trailingComments);
+    skippedBlock = [];
+  };
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? "";
     if (ANY_TOML_TABLE_RE.test(line)) {
       if (matchesCodexServerHeader(line, serverName)) {
-        skipping = true;
-        // Drop a single preceding blank line that separated this table from the previous one
-        if (kept.length > 0 && kept[kept.length - 1]?.trim() === "") {
+        if (skipping) {
+          skippedBlock = [];
+        } else if (kept.length > 0 && (kept[kept.length - 1] ?? "").trim() === "") {
           kept.pop();
         }
+        skipping = true;
         continue;
       }
-      skipping = false;
+      if (skipping) {
+        flushTrailingForNextTable();
+        skipping = false;
+      }
     }
-    if (!skipping) {
+    if (skipping) {
+      skippedBlock.push(line);
+    } else {
       kept.push(line);
     }
   }
 
   // Trim leading blank lines left behind if the first table was removed
-  while (kept.length > 0 && kept[0]?.trim() === "") {
+  while (kept.length > 0 && (kept[0] ?? "").trim() === "") {
     kept.shift();
   }
 
