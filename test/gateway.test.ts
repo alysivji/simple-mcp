@@ -19,6 +19,8 @@ const bin = join(root, "dist/cli/main.js");
 const profileFixture = join(root, "test/fixtures/profile-server.ts");
 const mathFixture = join(root, "test/fixtures/math-server.ts");
 
+import { fixtureArgs } from "./fixtures/node-args.js";
+
 let dir: string;
 let configPath: string;
 let env: Record<string, string>;
@@ -68,14 +70,14 @@ beforeEach(async () => {
         description: "Fixture identity server",
         usage: "Use fx.whoami to check the active profile.",
         profiles: {
-          a: { command: process.execPath, args: [profileFixture, "A"] },
+          a: { command: process.execPath, args: fixtureArgs(profileFixture, "A") },
           b: {
             command: process.execPath,
-            args: [profileFixture, "B"],
+            args: fixtureArgs(profileFixture, "B"),
             agentSelectable: false,
             description: "Restricted profile",
           },
-          c: { command: process.execPath, args: [profileFixture, "C"] },
+          c: { command: process.execPath, args: fixtureArgs(profileFixture, "C") },
         },
       },
       math: {
@@ -83,8 +85,8 @@ beforeEach(async () => {
         description: "Arithmetic helper",
         usage: "Pass numeric a and b to math.add.",
         profiles: {
-          v1: { command: process.execPath, args: [mathFixture, "v1"] },
-          v2: { command: process.execPath, args: [mathFixture, "v2"] },
+          v1: { command: process.execPath, args: fixtureArgs(mathFixture, "v1") },
+          v2: { command: process.execPath, args: fixtureArgs(mathFixture, "v2") },
         },
       },
     },
@@ -300,12 +302,12 @@ describe("gateway spike (0.3)", () => {
             profiles: {
               a: {
                 command: process.execPath,
-                args: [
+                args: fixtureArgs(
                   profileFixture,
                   "A",
                   `--spawn-grandchild=${gcFile}`,
                   `--attach-pid=${externalPid}`,
-                ],
+                ),
               },
             },
           },

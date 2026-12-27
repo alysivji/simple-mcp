@@ -18,9 +18,11 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const bin = join(root, "dist/cli/main.js");
 const fixture = join(root, "test/fixtures/profile-server.ts");
 
+import { fixtureArgs } from "./fixtures/node-args.js";
+
 const fixtureProfile = (...args: string[]) => ({
   command: process.execPath,
-  args: [fixture, ...args],
+  args: fixtureArgs(fixture, ...args),
 });
 
 let dir: string;

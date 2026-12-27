@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ServerConfig } from "../src/config/config.js";
 import { createServerSupervisor } from "../src/proxy/supervisor.js";
 import { isPidAlive } from "../src/runtime/sessions.js";
+import { fixtureArgs } from "./fixtures/node-args.js";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const profileFixture = join(root, "test/fixtures/profile-server.ts");
@@ -13,7 +14,7 @@ const profileFixture = join(root, "test/fixtures/profile-server.ts");
 function makeProfile(profileId: string, ...flags: string[]): ServerConfig["profiles"][string] {
   return {
     command: process.execPath,
-    args: [profileFixture, profileId, ...flags],
+    args: fixtureArgs(profileFixture, profileId, ...flags),
     agentSelectable: true,
   };
 }
