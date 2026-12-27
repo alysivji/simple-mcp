@@ -20,6 +20,8 @@ import {
   type LoadedConfig,
   type LoadedLayeredConfig,
   loadConfigLenient,
+  loadLayeredConfig,
+  mergeLayeredConfigs,
   type ReplacedServer,
   type ServerSource,
 } from "../config/config.js";
@@ -179,6 +181,20 @@ function configFileKey(loaded: { rawText?: string; fileErrors: SetupError[] }): 
   return `err:${loaded.fileErrors.map((e) => `${e.code}:${e.problem}`).join("|")}`;
 }
 
+function isUnparseable(loaded: LoadedConfig): boolean {
+  return (
+    loaded.fileErrors.length > 0 &&
+    Object.keys(loaded.config.servers).length === 0 &&
+    Object.keys(loaded.serverErrors).length === 0
+  );
+}
+
+function layeredFileKey(loaded: LoadedLayeredConfig): string {
+  const gKey = loaded.globalFound ? configFileKey(loaded.globalConfig) : "missing";
+  const rKey = loaded.repoConfig ? configFileKey(loaded.repoConfig) : "missing";
+  return `${loaded.globalPath}:${gKey}||${loaded.repoPath ?? ""}:${rKey}`;
+}
+
 export function createGateway(
   configOrLoaded: Config | LoadedConfig | LoadedLayeredConfig,
   opts?: GatewayOptions,
@@ -212,9 +228,26 @@ export function createGateway(
     ? configOrLoaded.repoConfig?.rawText
     : undefined;
 
+  const layered = isLayeredConfig(configOrLoaded);
+  const explicitConfigPath = opts?.explicitConfigPath;
+  const reloadOpts = {
+    ...(opts?.cwd ? { cwd: opts.cwd } : {}),
+    ...(opts?.homeDir ? { homeDir: opts.homeDir } : {}),
+  };
+  let lastValidGlobal: LoadedConfig | undefined =
+    layered && configOrLoaded.globalFound && !isUnparseable(configOrLoaded.globalConfig)
+      ? configOrLoaded.globalConfig
+      : undefined;
+  let lastValidRepo: LoadedConfig | undefined =
+    layered && configOrLoaded.repoConfig && !isUnparseable(configOrLoaded.repoConfig)
+      ? configOrLoaded.repoConfig
+      : undefined;
+
   let rawText =
     opts?.rawText ?? (isLoadedConfig(configOrLoaded) ? configOrLoaded.rawText : undefined);
-  let lastFileKey = configFileKey({ ...(rawText !== undefined ? { rawText } : {}), fileErrors });
+  let lastFileKey = layered
+    ? layeredFileKey(configOrLoaded)
+    : configFileKey({ ...(rawText !== undefined ? { rawText } : {}), fileErrors });
   let loadedAt = new Date().toISOString();
   /** Non-empty when the file became unreadable/unparseable mid-session while servers keep running. */
   let staleFileErrors: SetupError[] = [];
@@ -264,7 +297,105 @@ export function createGateway(
     { capabilities: { tools: {} }, instructions },
   );
 
+  async function applyLayeredReload(): Promise<ReloadNotice | null> {
+    if (closed) return null;
+    const next = await loadLayeredConfig(explicitConfigPath, reloadOpts);
+    const nextKey = layeredFileKey(next);
+    if (nextKey === lastFileKey) return null;
+    lastFileKey = nextKey;
+    reloadCount++;
+
+    const staleErrors: SetupError[] = [];
+    let effectiveGlobal: LoadedConfig = next.globalConfig;
+    let globalKeptStale = false;
+    if (next.globalFound && isUnparseable(next.globalConfig)) {
+      if (lastValidGlobal) {
+        effectiveGlobal = lastValidGlobal;
+        staleErrors.push(...next.globalConfig.fileErrors);
+        globalKeptStale = true;
+      }
+    } else {
+      lastValidGlobal = next.globalFound ? next.globalConfig : undefined;
+    }
+
+    let effectiveRepo: LoadedConfig | undefined = next.repoConfig;
+    let repoKeptStale = false;
+    if (next.repoConfig && next.repoFound && isUnparseable(next.repoConfig)) {
+      if (lastValidRepo) {
+        effectiveRepo = lastValidRepo;
+        staleErrors.push(...next.repoConfig.fileErrors);
+        repoKeptStale = true;
+      }
+    } else {
+      lastValidRepo = next.repoFound ? next.repoConfig : undefined;
+    }
+
+    const merged = mergeLayeredConfigs(next.globalPath, effectiveGlobal, effectiveRepo);
+    const allFileErrors = [
+      ...merged.fileErrors,
+      ...staleErrors.filter((e) => !merged.fileErrors.includes(e)),
+    ];
+
+    // If the only change was a file becoming unparseable and we kept its last valid version,
+    // keep running servers untouched and surface the stale error on every response.
+    if (
+      (globalKeptStale || repoKeptStale) &&
+      supervisors.size > 0 &&
+      JSON.stringify(merged.config) === JSON.stringify(config) &&
+      JSON.stringify(merged.serverErrors) === JSON.stringify(serverErrors)
+    ) {
+      fileErrors = allFileErrors;
+      staleFileErrors = staleErrors;
+      return null;
+    }
+
+    config = merged.config;
+    configPath = next.configPath;
+    globalConfigPath = next.globalPath;
+    globalFound = next.globalFound;
+    repoConfigPath = next.repoPath;
+    repoFound = next.repoFound;
+    fileErrors = allFileErrors;
+    staleFileErrors = staleErrors;
+    serverErrors = merged.serverErrors;
+    serverSources = merged.serverSources;
+    replacedServers = merged.replacedServers;
+    globalRawText = effectiveGlobal.rawText;
+    repoRawText = effectiveRepo?.rawText;
+    rawText = next.rawText;
+    loadedAt = new Date().toISOString();
+
+    const profileFallbacks: { server: string; from: string; to: string }[] = [];
+
+    for (const [name, sup] of [...supervisors.entries()]) {
+      const nextSrv = merged.config.servers[name];
+      if (nextSrv) {
+        const res = await sup.updateConfig(nextSrv, rawTextForServer(name));
+        if (res.profileFallback) {
+          profileFallbacks.push({ server: name, ...res.profileFallback });
+        }
+      } else if (merged.serverErrors[name]) {
+        await sup.markConfigBroken();
+      } else {
+        supervisors.delete(name);
+        delete trackedUpstreams[name];
+        opts?.onTrackedProcessesChange?.({ ...trackedUpstreams });
+        await sup.close();
+      }
+    }
+
+    for (const [name, srvConfig] of Object.entries(merged.config.servers)) {
+      if (!supervisors.has(name)) {
+        addSupervisor(name, srvConfig);
+      }
+    }
+
+    indexProfiles(merged.config);
+    return { reloaded: true, profileFallbacks };
+  }
+
   async function applyReload(): Promise<ReloadNotice | null> {
+    if (layered) return applyLayeredReload();
     if (!configPath || closed) return null;
     if (!configPathLocked && searchedDirs.length > 0) {
       for (const dir of searchedDirs) {
@@ -342,7 +473,7 @@ export function createGateway(
   }
 
   function checkConfigReload(): Promise<ReloadNotice | null> {
-    if (!configPath || closed) return Promise.resolve(null);
+    if ((!configPath && !layered) || closed) return Promise.resolve(null);
     if (reloadInFlight) return reloadInFlight;
     reloadInFlight = applyReload().finally(() => {
       reloadInFlight = null;

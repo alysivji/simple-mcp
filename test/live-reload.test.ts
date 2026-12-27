@@ -497,4 +497,92 @@ describe("live config reload", () => {
     expect(fallback.blocks[0]).toContain("chrome (remote -> headless)");
     expect(fallback.text).toContain("h1");
   }, 20_000);
+
+  it("reloads when global or repo config is edited, added, removed, or becomes unparseable", async () => {
+    const { loadLayeredConfig } = await import("../src/config/config.js");
+    const homeDir = join(dir, "layered-home");
+    const repoDir = join(dir, "layered-repo");
+    await mkdir(join(homeDir, ".simple-mcp"), { recursive: true });
+    await mkdir(join(repoDir, ".git"), { recursive: true });
+
+    const globalPath = join(homeDir, ".simple-mcp", "config.toml");
+    const repoPath = join(repoDir, ".simple-mcp", "config.toml");
+
+    await writeFile(
+      globalPath,
+      [
+        "version = 1",
+        "",
+        "[servers.chrome]",
+        'default = "p1"',
+        profileBlock("chrome", "p1", "global-v1"),
+      ].join("\n"),
+    );
+
+    const loaded = await loadLayeredConfig(undefined, { cwd: repoDir, homeDir, env: {} });
+    const gw = createGateway(loaded, { cwd: repoDir, homeDir });
+    try {
+      const initialStatus = gw.status() as {
+        servers: Record<string, { source?: { scope: string; configPath: string } }>;
+      };
+      expect(initialStatus.servers.chrome?.source).toEqual({
+        scope: "global",
+        configPath: globalPath,
+      });
+
+      // Add a repo config mid-session that replaces chrome and adds repoOnly.
+      await mkdir(join(repoDir, ".simple-mcp"), { recursive: true });
+      await writeFile(
+        repoPath,
+        [
+          "version = 1",
+          "",
+          "[servers.chrome]",
+          'default = "p1"',
+          profileBlock("chrome", "p1", "repo-v1"),
+          "",
+          "[servers.repoOnly]",
+          'default = "p1"',
+          profileBlock("repoOnly", "p1", "r1"),
+        ].join("\n"),
+      );
+      const added = await gw.checkConfigReload();
+      expect(added?.reloaded).toBe(true);
+      const afterAdd = gw.status() as {
+        replacedServers?: { name: string }[];
+        servers: Record<string, { source?: { scope: string; configPath: string } }>;
+      };
+      expect(afterAdd.servers.chrome?.source).toEqual({ scope: "repo", configPath: repoPath });
+      expect(afterAdd.servers.repoOnly?.source).toEqual({ scope: "repo", configPath: repoPath });
+      expect(afterAdd.replacedServers?.map((r) => r.name)).toEqual(["chrome"]);
+
+      // Make repo config unparseable mid-session: keeps last valid repo servers and surfaces error.
+      await writeFile(repoPath, "version = 1\n[servers.broken\n");
+      const unparseable = await gw.checkConfigReload();
+      expect(unparseable).toBeNull();
+      const afterBreak = gw.status() as {
+        errors?: string[];
+        servers: Record<string, unknown>;
+      };
+      expect(afterBreak.errors?.length).toBeGreaterThan(0);
+      expect(Object.keys(afterBreak.servers).sort()).toEqual(["chrome", "repoOnly"]);
+
+      // Remove repo config mid-session: falls back to global chrome and removes repoOnly.
+      await rm(repoPath);
+      const removed = await gw.checkConfigReload();
+      expect(removed?.reloaded).toBe(true);
+      const afterRemove = gw.status() as {
+        errors?: string[];
+        servers: Record<string, { source?: { scope: string; configPath: string } }>;
+      };
+      expect(afterRemove.errors).toBeUndefined();
+      expect(Object.keys(afterRemove.servers)).toEqual(["chrome"]);
+      expect(afterRemove.servers.chrome?.source).toEqual({
+        scope: "global",
+        configPath: globalPath,
+      });
+    } finally {
+      await gw.close();
+    }
+  });
 });

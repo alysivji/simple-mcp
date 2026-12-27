@@ -523,6 +523,71 @@ function emptyLoadedConfig(path: string): LoadedConfig {
   };
 }
 
+export function mergeLayeredConfigs(
+  globalPath: string,
+  globalConfig: LoadedConfig,
+  repoConfig?: LoadedConfig,
+): {
+  config: Config;
+  fileErrors: SetupError[];
+  serverErrors: Record<string, SetupError[]>;
+  serverSources: Record<string, ServerSource>;
+  replacedServers: ReplacedServer[];
+} {
+  const servers: Record<string, ServerConfig> = { ...globalConfig.config.servers };
+  const serverSources: Record<string, ServerSource> = {};
+  const serverErrors: Record<string, SetupError[]> = {};
+  const replacedServers: ReplacedServer[] = [];
+
+  for (const name of Object.keys(globalConfig.config.servers)) {
+    serverSources[name] = { scope: "global", configPath: globalPath };
+  }
+  for (const [name, errs] of Object.entries(globalConfig.serverErrors)) {
+    serverErrors[name] = errs;
+    serverSources[name] = { scope: "global", configPath: globalPath };
+  }
+
+  if (repoConfig) {
+    const hadGlobal = (name: string) =>
+      name in globalConfig.config.servers || name in globalConfig.serverErrors;
+
+    for (const [name, serverCfg] of Object.entries(repoConfig.config.servers)) {
+      if (hadGlobal(name)) {
+        replacedServers.push({
+          name,
+          globalPath,
+          repoPath: repoConfig.configPath,
+        });
+        delete serverErrors[name];
+      }
+      servers[name] = serverCfg;
+      serverSources[name] = { scope: "repo", configPath: repoConfig.configPath };
+    }
+
+    for (const [name, errs] of Object.entries(repoConfig.serverErrors)) {
+      if (hadGlobal(name)) {
+        replacedServers.push({
+          name,
+          globalPath,
+          repoPath: repoConfig.configPath,
+        });
+      }
+      delete servers[name];
+      serverErrors[name] = errs;
+      serverSources[name] = { scope: "repo", configPath: repoConfig.configPath };
+    }
+  }
+
+  const fileErrors = [...globalConfig.fileErrors, ...(repoConfig?.fileErrors ?? [])];
+  return {
+    config: { version: 1, servers },
+    fileErrors,
+    serverErrors,
+    serverSources,
+    replacedServers,
+  };
+}
+
 /**
  * Load both the global config (`~/.simple-mcp/config.toml`) and the optional repo config,
  * combining them so repo servers replace whole global servers with the same name.
@@ -556,51 +621,7 @@ export async function loadLayeredConfig(
         })
       : undefined;
 
-  const servers: Record<string, ServerConfig> = { ...globalConfig.config.servers };
-  const serverSources: Record<string, ServerSource> = {};
-  const serverErrors: Record<string, SetupError[]> = {};
-  const replacedServers: ReplacedServer[] = [];
-
-  for (const name of Object.keys(globalConfig.config.servers)) {
-    serverSources[name] = { scope: "global", configPath: sources.globalPath };
-  }
-  for (const [name, errs] of Object.entries(globalConfig.serverErrors)) {
-    serverErrors[name] = errs;
-    serverSources[name] = { scope: "global", configPath: sources.globalPath };
-  }
-
-  if (repoConfig) {
-    const hadGlobal = (name: string) =>
-      name in globalConfig.config.servers || name in globalConfig.serverErrors;
-
-    for (const [name, serverCfg] of Object.entries(repoConfig.config.servers)) {
-      if (hadGlobal(name)) {
-        replacedServers.push({
-          name,
-          globalPath: sources.globalPath,
-          repoPath: repoConfig.configPath,
-        });
-        delete serverErrors[name];
-      }
-      servers[name] = serverCfg;
-      serverSources[name] = { scope: "repo", configPath: repoConfig.configPath };
-    }
-
-    for (const [name, errs] of Object.entries(repoConfig.serverErrors)) {
-      if (hadGlobal(name)) {
-        replacedServers.push({
-          name,
-          globalPath: sources.globalPath,
-          repoPath: repoConfig.configPath,
-        });
-      }
-      delete servers[name];
-      serverErrors[name] = errs;
-      serverSources[name] = { scope: "repo", configPath: repoConfig.configPath };
-    }
-  }
-
-  const fileErrors = [...globalConfig.fileErrors, ...(repoConfig?.fileErrors ?? [])];
+  const merged = mergeLayeredConfigs(sources.globalPath, globalConfig, repoConfig);
   const primaryPath =
     sources.repoPath ??
     (sources.globalFound ? sources.globalPath : discoverConfigPath(explicit, opts).configPath);
@@ -609,17 +630,17 @@ export async function loadLayeredConfig(
 
   return {
     configPath: primaryPath,
-    config: { version: 1, servers },
-    fileErrors,
-    serverErrors,
+    config: merged.config,
+    fileErrors: merged.fileErrors,
+    serverErrors: merged.serverErrors,
     ...(primaryRawText !== undefined ? { rawText: primaryRawText } : {}),
     globalPath: sources.globalPath,
     globalFound: sources.globalFound,
     ...(sources.repoPath ? { repoPath: sources.repoPath } : {}),
     repoFound: sources.repoFound,
     repoExplicit: sources.repoExplicit,
-    serverSources,
-    replacedServers,
+    serverSources: merged.serverSources,
+    replacedServers: merged.replacedServers,
     globalConfig,
     ...(repoConfig ? { repoConfig } : {}),
   };
