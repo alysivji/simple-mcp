@@ -6,6 +6,11 @@ import {
   StdioClientTransport,
 } from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { Profile } from "../config/config.js";
+import {
+  type DefaultedVar,
+  expandProfileTemplates,
+  MissingTemplateVariablesError,
+} from "../config/templates.js";
 import { isPidAlive } from "../runtime/sessions.js";
 import { version } from "../version.js";
 
@@ -23,6 +28,8 @@ export type Upstream = {
   pid: number | null;
   shutdownGraceMs: number;
   trackedProcesses: Map<number, string>;
+  defaultedVars: DefaultedVar[];
+  envValues: string[];
   inFlight: number;
   retired: boolean;
   closed: boolean;
@@ -31,6 +38,7 @@ export type Upstream = {
 export type ConnectOptions = {
   startTimeoutMs?: number;
   shutdownGraceMs?: number;
+  env?: NodeJS.ProcessEnv;
 };
 
 export const DEFAULT_SHUTDOWN_GRACE_MS = 500;
@@ -283,11 +291,15 @@ export async function connectUpstream(
   profile: Profile,
   opts?: ConnectOptions,
 ): Promise<Upstream> {
+  const expanded = expandProfileTemplates(profile, opts?.env ?? process.env);
+  if (!expanded.ok) {
+    throw new MissingTemplateVariablesError(expanded.missing);
+  }
   const transport = new StdioClientTransport({
     command: profile.command,
-    args: profile.args,
+    args: expanded.args,
     // Only a safe default environment plus explicitly configured variables.
-    env: { ...getDefaultEnvironment(), ...profile.env },
+    env: { ...getDefaultEnvironment(), ...expanded.env },
     stderr: "inherit",
   });
   const client = new Client({ name: "simple-mcp", version });
@@ -327,6 +339,8 @@ export async function connectUpstream(
     pid: transport.pid,
     shutdownGraceMs: graceMs,
     trackedProcesses: new Map(),
+    defaultedVars: expanded.defaulted,
+    envValues: expanded.envValues,
     inFlight: 0,
     retired: false,
     closed: false,
