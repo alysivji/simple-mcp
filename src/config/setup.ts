@@ -211,6 +211,14 @@ function parseServerEntry(
       };
     }
     args.push(...raw.args);
+    if (args.some((a) => hasUnsafeInlineSecretAssignment(a))) {
+      return {
+        ...base,
+        transport: "unsupported",
+        unsupportedReason:
+          "args contain an inline secret assignment inside a longer string that cannot be safely redacted",
+      };
+    }
   }
 
   const env: Record<string, string> = {};
@@ -571,6 +579,24 @@ const KNOWN_SECRET_PREFIX_RE =
   /^(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|gho_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|glpat-[A-Za-z0-9_-]{10,}|npm_[A-Za-z0-9]{10,}|Bearer\s+\S+|Basic\s+\S+)/;
 
 const URL_CREDENTIALS_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i;
+const ENV_ASSIGNMENT_ARG_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/;
+const ENV_FLAG_ASSIGNMENT_RE = /^(--env|-e)=([A-Za-z_][A-Za-z0-9_]*)=(.+)$/;
+const INLINE_ASSIGNMENT_RE = /(?:^|[\s;|&])([A-Za-z_][A-Za-z0-9_]*)=([^\s;|&]+)/g;
+
+function hasUnsafeInlineSecretAssignment(arg: string): boolean {
+  if (!/\s/.test(arg)) return false;
+  INLINE_ASSIGNMENT_RE.lastIndex = 0;
+  let match: RegExpExecArray | null = INLINE_ASSIGNMENT_RE.exec(arg);
+  while (match !== null) {
+    const key = match[1] ?? "";
+    const val = match[2] ?? "";
+    if (extractTemplateVarNames(val).length === 0 && !isHarmlessEnvValue(key, val)) {
+      return true;
+    }
+    match = INLINE_ASSIGNMENT_RE.exec(arg);
+  }
+  return false;
+}
 const URL_SECRET_QUERY_RE = /[?&](?:api[-_]?key|token|access_token|secret|key|auth)=[^&\s]+/i;
 
 function toEnvVarName(raw: string): string {
@@ -649,6 +675,51 @@ export function convertDiscoveredServer(
       for (const v of existingVars) referenced.add(v);
       convertedArgs.push(arg);
       continue;
+    }
+
+    // Handle --env=NAME=value or -e=NAME=value
+    const envFlagMatch = ENV_FLAG_ASSIGNMENT_RE.exec(arg);
+    if (envFlagMatch) {
+      const flag = envFlagMatch[1] ?? "--env";
+      const key = envFlagMatch[2] ?? "";
+      const val = envFlagMatch[3] ?? "";
+      if (isHarmlessEnvValue(key, val)) {
+        convertedArgs.push(arg);
+      } else {
+        const baseName = toEnvVarName(key);
+        const preferred =
+          disambiguateEnvKeys.has(baseName) || usedVars.has(baseName)
+            ? `${serverPrefix}_${baseName}`
+            : baseName;
+        const varName = allocateVarName(preferred, usedVars);
+        created.add(varName);
+        referenced.add(varName);
+        convertedArgs.push(`${flag}=${key}=\${${varName}}`);
+      }
+      continue;
+    }
+
+    // Handle standalone NAME=value arg (e.g. after `-e` in `docker run -e API_TOKEN=secret img`)
+    if (!arg.startsWith("-") && !/\s/.test(arg)) {
+      const assignMatch = ENV_ASSIGNMENT_ARG_RE.exec(arg);
+      if (assignMatch) {
+        const key = assignMatch[1] ?? "";
+        const val = assignMatch[2] ?? "";
+        if (isHarmlessEnvValue(key, val)) {
+          convertedArgs.push(arg);
+        } else {
+          const baseName = toEnvVarName(key);
+          const preferred =
+            disambiguateEnvKeys.has(baseName) || usedVars.has(baseName)
+              ? `${serverPrefix}_${baseName}`
+              : baseName;
+          const varName = allocateVarName(preferred, usedVars);
+          created.add(varName);
+          referenced.add(varName);
+          convertedArgs.push(`${key}=\${${varName}}`);
+        }
+        continue;
+      }
     }
 
     // Handle --flag=value

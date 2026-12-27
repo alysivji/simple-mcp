@@ -702,4 +702,72 @@ describe("setup regression fixes", () => {
     );
     expect(plan.unimported.find((u) => u.name === "bad-env-vars")?.reason).toMatch(/env_vars/i);
   });
+
+  it("3. redacts NAME=value and --env=NAME=value args, and leaves inline shell secret assignments untouched without leaking", async () => {
+    const home = await makeTempHome();
+    const fakeDockerSecret = "FAKEsecret9";
+    const fakeEnvFlagSecret = "FAKEenvflag8";
+    const fakeShellSecret = "FAKEshell9";
+
+    await writeFile(
+      join(home, ".claude.json"),
+      JSON.stringify(
+        {
+          mcpServers: {
+            docker: {
+              type: "stdio",
+              command: "docker",
+              args: [
+                "run",
+                "-e",
+                `API_TOKEN=${fakeDockerSecret}`,
+                `--env=DB_PASS=${fakeEnvFlagSecret}`,
+                "-e",
+                "PORT=8080",
+                "img",
+              ],
+            },
+            shell: {
+              type: "stdio",
+              command: "sh",
+              args: ["-c", `API_KEY=${fakeShellSecret} npx x`],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    const plan = await planSetup({ homeDir: home, env: { PATH: "" }, pkgVersion: "0.1.0" });
+
+    // docker imported with only secret values replaced; PORT=8080 kept
+    const docker = plan.imports.find((i) => i.name === "docker");
+    expect(docker).toBeDefined();
+    expect(docker?.converted.args).toEqual([
+      "run",
+      "-e",
+      "API_TOKEN=${API_TOKEN}",
+      "--env=DB_PASS=${DB_PASS}",
+      "-e",
+      "PORT=8080",
+      "img",
+    ]);
+
+    // shell left untouched with generic reason
+    expect(plan.imports.find((i) => i.name === "shell")).toBeUndefined();
+    const shellUnimported = plan.unimported.find((u) => u.name === "shell");
+    expect(shellUnimported).toBeDefined();
+    expect(shellUnimported?.reason).toMatch(/inline secret/i);
+
+    // No fake secrets appear anywhere
+    const allText = [
+      ...plan.configChanges.map((c) => c.after),
+      ...plan.agentChanges.map((c) => c.preview ?? ""),
+      ...plan.unimported.map((u) => u.reason),
+    ].join("\n");
+    for (const s of [fakeDockerSecret, fakeEnvFlagSecret, fakeShellSecret]) {
+      expect(allText).not.toContain(s);
+    }
+  });
 });
