@@ -365,6 +365,8 @@ args = ["${profileFixture}", "\${CHROME_BROWSER_URL}"]
     expect(agentStopped.isError).toBe(true);
     expect(agentStopped.text).toContain("SIMPLE-MCP SETUP ERROR");
     expect(agentStopped.text).toContain("CHROME_BROWSER_URL");
+    expect(agentStopped.text).toContain("env_vars");
+    expect(agentStopped.text).toContain("simple-mcp install codex");
 
     let st = JSON.parse((await callGateway(client, "status")).text) as {
       servers: { chrome: { active: string; state: string } };

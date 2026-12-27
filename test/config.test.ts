@@ -254,7 +254,8 @@ describe("loadConfigLenient and setup error formatting", () => {
       "Where:   /repo/.simple-mcp/config.toml:24 (servers.chrome.profiles.remote.args)",
     );
     expect(text).toContain("Fix:");
-    expect(text).toContain("make sure your agent passes it on");
+    expect(text).toContain("env_vars");
+    expect(text).toContain("simple-mcp install codex");
     expect(text).toContain("Retrying will not help.");
     expect(text).toContain(
       "Tell the user what is wrong and how to fix it before changing anything",

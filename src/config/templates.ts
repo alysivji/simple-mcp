@@ -2,6 +2,16 @@ import type { Profile } from "./config.js";
 
 const TEMPLATE_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g;
 
+/** Extract all `${VAR}` and `${VAR:-default}` variable names referenced in a string. */
+export function extractTemplateVarNames(input: string): string[] {
+  const names = new Set<string>();
+  for (const match of input.matchAll(TEMPLATE_RE)) {
+    const varName = match[1];
+    if (varName) names.add(varName);
+  }
+  return [...names];
+}
+
 export type MissingVar = {
   variable: string;
   field: "args" | "env";
