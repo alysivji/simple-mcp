@@ -6,6 +6,7 @@ import {
   globalConfigPath,
   type ResolveConfigOptions,
 } from "./config.js";
+import { formatSafeParseError } from "./errors.js";
 import { STARTER_CONFIG } from "./init.js";
 import type { PlannedFileChange } from "./safe-write.js";
 
@@ -128,8 +129,9 @@ export async function planAddServer(options: AddServerOptions): Promise<PlannedA
     try {
       exists = hasServerName(before, name);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new Error(`Cannot edit ${targetPath}: existing file is not valid TOML (${msg}).`);
+      throw new Error(
+        `Cannot edit ${targetPath}: existing file has ${formatSafeParseError("TOML", err)}.`,
+      );
     }
     if (exists) {
       throw new Error(

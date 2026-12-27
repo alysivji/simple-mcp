@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { version } from "../version.js";
 import { ConfigSchema, globalConfigPath } from "./config.js";
+import { formatSafeParseError } from "./errors.js";
 import { STARTER_CONFIG } from "./init.js";
 import {
   buildServeEntry,
@@ -372,8 +373,7 @@ function discoverJsonAgentServers(
   try {
     raw = JSON.parse(content);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return { servers: [], hasSimpleMcp: false, parseError: `invalid JSON (${msg})` };
+    return { servers: [], hasSimpleMcp: false, parseError: formatSafeParseError("JSON", err) };
   }
   if (!isRecord(raw)) {
     return {
@@ -439,8 +439,7 @@ function discoverCodexAgentServers(
   try {
     parsed = parseToml(content) as Record<string, unknown>;
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return { servers: [], hasSimpleMcp: false, parseError: `invalid TOML (${msg})` };
+    return { servers: [], hasSimpleMcp: false, parseError: formatSafeParseError("TOML", err) };
   }
 
   const servers: DiscoveredServer[] = [];

@@ -10,6 +10,7 @@ import {
   loadLayeredConfig,
   type ResolveConfigOptions,
 } from "./config.js";
+import { formatSafeParseError } from "./errors.js";
 import { STARTER_CONFIG } from "./init.js";
 import { spliceMcpServerEntry } from "./json-edit.js";
 import { hasChanges, type PlannedFileChange } from "./safe-write.js";
@@ -272,9 +273,8 @@ function planJsonHarness(
     try {
       raw = JSON.parse(before);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
       throw new Error(
-        `Cannot edit ${configPath}: file is not valid JSON (${msg}). Leaving it untouched.`,
+        `Cannot edit ${configPath}: ${formatSafeParseError("JSON", err)}. Leaving it untouched.`,
       );
     }
     if (!isRecord(raw)) {
@@ -533,9 +533,8 @@ function planCodexHarness(
     try {
       parsed = parseToml(before) as Record<string, unknown>;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
       throw new Error(
-        `Cannot edit ${configPath}: file is not valid TOML (${msg}). Leaving it untouched.`,
+        `Cannot edit ${configPath}: ${formatSafeParseError("TOML", err)}. Leaving it untouched.`,
       );
     }
   }

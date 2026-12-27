@@ -2,6 +2,8 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { planAddServer } from "../src/config/add.js";
+import { planInstall } from "../src/config/install.js";
 import {
   applySetupPlan,
   convertDiscoveredServer,
@@ -827,5 +829,70 @@ describe("setup regression fixes", () => {
     expect(codexChange?.after).toContain(
       'model = "o3"\n\n# Keep this comment for profiles\n[profiles.fast]\nmodel = "o4-mini"',
     );
+  });
+
+  it("6. never leaks secrets in parse errors for broken TOML/JSON across setup, install, and add", async () => {
+    const home = await makeTempHome();
+    const fakeBrokenSecret = "FAKEbrokenSECRET777";
+
+    // Broken Claude JSON with secret
+    await writeFile(join(home, ".claude.json"), `{ "API_KEY": "${fakeBrokenSecret}" oops }`);
+
+    // Broken Codex TOML with secret
+    await mkdir(join(home, ".codex"), { recursive: true });
+    await writeFile(
+      join(home, ".codex", "config.toml"),
+      `[mcp_servers.x]\nAPI_KEY = "${fakeBrokenSecret}" oops\n`,
+    );
+
+    // Broken simple-mcp global config with secret
+    await mkdir(join(home, ".simple-mcp"), { recursive: true });
+    await writeFile(
+      join(home, ".simple-mcp", "config.toml"),
+      `version = 1\nAPI_KEY = "${fakeBrokenSecret}" oops\n`,
+    );
+
+    // setup warnings must not leak the secret
+    const plan = await planSetup({ homeDir: home, env: { PATH: "" }, pkgVersion: "0.1.0" });
+    expect(plan.warnings).toHaveLength(2);
+    const warningsText = plan.warnings.join("\n");
+    expect(warningsText).toContain("not valid JSON");
+    expect(warningsText).toContain("not valid TOML");
+    expect(warningsText).not.toContain(fakeBrokenSecret);
+
+    // install errors must not leak the secret
+    let claudeInstallErr = "";
+    try {
+      await planInstall({ harness: "claude-code", homeDir: home, env: { PATH: "" } });
+    } catch (err) {
+      claudeInstallErr = err instanceof Error ? err.message : String(err);
+    }
+    expect(claudeInstallErr).toContain("not valid JSON");
+    expect(claudeInstallErr).not.toContain(fakeBrokenSecret);
+
+    let codexInstallErr = "";
+    try {
+      await planInstall({ harness: "codex", homeDir: home, env: { PATH: "" } });
+    } catch (err) {
+      codexInstallErr = err instanceof Error ? err.message : String(err);
+    }
+    expect(codexInstallErr).toContain("not valid TOML");
+    expect(codexInstallErr).not.toContain(fakeBrokenSecret);
+
+    // add error must not leak the secret
+    let addErr = "";
+    try {
+      await planAddServer({
+        name: "demo",
+        command: "demo",
+        args: [],
+        global: true,
+        env: { SIMPLE_MCP_HOME: home },
+      });
+    } catch (err) {
+      addErr = err instanceof Error ? err.message : String(err);
+    }
+    expect(addErr).toContain("not valid TOML");
+    expect(addErr).not.toContain(fakeBrokenSecret);
   });
 });
