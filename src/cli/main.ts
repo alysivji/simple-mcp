@@ -38,6 +38,13 @@ export const main = defineCommand({
         console.log(version);
       },
     }),
+    schema: defineCommand({
+      meta: { description: "Print the JSON Schema for .simple-mcp/config.toml" },
+      async run() {
+        const { renderConfigJsonSchema } = await import("../config/schema.js");
+        process.stdout.write(renderConfigJsonSchema());
+      },
+    }),
     serve: defineCommand({
       meta: {
         description: "Run the MCP gateway (no server arg) or a single logical server over stdio",

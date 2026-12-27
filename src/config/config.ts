@@ -15,35 +15,99 @@ import {
 
 export const CONFIG_REL_PATH = join(".simple-mcp", "config.toml");
 
-export const ProfileSchema = z.strictObject({
-  command: z.string().min(1),
-  args: z.array(z.string()).default([]),
-  env: z.record(z.string(), z.string()).optional(),
-  description: z.string().optional(),
-  usage: z.string().optional(),
-  agentSelectable: z.boolean().default(true),
-  shutdownGraceMs: z.number().int().positive().optional(),
-});
+export const ProfileSchema = z
+  .strictObject({
+    command: z
+      .string()
+      .min(1)
+      .describe("Executable to launch for this profile (not template-expanded)."),
+    args: z
+      .array(z.string())
+      .default([])
+      .describe(
+        "Arguments passed to the executable. Supports ${VAR} and ${VAR:-default} templates.",
+      ),
+    env: z
+      .record(z.string(), z.string())
+      .optional()
+      .describe(
+        "Extra environment variables passed to the server. Values support ${VAR} and ${VAR:-default} templates.",
+      ),
+    description: z
+      .string()
+      .optional()
+      .describe("Human-readable summary of what this profile connects to."),
+    usage: z
+      .string()
+      .optional()
+      .describe(
+        "Guidance appended to tool search and describe results when this profile is active.",
+      ),
+    agentSelectable: z
+      .boolean()
+      .default(true)
+      .describe("Whether an agent may switch to this profile via use_profile (default true)."),
+    shutdownGraceMs: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe("Milliseconds to wait after SIGTERM before sending SIGKILL on shutdown."),
+  })
+  .describe("Launch configuration for one named profile of an MCP server.");
 
 export const ServerSchema = z
   .strictObject({
-    default: z.string().min(1),
-    description: z.string().optional(),
-    usage: z.string().optional(),
-    startTimeout: z.number().int().positive().optional(),
-    idleTimeout: z.number().int().positive().optional(),
-    shutdownGraceMs: z.number().int().positive().optional(),
-    profiles: z.record(z.string(), ProfileSchema),
+    default: z
+      .string()
+      .min(1)
+      .describe("Name of the profile activated by default for this server."),
+    description: z
+      .string()
+      .optional()
+      .describe("Short description shown in gateway startup instructions and tool search."),
+    usage: z
+      .string()
+      .optional()
+      .describe("Server-wide usage notes included in tool search and describe responses."),
+    startTimeout: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe(
+        "Milliseconds to wait for the server to complete MCP initialization before timing out.",
+      ),
+    idleTimeout: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe("Milliseconds of inactivity after which an idle upstream process is stopped."),
+    shutdownGraceMs: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe("Default shutdown grace period in milliseconds for profiles of this server."),
+    profiles: z
+      .record(z.string(), ProfileSchema)
+      .describe("Named profiles available for this server."),
   })
   .refine((s) => s.default in s.profiles, {
     message: "default must name one of the profiles",
     path: ["default"],
-  });
+  })
+  .describe("Logical MCP server with one or more switchable profiles.");
 
-export const ConfigSchema = z.strictObject({
-  version: z.literal(1),
-  servers: z.record(z.string(), ServerSchema),
-});
+export const ConfigSchema = z
+  .strictObject({
+    version: z.literal(1).describe("Configuration schema version. Must be 1."),
+    servers: z
+      .record(z.string(), ServerSchema)
+      .describe("Map of logical server names to their configurations."),
+  })
+  .describe("Root configuration for .simple-mcp/config.toml.");
 
 export type Profile = z.infer<typeof ProfileSchema>;
 export type ServerConfig = z.infer<typeof ServerSchema>;

@@ -1,9 +1,13 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadConfig, loadConfigLenient, resolveConfigPath } from "../src/config/config.js";
 import { formatSetupError, missingEnvVarError } from "../src/config/errors.js";
+import { generateConfigJsonSchema } from "../src/config/schema.js";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
 
 let dir: string;
 
@@ -182,5 +186,32 @@ command = "echo"
     expect(syntax.fileErrors).toHaveLength(1);
     expect(syntax.fileErrors[0]?.code).toBe("toml_syntax");
     expect(syntax.fileErrors[0]?.line).toBe(2);
+  });
+});
+
+describe("schema/v1.json", () => {
+  it("matches the generated schema from code and describes every field", async () => {
+    const committed = await readFile(join(root, "schema/v1.json"), "utf8");
+    const parsed = JSON.parse(committed) as Record<string, unknown>;
+    expect(parsed).toEqual(generateConfigJsonSchema());
+    function assertPropertiesDescribed(node: unknown, path = "root"): void {
+      if (!node || typeof node !== "object") return;
+      const obj = node as Record<string, unknown>;
+      if (obj.properties && typeof obj.properties === "object") {
+        for (const [key, val] of Object.entries(obj.properties as Record<string, unknown>)) {
+          const prop = val as Record<string, unknown>;
+          expect(typeof prop.description, `${path}.${key} missing description`).toBe("string");
+          expect(
+            (prop.description as string).length,
+            `${path}.${key} empty description`,
+          ).toBeGreaterThan(0);
+          assertPropertiesDescribed(prop, `${path}.${key}`);
+        }
+      }
+      if (obj.additionalProperties && typeof obj.additionalProperties === "object") {
+        assertPropertiesDescribed(obj.additionalProperties, `${path}.*`);
+      }
+    }
+    assertPropertiesDescribed(parsed);
   });
 });
