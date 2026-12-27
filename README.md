@@ -27,23 +27,24 @@ Requires Node.js 22+ on macOS or Linux. Install the CLI globally from a GitHub r
 
 ```sh
 npm install -g https://github.com/alysivji/simple-mcp/releases/download/v0.1.0/simple-mcp.tgz
-simple-mcp version
-simple-mcp install claude-code   # or codex, or agy
+simple-mcp setup
 ```
+
+`simple-mcp setup` finds Claude Code, Codex, and Antigravity (`agy`), lets you choose which agents to configure, imports your existing stdio MCP servers (replacing secret values with `${VAR}` references), removes the imported entries from each agent with user-only backups, and adds the pinned `simple-mcp` entry.
 
 > **Note:** Always use the release URL above rather than an unscoped npm package name, which belongs to an unrelated project on npm.
 
 To run a command without installing globally, use `npx` with the same release URL:
 
 ```sh
-npx -y https://github.com/alysivji/simple-mcp/releases/download/v0.1.0/simple-mcp.tgz version
+npx -y https://github.com/alysivji/simple-mcp/releases/download/v0.1.0/simple-mcp.tgz setup
 ```
 
 Agents start their own pinned copy through `npx`, so they do not depend on the global `simple-mcp` command. If you use a Node version manager such as `asdf` or `nvm`, the global `simple-mcp` command exists only for the Node version you installed it under; agents are unaffected.
 
 ### Updating
 
-Install the new release URL globally, then rerun `simple-mcp install <agent>` to update each user-level agent entry to the new pinned version. Per-repo entries (`.mcp.json`, `.codex/config.toml`, `.agents/mcp_config.json`) are updated by hand.
+Install the new release URL globally, then rerun `simple-mcp setup` (or `simple-mcp install <agent>`) to update each user-level agent entry to the new pinned version. Per-repo entries (`.mcp.json`, `.codex/config.toml`, `.agents/mcp_config.json`) are updated by hand.
 
 For local development from a git checkout, you can also run `npm ci && npm run build && npm link`.
 
@@ -96,7 +97,15 @@ You can set up `simple-mcp` **once per computer** (user-level) or **once per rep
 
 ### User-level setup (recommended for global + repo configs)
 
-Install a single user-level `simple-mcp` entry into one harness at a time (`claude-code`, `codex`, or `agy`). Each command writes a pinned `npx` release URL entry, previews the exact changes, warns about any existing MCP servers (without removing them or printing secrets), and asks before writing:
+Run `simple-mcp setup` to import existing servers and configure all detected agents in one step (shows one redacted preview and asks once before writing; saves `0600` backups under `~/.simple-mcp/backups/`):
+
+```sh
+simple-mcp setup
+# Non-interactive equivalent (skips folder-specific servers unless --folder-servers is set):
+simple-mcp setup --yes --agents claude-code,codex,agy --folder-servers skip
+```
+
+To add **only** the `simple-mcp` entry to one agent without importing existing servers, use `install`:
 
 ```sh
 simple-mcp install claude-code   # updates ~/.claude.json
