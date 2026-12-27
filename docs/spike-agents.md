@@ -102,3 +102,56 @@ Requires the repository to be trusted in Codex (observed). Any shell variable re
 ```
 
 Shell environment variables are inherited automatically in default standalone sessions (observed).
+
+---
+
+## User-level MCP startup spike
+
+Tested how Claude Code (`2.1.341`), Codex (`0.177.1`), and Antigravity (`agy` `1.6.3`) start a **user-level** stdio MCP server using isolated homes (`.context/tmp/mcp-user-spike/`, never modifying real user configs).
+
+### Summary
+
+| Question | Claude Code `2.1.341` | Codex `0.177.1` | Antigravity (`agy`) `1.6.3` |
+| --- | --- | --- | --- |
+| **User-level file** | `~/.claude.json` (`mcpServers.simple-mcp`) | `~/.codex/config.toml` (`$CODEX_HOME/config.toml`, `[mcp_servers.simple-mcp]`) | `~/.gemini/config/mcp_config.json` (`mcpServers.simple-mcp`) |
+| **Starts in repo root, repo subdir, non-git folder?** | Yes, in all three; `cwd` is the invocation folder (observed via `claude mcp list` with trusted folders) | Yes, in all three; `cwd` is the invocation folder (observed via `codex exec` with isolated `CODEX_HOME`) | Yes, in repo and non-git folders; `cwd` is the invocation folder (observed via `agy -p` with isolated `HOME`) |
+| **Shell env vars inherited?** | Yes (observed) | No; requires `env_vars = [...]` (observed) | Yes (observed) |
+| **Minimal `PATH=/usr/bin:/bin`** | `"command": "simple-mcp"` fails with `ENOENT` (observed) | Same `PATH` lookup behavior | Same `PATH` lookup behavior |
+| **Repo also defines `simple-mcp`?** | Project `.mcp.json` wins. If command/args differ, Claude Code prints a `[Conflicting scopes]` warning; if identical, no warning (observed) | Trusted repo `.codex/config.toml` overrides user-level entry cleanly with no warning (observed via `codex mcp list`) | User-level `~/.gemini/config/mcp_config.json` wins; only one server starts (observed via `agy -p`) |
+| **0-byte config file** | N/A | N/A | `agy mcp list` treats 0-byte `mcp_config.json` as empty (`No MCP servers configured.`), so `install` must treat an empty/whitespace-only file as `{}` (observed) |
+
+### What `simple-mcp install <harness-name>` should write
+
+All three harness CLIs (`claude mcp add --scope user`, `codex mcp add`, `agy mcp add`) write plain `"simple-mcp"` with `["serve"]`. Using `"simple-mcp"` stays portable across Node version manager upgrades (such as `asdf`/`nvm`), provided `simple-mcp` is on the `PATH` seen by the agent (documented as a caveat for GUI launches with a minimal `PATH`).
+
+1. **Claude Code (`claude-code`)** — `~/.claude.json`, under top-level `mcpServers`:
+   ```json
+   {
+     "mcpServers": {
+       "simple-mcp": {
+         "type": "stdio",
+         "command": "simple-mcp",
+         "args": ["serve"]
+       }
+     }
+   }
+   ```
+2. **Codex (`codex`)** — `${CODEX_HOME:-~/.codex}/config.toml`:
+   ```toml
+   [mcp_servers.simple-mcp]
+   command = "simple-mcp"
+   args = ["serve"]
+   env_vars = ["VAR_A", "VAR_B"]
+   ```
+   (`env_vars` is included when global or repo configs reference `${VAR}` names, preserving any names already listed and never writing values.)
+3. **Antigravity (`agy`)** — `~/.gemini/config/mcp_config.json`, under top-level `mcpServers`:
+   ```json
+   {
+     "mcpServers": {
+       "simple-mcp": {
+         "command": "simple-mcp",
+         "args": ["serve"]
+       }
+     }
+   }
+   ```
