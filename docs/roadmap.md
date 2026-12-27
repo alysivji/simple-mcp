@@ -23,10 +23,7 @@ This is the highest-risk work. Build the smallest proof of behavior, not a gener
 - [x] Implement a minimal MCP-to-MCP proxy with a stable client-facing identity. Connect a test client, enumerate tools and invoke the fixture.
 - [x] Switch the same logical server from profile A to profile B without restarting or reconnecting the downstream agent/client. Verify the same tool invokes B.
 - [x] Trigger failed initialization and verify the old target remains usable; exercise a call in flight during a switch. Verify upstream process cleanup.
-- [ ] (Folded into 0.3) Inspect actual Claude Code and Codex behavior: stable tool identity, inventory refresh when tool sets differ, changes at turn boundaries, cancellation, and any client-specific limitations. Record tested client/SDK versions and protocol revisions.
 - [x] Try the real Chrome DevTools MCP server with headless and desktop browser configurations; remotely connected browser if available. Verify the user can keep the same agent conversation and select the next browser without assuming tab or session state transfers. Do not require a live browser for normal CI.
-- [ ] (Deferred to P2) Try a minimal Vercel TUI list and profile selector (no runtime duplication).
-- [ ] Time-box scriptc feasibility: independently check TUI, CLI, SDK, and subprocess/IPC dependencies; record supported/unsupported components, package size, and startup/idle measurements if easily obtainable.
 
 **Done when:** automated fixture demonstrates successful switching, failed-switch recovery, and stable client identity; observed behavior against real clients and the browser is recorded, or blockers are explicitly documented. Decide transport and lifecycle contracts from the evidence before proceeding.
 
@@ -40,73 +37,81 @@ Validate [ADR 003](decisions/003-gateway-with-tool-search.md) before building it
 - [x] Generated `instructions` and per-server `usage` notes in search results.
 - [x] Session registration plus `simple-mcp sessions` and `switch --session`.
 - [x] Rebuild the supervisor as an actor ([ADR 004](decisions/004-actor-supervisor.md)): pure core plus Effect runtime. Fixes the close-during-switch leak; measured in the [spike notes](spike-0.3.md).
-- [ ] Follow-ups from ADR 004: record tracked PIDs for every live upstream (not only the current one), and a debug log of `msg → effects` per transition.
-- [ ] Run Claude Code (and Codex if available) on a fixed task set. Record whether it follows search → describe → call, extra round trips, behavior on `tools/list_changed`, and initial tool-context size with and without the gateway. (Initial tool-context size recorded in [spike notes](spike-0.3.md); live Claude Code / Codex runs pending.)
+- [ ] Follow-ups from ADR 004: record tracked PIDs for every live upstream (not only the current one, closing the SIGKILL-during-switch gap), and a debug log of `msg → effects` per transition.
+- [ ] Run Claude Code, Codex, and Antigravity (`agy`) on a fixed task set. Record whether each follows search → describe → call, extra round trips, behavior on `tools/list_changed`, and initial tool-context size with and without the gateway. (Initial tool-context size recorded in [spike notes](spike-0.3.md); live agent runs pending.)
 
 **Done when:** the measurements are recorded, and ADR 003 is accepted, revised, or rejected based on them.
 
-## P1 — v0.1: minimal usable runtime
+## P1 — MVP: day-to-day per-repo setup
 
-### 1.1 — Config and profile model
+Make simple-mcp usable day to day in Claude Code, Codex, and Antigravity (`agy`), with per-repo config at `.simple-mcp/config.toml` and Tilt + Chrome as the driving examples.
 
-- [ ] Define a versioned Zod schema for named logical servers, profiles, stdio commands/argument arrays, remote connection definitions, and defaults.
-- [ ] Specify durable defaults vs local selected-profile overrides and validation errors.
-- [ ] Add env/credential references, safe redaction, file permissions and atomic config updates; don't build a secrets vault.
-- [ ] Test malformed inputs, unknown server/profile, missing inputs, missing executables, and profile independence.
+### Groundwork
 
-### 1.2 — Runtime and management
+- [ ] Update this roadmap to match the current codebase and plan.
+- [ ] Test how Claude Code, Codex, and `agy` each start an MCP server from their per-repo config file (`.mcp.json`, `.codex/config.toml`, `.agents/mcp_config.json`): working directory, environment variable forwarding, and whether `agy`'s shared background server mixes up repos. Record tested versions and working setups in `docs/spike-agents.md`.
 
-- [x] Implement the upstream supervisor (lazy start, idle stop, crash restart with backoff), per-server serialized switches, call pinning and bounded cleanup.
-- [ ] Enforce gateway policy: `agentSelectable` profiles, argument validation against cached schemas, per-server/tool allow rules as needed.
-- [ ] Provide multiple logical servers behind one gateway endpoint with independent profile choices. Namespace tools as `server.tool`; support pinned servers.
-- [ ] Support the necessary stdio/HTTP upstream transports; scope client-facing transport support to verified needs.
-- [ ] Define the local management interface for list, profiles, status, switch, and shutdown. Keep it private to the workspace.
-- [ ] Keep upstream sessions and resources isolated; clearly document whether multiple clients share an upstream or have separate connections.
-- [ ] Handle SIGINT/SIGTERM and process/connection failures without orphaning owned subprocesses.
-- [ ] Only advertise protocol capabilities we implement and validate. Do not silently change in-flight targets.
+### 1.1 — Config, templates, and setup errors
 
-### 1.3 — CLI and dogfooding
+- [ ] Move repo config to `.simple-mcp/config.toml` (TOML format). Accept a repo folder or file in `serve --config <path>`, defaulting to `.simple-mcp/config.toml` in the working directory; show the resolved path in `status`, `sessions`, `check`, and setup errors.
+- [ ] Support `${VAR}` and `${VAR:-default}` templates in profile `args` and `env` (resolved at launch/comparison time so values stay out of cache keys and error messages).
+- [ ] Reject unknown keys and add rejection tests for malformed inputs, unknown server/profile, unset required variables, and missing executables.
+- [ ] Make `serve` always start and answer through its tools even when config is missing, unreadable, or invalid. Surface loud, specific setup errors (what is wrong, where, how to fix) in instructions, `status`, `check`, and affected tool calls; add profile/default context when an upstream tool errors.
 
-- [ ] Wire Citty commands for serve, add, list, sessions, profiles, switch, status, index and doctor; include useful errors and machine-readable status/output.
-- [ ] Add `import` and `install` for Claude Code and Codex (diff, dry run, preserve unrelated settings).
-- [ ] Dogfood headless/local/remote Chrome profiles on a developer machine and a disposable isolated workspace.
-- [ ] Verify a harness can provision and operate the runtime programmatically via CLI without knowing its internal architecture.
-- [ ] Record startup, idle memory, and dependency/install footprint; use observations to prioritize improvements.
+### 1.2 — Runtime, reload, and management
 
-**Release criterion:** a developer can add one simple-mcp entry to an MCP client, reach Chrome and other servers through search, choose headless or desktop/remote launch settings from the CLI, and continue the same conversation with predictable behavior. An automation can do the same non-interactively. No TUI or shared registry is required for this release.
+- [x] Implement the upstream supervisor (lazy start, idle stop, crash restart with backoff), per-server serialized switches, call pinning, and bounded cleanup.
+- [x] Provide multiple logical servers behind one gateway endpoint with independent profile choices and `server.tool` namespacing.
+- [x] Enforce `agentSelectable` profile policy and argument validation against cached schemas.
+- [x] Keep upstream sessions and resources isolated per session, and document the model.
+- [x] Handle SIGINT/SIGTERM and process/connection failures without orphaning owned subprocesses (the SIGKILL-during-switch gap is tracked under 0.3 follow-ups).
+- [x] Only advertise protocol capabilities we implement and validate; in-flight calls keep their target.
+- [ ] Reload `.simple-mcp/config.toml` automatically when it changes (checked on call, implemented as a supervisor actor message): restart only servers whose final launch settings changed, keep running servers on the last valid config if the file becomes unparseable, and show load time in `status`.
+- [ ] Fix tool search so multi-word queries like `open a web page` find `chrome.new_page`.
+- [ ] Add `shutdown` to the local management interface.
 
-## P2 — v0.2: usable interactive experience
+### 1.3 — Authoring, CLI, and agent validation
 
-- [ ] Add Vercel TUI with logical server list, profile list, active selection, observed status, and explicit switch actions.
-- [ ] Add simple create/edit profile forms and connection error/diagnostic views; redact secrets.
-- [ ] Use tui/prompt for small interactive flows where needed.
-- [ ] Keep CLI and TUI operations consistent, lazy-load UI dependencies; add headless UI tests.
-- [ ] Document keyboard shortcuts and usage, verify terminal resize behavior, and ensure non-TTY commands do not require prompts.
+- [ ] Generate a JSON Schema (with field descriptions) from the Zod config schema, commit it at a stable URL, and fail CI if out of date.
+- [ ] Add `simple-mcp init`, `simple-mcp check` (with machine-readable output), and `simple-mcp schema`.
+- [ ] Add an example `.simple-mcp/config.toml` covering Tilt and Chrome (headless, `my-chrome`, and remote URL from env) and document once-per-repo setup for Claude Code, Codex, and `agy` in the README.
+- [ ] Add a skill usable by all three agents covering authoring `.simple-mcp/config.toml`, running `check`, and handling setup errors.
+- [ ] Run end-to-end validation in Claude Code, Codex, and `agy` with Tilt and Chrome (profile switching, live config edit, and broken config); record results and settle ADR 003.
 
-**Done when:** a developer can switch and configure profiles without editing files manually, and the same operations remain scriptable.
+**Release criterion:** a developer can add one simple-mcp entry per repo in Claude Code, Codex, or `agy`, author `.simple-mcp/config.toml` with schema/CLI/skill support, reach Tilt and Chrome through search, switch profiles or edit the config without restarting the agent, and get actionable errors when setup is broken. Automated tests use fixtures only; live Tilt, Chrome, and agent runs stay opt-in.
 
-## P3 — v0.3: sharing and easy distribution
+## Later
 
-- [ ] Add configuration import/export with a reviewable preview and explicit trust gate before executing imported launch commands.
-- [ ] Investigate reuse/import of the MCP Registry's server.json metadata, including descriptions, typed argument/env requirements, choices and secrets.
-- [ ] Add reusable documented server templates and locally supplied parameter values; avoid maintaining a giant server catalog.
-- [ ] Support explicit Git-based team config import pinned to a tag or commit; no credentials in shared repo configs.
-- [ ] Provide guided setup for selected agent clients. Show a diff and preserve unrelated client settings; support dry run and idempotent updates.
-- [ ] Publish an owned npm package with an npx-friendly entry point, or document a direct installation path. Verify a packed install on a fresh supported environment; confirm package name and license before publishing.
-- [ ] If feasible, add native release artifacts without introducing duplicate implementations; do not block npm distribution.
+### Persistent servers (planned milestone)
 
-**Done when:** a new developer can adopt an approved shared config, supply their own credentials, and connect an agent using minimal setup.
+Keep upstream servers running after an agent session ends so open Chrome pages survive an agent restart and there is no second cold start. When a new session starts, reconnect to a running server if its final launch settings (including resolved environment variables) are unchanged, or start a new one if they changed.
 
-## Later / not committed
+Needs its own ADR. Open design questions to settle:
+- What owns the upstream processes in the background.
+- Whether two sessions may share one server (for example, the same Chrome tabs).
+- When unused servers stop.
+- How a person inspects and stops them.
+- How this replaces today's rule that a session cleans up everything it started.
 
-- Repository-scoped definitions and user/org/repo/runtime overrides with a clear trust and precedence model.
-- More upstream auth/transport/protocol capabilities as real use cases require them.
+### Terminal UI (much later)
+
+Add an interactive terminal UI after the MVP and persistent servers, calling the same management operations as the CLI (lazy-loaded, with headless tests and non-TTY CLI equivalents). `scriptc` is dropped.
+
+### Other deferred items
+
+- Declared options with types and explanations, and precedence between several sources.
+- The agent or CLI setting option values during a session.
+- Community-provided server definitions and reusable templates.
+- Additional CLI commands: `add`, `list`, `doctor`, `import`, and `install` (for now, each agent's own setup is documented).
+- Remote/HTTP upstream connections, config writes, pinned servers, and per-tool allow rules.
+- Agents other than Claude Code, Codex, and `agy`.
+- One install covering every repo on a machine, user-level config, and merging it with a repository's config.
+- Other files in `.simple-mcp/`, such as personal overrides, and searching parent folders for a config file.
+- Listing the published JSON Schema in the public SchemaStore catalog.
+- Team config sharing (Git-based import with explicit trust gate) and npm publishing.
 - Semantic (embedding) search if keyword search proves insufficient.
-- A shared HTTP daemon if sharing upstreams across agent sessions becomes necessary.
-- Additional agent-client adapters and native distribution targets.
-- Improved health, reconnect, observability and diagnostics; no forced body capture.
-- Workspace-level user approval/authorization enhancements as needed.
+- Improved health, reconnect, observability, and diagnostics.
 
-## Explicitly defer
+## Explicitly defer / not planned
 
-Public marketplaces, a hosted SaaS control plane, database-backed configuration, distributed routing, container orchestration, full agent management, and wholesale rewrites. This project is meant to be a small utility that works for us, not an attempt to replace every other MCP gateway.
+Public marketplaces, a hosted SaaS control plane, database-backed configuration, distributed routing, container orchestration, full agent management, and wholesale rewrites. Also not planned: one `serve` process covering several repositories, simple-mcp repairing config files by itself, diagnosing problems inside upstream servers beyond passing on errors with context, picking up environment variable changes in a running session, template logic beyond `${VAR}` / `${VAR:-default}`, or starting/managing Tilt. This project is meant to be a small utility that works for us, not an attempt to replace every other MCP gateway.
