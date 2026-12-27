@@ -1,6 +1,12 @@
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
-import { type LoadConfigOptions, loadConfigLenient, type Profile } from "./config.js";
+import {
+  type LoadConfigOptions,
+  loadConfigLenient,
+  loadLayeredConfig,
+  type Profile,
+  type ResolveConfigOptions,
+} from "./config.js";
 import {
   commandNotFoundError,
   findTomlLine,
@@ -137,4 +143,69 @@ export async function checkConfig(
     errors,
     formatted: errors.map(formatSetupError),
   };
+}
+
+export type LayeredCheckResult = CheckResult & {
+  globalConfig: { path: string; exists: boolean };
+  repoConfig?: { path: string; exists: boolean };
+};
+
+/**
+ * Validate both the global config and the optional repo config without starting any server.
+ * Reports every problem at once, naming the file behind each problem.
+ */
+export async function checkLayeredConfig(
+  explicit?: string,
+  opts?: ResolveConfigOptions,
+): Promise<LayeredCheckResult> {
+  const env = opts?.env ?? process.env;
+  const loaded = await loadLayeredConfig(explicit, opts);
+  const errors: SetupError[] = [...loaded.fileErrors, ...Object.values(loaded.serverErrors).flat()];
+
+  for (const [serverName, srv] of Object.entries(loaded.config.servers)) {
+    const source = loaded.serverSources[serverName];
+    const srvConfigPath = source?.configPath ?? loaded.configPath;
+    const rawText =
+      source?.scope === "global"
+        ? loaded.globalConfig.rawText
+        : source?.scope === "repo"
+          ? loaded.repoConfig?.rawText
+          : loaded.rawText;
+
+    for (const [profileName, profile] of Object.entries(srv.profiles)) {
+      errors.push(
+        ...checkProfileSetup({
+          configPath: srvConfigPath,
+          server: serverName,
+          profileName,
+          profile,
+          ...(rawText !== undefined ? { rawText } : {}),
+          env,
+        }),
+      );
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    configPath: loaded.configPath,
+    globalConfig: { path: loaded.globalPath, exists: loaded.globalFound },
+    ...(loaded.repoPath ? { repoConfig: { path: loaded.repoPath, exists: loaded.repoFound } } : {}),
+    errors,
+    formatted: errors.map(formatSetupError),
+  };
+}
+
+/** Format a `LayeredCheckResult` for readable terminal output. */
+export function formatCheckResult(result: LayeredCheckResult): string {
+  if (!result.ok) {
+    return result.formatted.join("\n\n");
+  }
+  const checked: string[] = [];
+  if (result.globalConfig.exists) checked.push(`global: ${result.globalConfig.path}`);
+  if (result.repoConfig?.exists) checked.push(`repo: ${result.repoConfig.path}`);
+  if (checked.length === 0) {
+    return "OK: no config files found (global or repo)";
+  }
+  return `OK (${checked.join(", ")})`;
 }

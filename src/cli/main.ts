@@ -47,11 +47,18 @@ export const main = defineCommand({
     }),
     init: defineCommand({
       meta: { description: "Create a starter .simple-mcp/config.toml (never overwrites)" },
-      args: { ...configArg },
+      args: {
+        ...configArg,
+        global: {
+          type: "boolean",
+          description: "Create the global config at ~/.simple-mcp/config.toml",
+          default: false,
+        },
+      },
       async run({ args }) {
-        const { resolveConfigPath } = await import("../config/config.js");
+        const { globalConfigPath, resolveConfigPath } = await import("../config/config.js");
         const { initConfigFile } = await import("../config/init.js");
-        const target = resolveConfigPath(args.config);
+        const target = args.global ? globalConfigPath() : resolveConfigPath(args.config);
         try {
           await initConfigFile(target);
           console.log(`Created ${target}`);
@@ -61,10 +68,9 @@ export const main = defineCommand({
         }
       },
     }),
-    check: defineCommand({
+    list: defineCommand({
       meta: {
-        description:
-          "Validate .simple-mcp/config.toml and report all problems without starting servers",
+        description: "Show config files in use, each server's source, and any replaced global servers",
       },
       args: {
         ...configArg,
@@ -75,19 +81,35 @@ export const main = defineCommand({
         },
       },
       async run({ args }) {
-        const { discoverConfigPath } = await import("../config/config.js");
-        const { checkConfig } = await import("../config/check.js");
-        const discovery = discoverConfigPath(args.config);
-        const result = await checkConfig(discovery.configPath, process.env, {
-          searchedDirs: discovery.searchedDirs,
-          ...(discovery.repoRoot ? { repoRoot: discovery.repoRoot } : {}),
-        });
+        const { formatListResult, listConfigs } = await import("../config/list.js");
+        const result = await listConfigs(args.config);
         if (args.json) {
           console.log(JSON.stringify(result, null, 2));
-        } else if (result.ok) {
-          console.log(`OK: ${result.configPath}`);
         } else {
-          console.log(result.formatted.join("\n\n"));
+          console.log(formatListResult(result));
+        }
+      },
+    }),
+    check: defineCommand({
+      meta: {
+        description:
+          "Validate global and repo .simple-mcp/config.toml files without starting servers",
+      },
+      args: {
+        ...configArg,
+        json: {
+          type: "boolean",
+          description: "Output machine-readable JSON",
+          default: false,
+        },
+      },
+      async run({ args }) {
+        const { checkLayeredConfig, formatCheckResult } = await import("../config/check.js");
+        const result = await checkLayeredConfig(args.config);
+        if (args.json) {
+          console.log(JSON.stringify(result, null, 2));
+        } else {
+          console.log(formatCheckResult(result));
         }
         if (!result.ok) {
           process.exitCode = 1;
