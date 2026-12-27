@@ -1,4 +1,4 @@
-import { existsSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, extname, join, resolve } from "node:path";
@@ -116,6 +116,30 @@ export type Config = z.infer<typeof ConfigSchema>;
 export type ResolveConfigOptions = {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+};
+
+export type ConfigScope = "global" | "repo";
+
+export type ServerSource = {
+  scope: ConfigScope;
+  configPath: string;
+};
+
+export type ReplacedServer = {
+  name: string;
+  globalPath: string;
+  repoPath: string;
+};
+
+export type ResolvedConfigSources = {
+  globalPath: string;
+  globalFound: boolean;
+  repoPath?: string;
+  repoFound: boolean;
+  repoExplicit: boolean;
+  searchedDirs: string[];
+  repoRoot?: string;
 };
 
 export type ConfigDiscovery = {
@@ -234,12 +258,83 @@ export function resolveConfigPath(explicit?: string, opts?: ResolveConfigOptions
   return discoverConfigPath(explicit, opts).configPath;
 }
 
+function pathsEqual(a: string, b: string): boolean {
+  const ra = resolve(a);
+  const rb = resolve(b);
+  if (ra === rb) return true;
+  try {
+    return realpathSync(ra) === realpathSync(rb);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolve the global config path (`~/.simple-mcp/config.toml`).
+ * Respects `opts.homeDir`, `opts.env.HOME`, and `os.homedir()`.
+ */
+export function globalConfigPath(opts?: ResolveConfigOptions): string {
+  const env = opts?.env ?? process.env;
+  const home = opts?.homeDir ?? env.SIMPLE_MCP_HOME ?? env.HOME ?? homedir();
+  return resolve(home, CONFIG_REL_PATH);
+}
+
+/**
+ * Discover both the global config (`~/.simple-mcp/config.toml`) and the optional
+ * repo config (closest `.simple-mcp/config.toml` up to the git root, or explicit `--config` / `SIMPLE_MCP_CONFIG`).
+ *
+ * When starting in the home directory without an explicit config, `~/.simple-mcp/config.toml`
+ * is treated as the global config only so it is never loaded twice.
+ */
+export function discoverConfigSources(
+  explicit?: string,
+  opts?: ResolveConfigOptions,
+): ResolvedConfigSources {
+  const gPath = globalConfigPath(opts);
+  const gFound = isExistingFile(gPath);
+  const repo = discoverConfigPath(explicit, opts);
+
+  const sameAsGlobal = pathsEqual(repo.configPath, gPath);
+  if (sameAsGlobal && !repo.explicit) {
+    return {
+      globalPath: gPath,
+      globalFound: gFound,
+      repoFound: false,
+      repoExplicit: false,
+      searchedDirs: repo.searchedDirs,
+      ...(repo.repoRoot ? { repoRoot: repo.repoRoot } : {}),
+    };
+  }
+
+  return {
+    globalPath: gPath,
+    globalFound: gFound,
+    ...(repo.found || repo.explicit ? { repoPath: repo.configPath } : {}),
+    repoFound: repo.found,
+    repoExplicit: repo.explicit,
+    searchedDirs: repo.searchedDirs,
+    ...(repo.repoRoot ? { repoRoot: repo.repoRoot } : {}),
+  };
+}
+
 export type LoadedConfig = {
   configPath: string;
   config: Config;
   fileErrors: SetupError[];
   serverErrors: Record<string, SetupError[]>;
   rawText?: string;
+};
+
+export type LoadedLayeredConfig = LoadedConfig & {
+  globalPath: string;
+  globalFound: boolean;
+  repoPath?: string;
+  repoFound: boolean;
+  repoExplicit: boolean;
+  serverSources: Record<string, ServerSource>;
+  replacedServers: ReplacedServer[];
+  globalConfig: LoadedConfig;
+  repoConfig?: LoadedConfig;
 };
 
 function zodIssuesToSetupErrors(
@@ -416,6 +511,114 @@ export async function loadConfigLenient(
     fileErrors,
     serverErrors,
     rawText: raw,
+  };
+}
+
+function emptyLoadedConfig(path: string): LoadedConfig {
+  return {
+    configPath: path,
+    config: { version: 1, servers: {} },
+    fileErrors: [],
+    serverErrors: {},
+  };
+}
+
+/**
+ * Load both the global config (`~/.simple-mcp/config.toml`) and the optional repo config,
+ * combining them so repo servers replace whole global servers with the same name.
+ *
+ * - Missing global or discovered repo file is NOT an error.
+ * - An explicit `--config` / `SIMPLE_MCP_CONFIG` path that does not exist IS an error.
+ * - A broken repo server with the same name as a global server shadows the global server
+ *   and surfaces its error rather than falling back.
+ * - A broken repo file leaves valid global servers working while reporting the repo file error.
+ */
+export async function loadLayeredConfig(
+  explicit?: string,
+  opts?: ResolveConfigOptions,
+): Promise<LoadedLayeredConfig> {
+  const sources = discoverConfigSources(explicit, opts);
+
+  const globalConfig = sources.globalFound
+    ? await loadConfigLenient(sources.globalPath)
+    : emptyLoadedConfig(sources.globalPath);
+
+  const loadRepo =
+    sources.repoPath !== undefined &&
+    (sources.repoExplicit || sources.repoFound) &&
+    !(sources.repoFound && pathsEqual(sources.repoPath, sources.globalPath));
+
+  const repoConfig =
+    loadRepo && sources.repoPath
+      ? await loadConfigLenient(sources.repoPath, {
+          searchedDirs: sources.searchedDirs,
+          ...(sources.repoRoot ? { repoRoot: sources.repoRoot } : {}),
+        })
+      : undefined;
+
+  const servers: Record<string, ServerConfig> = { ...globalConfig.config.servers };
+  const serverSources: Record<string, ServerSource> = {};
+  const serverErrors: Record<string, SetupError[]> = {};
+  const replacedServers: ReplacedServer[] = [];
+
+  for (const name of Object.keys(globalConfig.config.servers)) {
+    serverSources[name] = { scope: "global", configPath: sources.globalPath };
+  }
+  for (const [name, errs] of Object.entries(globalConfig.serverErrors)) {
+    serverErrors[name] = errs;
+    serverSources[name] = { scope: "global", configPath: sources.globalPath };
+  }
+
+  if (repoConfig) {
+    const hadGlobal = (name: string) =>
+      name in globalConfig.config.servers || name in globalConfig.serverErrors;
+
+    for (const [name, serverCfg] of Object.entries(repoConfig.config.servers)) {
+      if (hadGlobal(name)) {
+        replacedServers.push({
+          name,
+          globalPath: sources.globalPath,
+          repoPath: repoConfig.configPath,
+        });
+        delete serverErrors[name];
+      }
+      servers[name] = serverCfg;
+      serverSources[name] = { scope: "repo", configPath: repoConfig.configPath };
+    }
+
+    for (const [name, errs] of Object.entries(repoConfig.serverErrors)) {
+      if (hadGlobal(name)) {
+        replacedServers.push({
+          name,
+          globalPath: sources.globalPath,
+          repoPath: repoConfig.configPath,
+        });
+      }
+      delete servers[name];
+      serverErrors[name] = errs;
+      serverSources[name] = { scope: "repo", configPath: repoConfig.configPath };
+    }
+  }
+
+  const fileErrors = [...globalConfig.fileErrors, ...(repoConfig?.fileErrors ?? [])];
+  const primaryPath =
+    sources.repoPath ??
+    (sources.globalFound ? sources.globalPath : discoverConfigPath(explicit, opts).configPath);
+
+  return {
+    configPath: primaryPath,
+    config: { version: 1, servers },
+    fileErrors,
+    serverErrors,
+    globalPath: sources.globalPath,
+    globalFound: sources.globalFound,
+    ...(sources.repoPath ? { repoPath: sources.repoPath } : {}),
+    repoFound: sources.repoFound,
+    repoExplicit: sources.repoExplicit,
+    serverSources,
+    replacedServers,
+    globalConfig,
+    ...(repoConfig ? { repoConfig } : {}),
   };
 }
 

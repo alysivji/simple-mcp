@@ -5,8 +5,10 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   discoverConfigPath,
+  globalConfigPath,
   loadConfig,
   loadConfigLenient,
+  loadLayeredConfig,
   resolveConfigPath,
 } from "../src/config/config.js";
 import { formatSetupError, missingEnvVarError } from "../src/config/errors.js";
@@ -336,5 +338,266 @@ describe("schema/v1.json", () => {
       }
     }
     assertPropertiesDescribed(parsed);
+  });
+});
+
+describe("loadLayeredConfig", () => {
+  async function writeGlobal(home: string, content: string): Promise<string> {
+    const p = join(home, ".simple-mcp", "config.toml");
+    await mkdir(join(home, ".simple-mcp"), { recursive: true });
+    await writeFile(p, content);
+    return p;
+  }
+
+  async function writeRepo(repoDir: string, content: string): Promise<string> {
+    const p = join(repoDir, ".simple-mcp", "config.toml");
+    await mkdir(join(repoDir, ".simple-mcp"), { recursive: true });
+    await writeFile(p, content);
+    return p;
+  }
+
+  it("loads global only from a repo root, a subfolder, and a non-git folder", async () => {
+    const home = join(dir, "home");
+    const gPath = await writeGlobal(
+      home,
+      `version = 1
+[servers.chrome]
+default = "headless"
+[servers.chrome.profiles.headless]
+command = "chrome-global"
+`,
+    );
+    const repo = join(dir, "repo");
+    const sub = join(repo, "apps", "web");
+    const nonGit = join(dir, "scratch");
+    await mkdir(join(repo, ".git"), { recursive: true });
+    await mkdir(sub, { recursive: true });
+    await mkdir(nonGit, { recursive: true });
+
+    for (const cwd of [repo, sub, nonGit]) {
+      const loaded = await loadLayeredConfig(undefined, { cwd, homeDir: home, env: {} });
+      expect(loaded.fileErrors).toEqual([]);
+      expect(loaded.serverErrors).toEqual({});
+      expect(loaded.globalFound).toBe(true);
+      expect(loaded.repoFound).toBe(false);
+      expect(loaded.repoPath).toBeUndefined();
+      expect(Object.keys(loaded.config.servers)).toEqual(["chrome"]);
+      expect(loaded.serverSources.chrome).toEqual({ scope: "global", configPath: gPath });
+      expect(loaded.replacedServers).toEqual([]);
+    }
+  });
+
+  it("loads repo only when no global config exists", async () => {
+    const home = join(dir, "empty-home");
+    const repo = join(dir, "repo");
+    await mkdir(join(repo, ".git"), { recursive: true });
+    const rPath = await writeRepo(
+      repo,
+      `version = 1
+[servers.tilt]
+default = "local"
+[servers.tilt.profiles.local]
+command = "tilt-mcp"
+`,
+    );
+
+    const loaded = await loadLayeredConfig(undefined, { cwd: repo, homeDir: home, env: {} });
+    expect(loaded.fileErrors).toEqual([]);
+    expect(loaded.globalFound).toBe(false);
+    expect(loaded.repoFound).toBe(true);
+    expect(loaded.repoPath).toBe(rPath);
+    expect(Object.keys(loaded.config.servers)).toEqual(["tilt"]);
+    expect(loaded.serverSources.tilt).toEqual({ scope: "repo", configPath: rPath });
+    expect(loaded.replacedServers).toEqual([]);
+  });
+
+  it("combines global and repo configs and replaces the whole global server on same name", async () => {
+    const home = join(dir, "home");
+    const gPath = await writeGlobal(
+      home,
+      `version = 1
+[servers.chrome]
+default = "headless"
+description = "Global chrome"
+[servers.chrome.profiles.headless]
+command = "chrome-global"
+[servers.chrome.profiles.desktop]
+command = "chrome-desktop"
+
+[servers.globalOnly]
+default = "main"
+[servers.globalOnly.profiles.main]
+command = "g-only"
+`,
+    );
+    const repo = join(dir, "repo");
+    await mkdir(join(repo, ".git"), { recursive: true });
+    const rPath = await writeRepo(
+      repo,
+      `version = 1
+[servers.chrome]
+default = "repoMode"
+[servers.chrome.profiles.repoMode]
+command = "chrome-repo"
+
+[servers.repoOnly]
+default = "main"
+[servers.repoOnly.profiles.main]
+command = "r-only"
+`,
+    );
+
+    const loaded = await loadLayeredConfig(undefined, { cwd: repo, homeDir: home, env: {} });
+    expect(loaded.fileErrors).toEqual([]);
+    expect(Object.keys(loaded.config.servers).sort()).toEqual([
+      "chrome",
+      "globalOnly",
+      "repoOnly",
+    ]);
+    // Whole-server replacement: no description or profiles inherited from global.
+    expect(loaded.config.servers.chrome?.description).toBeUndefined();
+    expect(Object.keys(loaded.config.servers.chrome?.profiles ?? {})).toEqual(["repoMode"]);
+    expect(loaded.serverSources.chrome).toEqual({ scope: "repo", configPath: rPath });
+    expect(loaded.serverSources.globalOnly).toEqual({ scope: "global", configPath: gPath });
+    expect(loaded.serverSources.repoOnly).toEqual({ scope: "repo", configPath: rPath });
+    expect(loaded.replacedServers).toEqual([
+      { name: "chrome", globalPath: gPath, repoPath: rPath },
+    ]);
+  });
+
+  it("succeeds with empty servers when neither global nor repo config exists", async () => {
+    const home = join(dir, "empty-home");
+    const nonGit = join(dir, "empty-dir");
+    await mkdir(nonGit, { recursive: true });
+
+    const loaded = await loadLayeredConfig(undefined, { cwd: nonGit, homeDir: home, env: {} });
+    expect(loaded.fileErrors).toEqual([]);
+    expect(loaded.serverErrors).toEqual({});
+    expect(loaded.globalFound).toBe(false);
+    expect(loaded.repoFound).toBe(false);
+    expect(loaded.config.servers).toEqual({});
+  });
+
+  it("treats explicit --config or SIMPLE_MCP_CONFIG as repo file while still adding global", async () => {
+    const home = join(dir, "home");
+    const gPath = await writeGlobal(
+      home,
+      `version = 1
+[servers.globalSrv]
+default = "a"
+[servers.globalSrv.profiles.a]
+command = "g"
+`,
+    );
+    const customFile = join(dir, "custom.toml");
+    await writeFile(
+      customFile,
+      `version = 1
+[servers.customSrv]
+default = "a"
+[servers.customSrv.profiles.a]
+command = "c"
+`,
+    );
+
+    const byFlag = await loadLayeredConfig(customFile, { cwd: dir, homeDir: home, env: {} });
+    expect(byFlag.fileErrors).toEqual([]);
+    expect(Object.keys(byFlag.config.servers).sort()).toEqual(["customSrv", "globalSrv"]);
+    expect(byFlag.serverSources.globalSrv).toEqual({ scope: "global", configPath: gPath });
+    expect(byFlag.serverSources.customSrv).toEqual({ scope: "repo", configPath: customFile });
+
+    const byEnv = await loadLayeredConfig(undefined, {
+      cwd: dir,
+      homeDir: home,
+      env: { SIMPLE_MCP_CONFIG: customFile },
+    });
+    expect(byEnv.fileErrors).toEqual([]);
+    expect(Object.keys(byEnv.config.servers).sort()).toEqual(["customSrv", "globalSrv"]);
+
+    // Explicit missing path is still an error.
+    const missing = await loadLayeredConfig(join(dir, "does-not-exist.toml"), {
+      cwd: dir,
+      homeDir: home,
+      env: {},
+    });
+    expect(missing.fileErrors).toHaveLength(1);
+    expect(missing.fileErrors[0]?.code).toBe("config_missing");
+  });
+
+  it("loads global config only once when starting in the home directory", async () => {
+    const home = join(dir, "home");
+    const gPath = await writeGlobal(
+      home,
+      `version = 1
+[servers.chrome]
+default = "a"
+[servers.chrome.profiles.a]
+command = "c"
+`,
+    );
+
+    const loaded = await loadLayeredConfig(undefined, { cwd: home, homeDir: home, env: {} });
+    expect(globalConfigPath({ homeDir: home })).toBe(gPath);
+    expect(loaded.globalFound).toBe(true);
+    expect(loaded.repoFound).toBe(false);
+    expect(loaded.repoPath).toBeUndefined();
+    expect(loaded.replacedServers).toEqual([]);
+    expect(loaded.serverSources.chrome).toEqual({ scope: "global", configPath: gPath });
+  });
+
+  it("shows a broken repo server error instead of falling back to a global server with the same name", async () => {
+    const home = join(dir, "home");
+    const gPath = await writeGlobal(
+      home,
+      `version = 1
+[servers.chrome]
+default = "a"
+[servers.chrome.profiles.a]
+command = "global-chrome"
+`,
+    );
+    const repo = join(dir, "repo");
+    await mkdir(join(repo, ".git"), { recursive: true });
+    const rPath = await writeRepo(
+      repo,
+      `version = 1
+[servers.chrome]
+default = "missing"
+[servers.chrome.profiles.a]
+command = "repo-chrome"
+`,
+    );
+
+    const loaded = await loadLayeredConfig(undefined, { cwd: repo, homeDir: home, env: {} });
+    expect(loaded.config.servers.chrome).toBeUndefined();
+    expect(loaded.serverErrors.chrome).toHaveLength(1);
+    expect(loaded.serverErrors.chrome?.[0]?.configPath).toBe(rPath);
+    expect(loaded.serverSources.chrome).toEqual({ scope: "repo", configPath: rPath });
+    expect(loaded.replacedServers).toEqual([
+      { name: "chrome", globalPath: gPath, repoPath: rPath },
+    ]);
+  });
+
+  it("keeps global servers working when the repo config file has a syntax error", async () => {
+    const home = join(dir, "home");
+    const gPath = await writeGlobal(
+      home,
+      `version = 1
+[servers.chrome]
+default = "a"
+[servers.chrome.profiles.a]
+command = "global-chrome"
+`,
+    );
+    const repo = join(dir, "repo");
+    await mkdir(join(repo, ".git"), { recursive: true });
+    const rPath = await writeRepo(repo, "version = 1\n[servers.broken\n");
+
+    const loaded = await loadLayeredConfig(undefined, { cwd: repo, homeDir: home, env: {} });
+    expect(loaded.fileErrors).toHaveLength(1);
+    expect(loaded.fileErrors[0]?.code).toBe("toml_syntax");
+    expect(loaded.fileErrors[0]?.configPath).toBe(rPath);
+    expect(Object.keys(loaded.config.servers)).toEqual(["chrome"]);
+    expect(loaded.serverSources.chrome).toEqual({ scope: "global", configPath: gPath });
   });
 });
