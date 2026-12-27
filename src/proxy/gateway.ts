@@ -154,12 +154,17 @@ export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: Gate
   const serverErrors =
     opts?.serverErrors ?? (isLoadedConfig(configOrLoaded) ? configOrLoaded.serverErrors : {});
 
+  const rawText =
+    opts?.rawText ?? (isLoadedConfig(configOrLoaded) ? configOrLoaded.rawText : undefined);
+
   const trackedUpstreams: Record<string, SessionTrackedUpstream> = {};
   const supervisors = new Map<string, ServerSupervisor>();
   for (const [name, srvConfig] of Object.entries(config.servers)) {
     supervisors.set(
       name,
       createServerSupervisor(name, srvConfig, {
+        ...(configPath ? { configPath } : {}),
+        ...(rawText ? { rawText } : {}),
         onTrackedProcessesChange: (tracked) => {
           if (tracked && tracked.processes.length > 0) {
             trackedUpstreams[name] = tracked;

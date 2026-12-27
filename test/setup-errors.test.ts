@@ -147,4 +147,105 @@ command = "echo"
     expect(goodCall.isError).toBe(false);
     expect(goodCall.text).toBe("GOOD");
   });
+
+  it("explains command not found, startup exit with redacted stderr, and startup timeout", async () => {
+    const cfgPath = join(dir, "launch.toml");
+    const secret = "super-secret-env-token-98765";
+    await writeFile(
+      cfgPath,
+      `
+version = 1
+
+[servers.nocmd]
+default = "a"
+[servers.nocmd.profiles.a]
+command = "no-such-cmd-simple-mcp-test"
+
+[servers.crashes]
+default = "a"
+[servers.crashes.profiles.a]
+command = ${JSON.stringify(process.execPath)}
+args = ["-e", "console.error('fatal: bad token ' + process.env.MY_SECRET); process.exit(1)"]
+env = { MY_SECRET = "\${MY_SECRET}" }
+
+[servers.hangs]
+default = "a"
+startTimeout = 200
+[servers.hangs.profiles.a]
+command = ${JSON.stringify(process.execPath)}
+args = ["-e", "setInterval(() => {}, 10000)"]
+`,
+    );
+
+    const client = await connectGateway(cfgPath, { MY_SECRET: secret });
+
+    const nocmdRes = await callGateway(client, "call_tool", { name: "nocmd.x", arguments: {} });
+    expect(nocmdRes.isError).toBe(true);
+    expect(nocmdRes.text).toContain("SIMPLE-MCP SETUP ERROR:");
+    expect(nocmdRes.text).toContain("no-such-cmd-simple-mcp-test");
+    expect(nocmdRes.text).toContain("not found on PATH");
+    expect(nocmdRes.text).not.toContain("Connection closed");
+
+    const crashRes = await callGateway(client, "call_tool", { name: "crashes.x", arguments: {} });
+    expect(crashRes.isError).toBe(true);
+    expect(crashRes.text).toContain("SIMPLE-MCP SETUP ERROR:");
+    expect(crashRes.text).toContain("fatal: bad token [REDACTED]");
+    expect(crashRes.text).not.toContain(secret);
+
+    const hangRes = await callGateway(client, "call_tool", { name: "hangs.x", arguments: {} });
+    expect(hangRes.isError).toBe(true);
+    expect(hangRes.text).toContain("SIMPLE-MCP SETUP ERROR:");
+    expect(hangRes.text).toContain("timed out during startup");
+  });
+
+  it("annotates upstream tool errors with active profile and defaulted variables, redacting env secrets", async () => {
+    const errServerPath = join(dir, "err-server.mjs");
+    await writeFile(
+      errServerPath,
+      `
+import { Server } from ${JSON.stringify(join(root, "node_modules/@modelcontextprotocol/sdk/dist/esm/server/index.js"))};
+import { StdioServerTransport } from ${JSON.stringify(join(root, "node_modules/@modelcontextprotocol/sdk/dist/esm/server/stdio.js"))};
+import { CallToolRequestSchema, ListToolsRequestSchema } from ${JSON.stringify(join(root, "node_modules/@modelcontextprotocol/sdk/dist/esm/types.js"))};
+const server = new Server({ name: "err-fx", version: "0.0.0" }, { capabilities: { tools: {} } });
+server.setRequestHandler(ListToolsRequestSchema, async () => ({
+  tools: [{ name: "fail", description: "Always fails", inputSchema: { type: "object", properties: {} } }],
+}));
+server.setRequestHandler(CallToolRequestSchema, async () => ({
+  isError: true,
+  content: [{ type: "text", text: "No tilt apiserver found (token=" + process.env.API_SECRET + ")" }],
+}));
+await server.connect(new StdioServerTransport());
+`,
+    );
+
+    const cfgPath = join(dir, "tilt-err.toml");
+    const secret = "secret-api-token-54321";
+    await writeFile(
+      cfgPath,
+      `
+version = 1
+
+[servers.tilt]
+default = "local"
+[servers.tilt.profiles.local]
+command = ${JSON.stringify(process.execPath)}
+args = [${JSON.stringify(errServerPath)}]
+env = { TILT_PORT = "\${TILT_PORT:-10350}", API_SECRET = "\${API_SECRET}" }
+`,
+    );
+
+    const client = await connectGateway(cfgPath, { API_SECRET: secret });
+    const res = (await client.callTool({
+      name: "call_tool",
+      arguments: { name: "tilt.fail", arguments: {} },
+    })) as { isError?: boolean; content: { text: string }[] };
+    const fullText = res.content.map((c) => c.text).join("\n");
+
+    expect(res.isError).toBe(true);
+    expect(fullText).toContain("No tilt apiserver found");
+    expect(fullText).toContain('profile "local"');
+    expect(fullText).toContain("TILT_PORT=10350");
+    expect(fullText).not.toContain(secret);
+    expect(fullText).toContain("[REDACTED]");
+  });
 });

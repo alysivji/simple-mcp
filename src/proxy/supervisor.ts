@@ -26,6 +26,7 @@ import {
 import {
   connectUpstream,
   DEFAULT_SHUTDOWN_GRACE_MS,
+  redactEnvValues,
   refreshTrackedProcesses,
   type TrackedProcess,
   terminateUpstream,
@@ -47,6 +48,8 @@ export type ServerStatus = {
 export type SupervisorOptions = {
   now?: () => number;
   shutdownGraceMs?: number;
+  configPath?: string;
+  rawText?: string;
   onTrackedProcessesChange?: (tracked: { processes: TrackedProcess[] } | null) => void;
 };
 
@@ -54,6 +57,42 @@ const DEFAULT_START_TIMEOUT_MS = 30_000;
 const CALL_TIMEOUT_MS = 5 * 60_000;
 
 const log = (msg: string) => process.stderr.write(`[simple-mcp] ${msg}\n`);
+
+function formatToolErrorContext(serverName: string, upstream: Upstream): string {
+  const parts = [`server "${serverName}"`, `profile "${upstream.profile}"`];
+  if (upstream.defaultedVars.length > 0) {
+    const defaults = upstream.defaultedVars
+      .map((d) => `${d.variable}=${d.defaultValue}`)
+      .join(", ");
+    parts.push(`defaulted variables: ${defaults}`);
+  }
+  return `[simple-mcp context: ${parts.join(", ")}]`;
+}
+
+function annotateToolError(
+  serverName: string,
+  upstream: Upstream,
+  result: Awaited<ReturnType<Upstream["client"]["callTool"]>>,
+): Awaited<ReturnType<Upstream["client"]["callTool"]>> {
+  if (!result || typeof result !== "object" || !("isError" in result) || !result.isError) {
+    return result;
+  }
+  const content = Array.isArray(result.content)
+    ? result.content.map((item) => {
+        if (
+          item &&
+          typeof item === "object" &&
+          item.type === "text" &&
+          typeof item.text === "string"
+        ) {
+          return { ...item, text: redactEnvValues(item.text, upstream.envValues) };
+        }
+        return item;
+      })
+    : [];
+  content.push({ type: "text" as const, text: formatToolErrorContext(serverName, upstream) });
+  return { ...result, content };
+}
 
 type Reply = { resolve: (value: unknown) => void; reject: (err: Error) => void };
 type CallRequest = { tool: string; args: Record<string, unknown>; signal?: AbortSignal };
@@ -147,6 +186,9 @@ export function createServerSupervisor(
           connectUpstream(profileName, profile, {
             startTimeoutMs,
             shutdownGraceMs: profile.shutdownGraceMs ?? defaultShutdownGraceMs,
+            serverName,
+            ...(opts?.configPath ? { configPath: opts.configPath } : {}),
+            ...(opts?.rawText ? { rawText: opts.rawText } : {}),
           }).then(
             (upstream) => ({ ok: true as const, upstream }),
             (err: unknown) => ({
@@ -214,10 +256,16 @@ export function createServerSupervisor(
           },
         );
         if (!upstream.closed) await refreshTrackedProcesses(upstream);
-        settle(id, { value: result });
+        const finalResult = annotateToolError(serverName, upstream, result);
+        settle(id, { value: finalResult });
         send({ type: "callDone", gen, id, ok: true });
       } catch (err) {
-        settle(id, { error: err instanceof Error ? err : new Error(String(err)) });
+        const msg = redactEnvValues(
+          err instanceof Error ? err.message : String(err),
+          upstream.envValues,
+        );
+        const context = formatToolErrorContext(serverName, upstream);
+        settle(id, { error: new Error(`${msg}\n${context}`) });
         send({ type: "callDone", gen, id, ok: false });
       } finally {
         upstream.inFlight--;
