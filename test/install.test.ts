@@ -5,6 +5,11 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { buildServeEntry, releaseTarballUrl } from "../src/config/install.js";
+import { version } from "../src/version.js";
+
+const expectedServe = buildServeEntry();
+const expectedUrl = releaseTarballUrl(version);
 
 const run = promisify(execFile);
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -126,8 +131,7 @@ describe("simple-mcp install", () => {
     expect(updated.mcpServers["chrome-devtools"]).toBeDefined();
     expect(updated.mcpServers["simple-mcp"]).toEqual({
       type: "stdio",
-      command: "simple-mcp",
-      args: ["serve"],
+      ...expectedServe,
     });
 
     // Starter global config was also created
@@ -187,6 +191,8 @@ env = { TOKEN = "\${API_SECRET}" }
     expect(updated).toContain("# User comment at top");
     expect(updated).toContain('model = "o3"');
     expect(updated).toContain("[mcp_servers.tilt]");
+    expect(updated).toContain('command = "npx"');
+    expect(updated).toContain(`args = ["-y", "${expectedUrl}", "serve"]`);
     expect(updated).toContain('env_vars = ["API_SECRET", "CHROME_URL", "EXISTING_VAR"]');
     expect(updated).not.toContain("real-secret-never-shown");
 
@@ -211,10 +217,7 @@ env = { TOKEN = "\${API_SECRET}" }
     const updated = JSON.parse(await readFile(agyPath, "utf8")) as {
       mcpServers: Record<string, unknown>;
     };
-    expect(updated.mcpServers["simple-mcp"]).toEqual({
-      command: "simple-mcp",
-      args: ["serve"],
-    });
+    expect(updated.mcpServers["simple-mcp"]).toEqual(expectedServe);
 
     // Broken JSON is reported and left untouched
     await writeFile(agyPath, "{ broken json");
@@ -338,8 +341,7 @@ env_vars = [
       expect(updated).toContain(c.unrelatedSnippet);
       expect(JSON.parse(updated).mcpServers["simple-mcp"]).toEqual({
         type: "stdio",
-        command: "simple-mcp",
-        args: ["serve"],
+        ...expectedServe,
       });
     }
 
