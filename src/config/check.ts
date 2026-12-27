@@ -1,6 +1,6 @@
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
-import { loadConfigLenient } from "./config.js";
+import { type LoadConfigOptions, loadConfigLenient, type Profile } from "./config.js";
 import {
   commandNotFoundError,
   findTomlLine,
@@ -46,59 +46,88 @@ export function commandExistsOnPath(
 }
 
 /**
+ * Check a single profile for static setup problems (missing command on PATH or unset required env vars).
+ */
+export function checkProfileSetup(opts: {
+  configPath: string;
+  server: string;
+  profileName: string;
+  profile: Profile;
+  rawText?: string;
+  env?: NodeJS.ProcessEnv;
+}): SetupError[] {
+  const env = opts.env ?? process.env;
+  const errors: SetupError[] = [];
+
+  if (!commandExistsOnPath(opts.profile.command, env)) {
+    const line = findTomlLine(opts.rawText, {
+      server: opts.server,
+      profile: opts.profileName,
+      field: "command",
+    });
+    errors.push(
+      commandNotFoundError({
+        configPath: opts.configPath,
+        server: opts.server,
+        profile: opts.profileName,
+        command: opts.profile.command,
+        ...(line !== undefined ? { line } : {}),
+      }),
+    );
+  }
+
+  const expanded = expandProfileTemplates(opts.profile, env);
+  if (!expanded.ok) {
+    const seen = new Set<string>();
+    for (const m of expanded.missing) {
+      const key = `${m.field}:${m.variable}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const line = findTomlLine(opts.rawText, {
+        server: opts.server,
+        profile: opts.profileName,
+        field: m.field,
+      });
+      errors.push(
+        missingEnvVarError({
+          configPath: opts.configPath,
+          server: opts.server,
+          profile: opts.profileName,
+          field: m.field,
+          variable: m.variable,
+          ...(line !== undefined ? { line } : {}),
+        }),
+      );
+    }
+  }
+
+  return errors;
+}
+
+/**
  * Validate a config file and report every problem at once without starting any server:
  * file/syntax/schema issues, unknown keys, unset required env vars, and missing commands.
  */
 export async function checkConfig(
   configPath: string,
   env: NodeJS.ProcessEnv = process.env,
+  opts?: LoadConfigOptions,
 ): Promise<CheckResult> {
-  const loaded = await loadConfigLenient(configPath);
+  const loaded = await loadConfigLenient(configPath, opts);
   const errors: SetupError[] = [...loaded.fileErrors, ...Object.values(loaded.serverErrors).flat()];
 
   for (const [serverName, srv] of Object.entries(loaded.config.servers)) {
     for (const [profileName, profile] of Object.entries(srv.profiles)) {
-      if (!commandExistsOnPath(profile.command, env)) {
-        const line = findTomlLine(loaded.rawText, {
+      errors.push(
+        ...checkProfileSetup({
+          configPath,
           server: serverName,
-          profile: profileName,
-          field: "command",
-        });
-        errors.push(
-          commandNotFoundError({
-            configPath,
-            server: serverName,
-            profile: profileName,
-            command: profile.command,
-            ...(line !== undefined ? { line } : {}),
-          }),
-        );
-      }
-
-      const expanded = expandProfileTemplates(profile, env);
-      if (!expanded.ok) {
-        const seen = new Set<string>();
-        for (const m of expanded.missing) {
-          const key = `${m.field}:${m.variable}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          const line = findTomlLine(loaded.rawText, {
-            server: serverName,
-            profile: profileName,
-            field: m.field,
-          });
-          errors.push(
-            missingEnvVarError({
-              configPath,
-              server: serverName,
-              profile: profileName,
-              field: m.field,
-              variable: m.variable,
-              ...(line !== undefined ? { line } : {}),
-            }),
-          );
-        }
-      }
+          profileName,
+          profile,
+          ...(loaded.rawText !== undefined ? { rawText: loaded.rawText } : {}),
+          env,
+        }),
+      );
     }
   }
 

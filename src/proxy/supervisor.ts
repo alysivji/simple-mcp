@@ -14,7 +14,9 @@
  */
 import { Effect, Exit, type Fiber, Queue, Scope } from "effect";
 import { writeCachedTools } from "../catalog/catalog.js";
+import { checkProfileSetup } from "../config/check.js";
 import type { Profile, ServerConfig } from "../config/config.js";
+import { formatSetupErrors } from "../config/errors.js";
 import { sameLaunchSettings } from "../config/templates.js";
 import {
   type ConfigChangeResult,
@@ -316,6 +318,22 @@ export function createServerSupervisor(
   const loop = Effect.gen(function* () {
     while (true) {
       let msg = yield* Queue.take(mailbox);
+      if (msg.type === "switch") {
+        const target = currentConfig.profiles[msg.profile];
+        if (target && !(msg.fromAgent && !target.agentSelectable)) {
+          const setupErrors = checkProfileSetup({
+            configPath: opts?.configPath ?? "<config>",
+            server: serverName,
+            profileName: msg.profile,
+            profile: target,
+            ...(currentRawText !== undefined ? { rawText: currentRawText } : {}),
+          });
+          if (setupErrors.length > 0) {
+            settle(msg.id, { error: new Error(formatSetupErrors(setupErrors)) });
+            continue;
+          }
+        }
+      }
       if (msg.type === "configChanged") {
         const pending = pendingConfigs.get(msg.id);
         pendingConfigs.delete(msg.id);
@@ -365,6 +383,10 @@ export function createServerSupervisor(
       pendingConfigs.set(id, { config: newConfig, ...(rawText !== undefined ? { rawText } : {}) });
       return { type: "configChanged", id, config: core, changedProfiles: [] };
     });
+  }
+
+  function markConfigBroken(): Promise<void> {
+    return request<void>((id) => ({ type: "configBroken", id }));
   }
 
   function getActiveProfile(): { name: string; profile: Profile } {
@@ -418,6 +440,7 @@ export function createServerSupervisor(
     callTool,
     switchProfile,
     updateConfig,
+    markConfigBroken,
     status,
     close,
   };

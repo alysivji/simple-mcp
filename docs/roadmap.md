@@ -53,7 +53,7 @@ Make simple-mcp usable day to day in Claude Code, Codex, and Antigravity (`agy`)
 
 ### 1.1 — Config, templates, and setup errors
 
-- [x] Move repo config to `.simple-mcp/config.toml` (TOML format). Accept a repo folder or file in `serve --config <path>`, defaulting to `.simple-mcp/config.toml` in the working directory; show the resolved path in `status`, `sessions`, `check`, and setup errors.
+- [x] Move repo config to `.simple-mcp/config.toml` (TOML format). Accept a repo folder or file in `serve --config <path>`, or search the starting folder and parent folders up to the git repo root (closest file wins, never merged); show the resolved path in `status`, `sessions`, `check`, and setup errors.
 - [x] Support `${VAR}` and `${VAR:-default}` templates in profile `args` and `env` (resolved at launch/comparison time so values stay out of cache keys and error messages).
 - [x] Reject unknown keys and add rejection tests for malformed inputs, unknown server/profile, unset required variables, and missing executables.
 - [x] Make `serve` always start and answer through its tools even when config is missing, unreadable, or invalid. Surface loud, specific setup errors (what is wrong, where, how to fix) in instructions, `status`, `check`, and affected tool calls; add profile/default context when an upstream tool errors.
@@ -106,7 +106,7 @@ Add an interactive terminal UI after the MVP and persistent servers, calling the
 - Remote/HTTP upstream connections, config writes, pinned servers, and per-tool allow rules.
 - Agents other than Claude Code, Codex, and `agy`.
 - One install covering every repo on a machine, user-level config, and merging it with a repository's config.
-- Other files in `.simple-mcp/`, such as personal overrides, and searching parent folders for a config file.
+- Other files in `.simple-mcp/`, such as personal overrides.
 - Listing the published JSON Schema in the public SchemaStore catalog.
 - Team config sharing (Git-based import with explicit trust gate) and npm publishing.
 - Semantic (embedding) search if keyword search proves insufficient.

@@ -334,4 +334,82 @@ args = ["--url", "\${MISSING_CHECK_VAR}"]
     };
     expect(checkJson.formatted).toContain(st.servers.bad_schema.errors[0]);
   });
+
+  it("refuses switching to a profile with an unset variable (agent tool and CLI, stopped or running) and stays on current profile", async () => {
+    const cfgPath = join(dir, "switch-err.toml");
+    await writeFile(
+      cfgPath,
+      `
+version = 1
+
+[servers.chrome]
+default = "headless"
+
+[servers.chrome.profiles.headless]
+command = "${process.execPath}"
+args = ["${profileFixture}", "headless"]
+
+[servers.chrome.profiles.remote]
+command = "${process.execPath}"
+args = ["${profileFixture}", "\${CHROME_BROWSER_URL}"]
+`,
+    );
+
+    const client = await connectGateway(cfgPath);
+
+    // 1. Stopped: agent use_profile is refused with setup error and stays on headless.
+    const agentStopped = await callGateway(client, "use_profile", {
+      server: "chrome",
+      profile: "remote",
+    });
+    expect(agentStopped.isError).toBe(true);
+    expect(agentStopped.text).toContain("SIMPLE-MCP SETUP ERROR");
+    expect(agentStopped.text).toContain("CHROME_BROWSER_URL");
+
+    let st = JSON.parse((await callGateway(client, "status")).text) as {
+      servers: { chrome: { active: string; state: string } };
+    };
+    expect(st.servers.chrome.active).toBe("headless");
+    expect(st.servers.chrome.state).toBe("stopped");
+
+    // 2. Stopped: CLI switch is refused with the same setup error and stays on headless.
+    let cliStoppedErr = "";
+    try {
+      await run(process.execPath, [bin, "switch", "chrome", "remote"], { env });
+    } catch (e) {
+      cliStoppedErr = (e as { stderr?: string }).stderr ?? String(e);
+    }
+    expect(cliStoppedErr).toContain("SIMPLE-MCP SETUP ERROR");
+    expect(cliStoppedErr).toContain("CHROME_BROWSER_URL");
+
+    // 3. Running: start headless, then try switching via agent and CLI.
+    const started = await callGateway(client, "call_tool", {
+      name: "chrome.whoami",
+      arguments: {},
+    });
+    expect(started.isError).toBe(false);
+
+    const agentRunning = await callGateway(client, "use_profile", {
+      server: "chrome",
+      profile: "remote",
+    });
+    expect(agentRunning.isError).toBe(true);
+    expect(agentRunning.text).toContain("SIMPLE-MCP SETUP ERROR");
+    expect(agentRunning.text).toContain("CHROME_BROWSER_URL");
+
+    let cliRunningErr = "";
+    try {
+      await run(process.execPath, [bin, "switch", "chrome", "remote"], { env });
+    } catch (e) {
+      cliRunningErr = (e as { stderr?: string }).stderr ?? String(e);
+    }
+    expect(cliRunningErr).toContain("SIMPLE-MCP SETUP ERROR");
+    expect(cliRunningErr).toContain("CHROME_BROWSER_URL");
+
+    st = JSON.parse((await callGateway(client, "status")).text) as {
+      servers: { chrome: { active: string; state: string } };
+    };
+    expect(st.servers.chrome.active).toBe("headless");
+    expect(st.servers.chrome.state).toBe("ready");
+  });
 });

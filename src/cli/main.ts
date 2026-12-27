@@ -75,10 +75,13 @@ export const main = defineCommand({
         },
       },
       async run({ args }) {
-        const { resolveConfigPath } = await import("../config/config.js");
+        const { discoverConfigPath } = await import("../config/config.js");
         const { checkConfig } = await import("../config/check.js");
-        const target = resolveConfigPath(args.config);
-        const result = await checkConfig(target);
+        const discovery = discoverConfigPath(args.config);
+        const result = await checkConfig(discovery.configPath, process.env, {
+          searchedDirs: discovery.searchedDirs,
+          ...(discovery.repoRoot ? { repoRoot: discovery.repoRoot } : {}),
+        });
         if (args.json) {
           console.log(JSON.stringify(result, null, 2));
         } else if (result.ok) {
@@ -109,9 +112,13 @@ export const main = defineCommand({
       meta: { description: "Populate the on-disk tool catalog for configured servers" },
       args: { ...optionalServerArg, ...configArg },
       async run({ args }) {
-        const { loadConfig, resolveConfigPath } = await import("../config/config.js");
+        const { discoverConfigPath, loadConfig } = await import("../config/config.js");
         const { indexConfig } = await import("../catalog/catalog.js");
-        const config = await loadConfig(resolveConfigPath(args.config));
+        const discovery = discoverConfigPath(args.config);
+        const config = await loadConfig(discovery.configPath, {
+          searchedDirs: discovery.searchedDirs,
+          ...(discovery.repoRoot ? { repoRoot: discovery.repoRoot } : {}),
+        });
         const summary = await indexConfig(config, args.server);
         console.log(JSON.stringify(summary));
       },
@@ -127,8 +134,13 @@ export const main = defineCommand({
       meta: { description: "List a server's configured profiles" },
       args: { ...serverArg, ...configArg },
       async run({ args }) {
-        const { getServer, loadConfig, resolveConfigPath } = await import("../config/config.js");
-        const server = getServer(await loadConfig(resolveConfigPath(args.config)), args.server);
+        const { discoverConfigPath, getServer, loadConfig } = await import("../config/config.js");
+        const discovery = discoverConfigPath(args.config);
+        const config = await loadConfig(discovery.configPath, {
+          searchedDirs: discovery.searchedDirs,
+          ...(discovery.repoRoot ? { repoRoot: discovery.repoRoot } : {}),
+        });
+        const server = getServer(config, args.server);
         for (const [name, p] of Object.entries(server.profiles)) {
           const mark = name === server.default ? " (default)" : "";
           console.log(`${name}${mark}${p.description ? ` - ${p.description}` : ""}`);

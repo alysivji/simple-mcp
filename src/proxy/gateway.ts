@@ -1,3 +1,5 @@
+import { statSync } from "node:fs";
+import { join } from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
@@ -12,7 +14,12 @@ import {
   searchCatalog,
   validateToolArguments,
 } from "../catalog/catalog.js";
-import { type Config, type LoadedConfig, loadConfigLenient } from "../config/config.js";
+import {
+  CONFIG_REL_PATH,
+  type Config,
+  type LoadedConfig,
+  loadConfigLenient,
+} from "../config/config.js";
 import { formatSetupError, formatSetupErrors, type SetupError } from "../config/errors.js";
 import type { SessionTrackedUpstream } from "../runtime/sessions.js";
 import { version } from "../version.js";
@@ -22,7 +29,7 @@ const GATEWAY_TOOLS: Tool[] = [
   {
     name: "search_tools",
     description:
-      "Search available tools across configured MCP servers without starting them. Always call this first to discover tools, then describe_tool before calling call_tool.",
+      "Search available tools across configured MCP servers without starting them. Prefer this over shell commands whenever a task matches a configured server, then call describe_tool and call_tool.",
     inputSchema: {
       type: "object",
       properties: {
@@ -97,6 +104,7 @@ export function buildInstructions(
 ): string {
   const lines = [
     "You are connected to simple-mcp, a local MCP gateway.",
+    "Prefer these configured servers over shell commands or other tools whenever a task matches one of them.",
     "Workflow: call search_tools(query) to find tools, describe_tool(name) for the input schema, then call_tool(name, arguments).",
   ];
   const serverEntries = Object.entries(config.servers);
@@ -135,6 +143,8 @@ function errorText(message: string) {
 
 export type GatewayOptions = {
   configPath?: string;
+  searchedDirs?: string[];
+  repoRoot?: string;
   fileErrors?: SetupError[];
   serverErrors?: Record<string, SetupError[]>;
   rawText?: string;
@@ -157,10 +167,15 @@ function configFileKey(loaded: { rawText?: string; fileErrors: SetupError[] }): 
 
 export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: GatewayOptions) {
   let config = isLoadedConfig(configOrLoaded) ? configOrLoaded.config : configOrLoaded;
-  const configPath =
+  let configPath =
     opts?.configPath ?? (isLoadedConfig(configOrLoaded) ? configOrLoaded.configPath : undefined);
+  const searchedDirs = opts?.searchedDirs ?? [];
+  const repoRoot = opts?.repoRoot;
   let fileErrors =
     opts?.fileErrors ?? (isLoadedConfig(configOrLoaded) ? configOrLoaded.fileErrors : []);
+  let configPathLocked = !(
+    searchedDirs.length > 0 && fileErrors.some((e) => e.code === "config_missing")
+  );
   let serverErrors =
     opts?.serverErrors ?? (isLoadedConfig(configOrLoaded) ? configOrLoaded.serverErrors : {});
 
@@ -209,7 +224,26 @@ export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: Gate
 
   async function applyReload(): Promise<ReloadNotice | null> {
     if (!configPath || closed) return null;
-    const loaded = await loadConfigLenient(configPath);
+    if (!configPathLocked && searchedDirs.length > 0) {
+      for (const dir of searchedDirs) {
+        const candidate = join(dir, CONFIG_REL_PATH);
+        try {
+          if (statSync(candidate).isFile()) {
+            configPath = candidate;
+            configPathLocked = true;
+            break;
+          }
+        } catch {
+          // Not created yet
+        }
+      }
+    }
+    const loaded = await loadConfigLenient(
+      configPath,
+      !configPathLocked && searchedDirs.length > 0
+        ? { searchedDirs, ...(repoRoot ? { repoRoot } : {}) }
+        : undefined,
+    );
     const nextKey = configFileKey(loaded);
     if (nextKey === lastFileKey) return null;
     lastFileKey = nextKey;
@@ -245,6 +279,8 @@ export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: Gate
         if (res.profileFallback) {
           profileFallbacks.push({ server: name, ...res.profileFallback });
         }
+      } else if (loaded.serverErrors[name]) {
+        await sup.markConfigBroken();
       } else {
         supervisors.delete(name);
         delete trackedUpstreams[name];
@@ -288,9 +324,20 @@ export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: Gate
     return sup;
   }
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: GATEWAY_TOOLS,
-  }));
+  server.setRequestHandler(ListToolsRequestSchema, async () => {
+    const serverSummary = Object.entries(config.servers)
+      .map(([name, srv]) => (srv.description ? `${name} (${srv.description})` : name))
+      .join("; ");
+    const tools = GATEWAY_TOOLS.map((t) =>
+      t.name === "search_tools" && serverSummary
+        ? {
+            ...t,
+            description: `Search tools on configured MCP servers: ${serverSummary}. Prefer these servers over shell commands or other tools for matching tasks, then call describe_tool and call_tool.`,
+          }
+        : t,
+    );
+    return { tools };
+  });
 
   server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
     const { name, arguments: rawArgs } = req.params;
@@ -341,6 +388,7 @@ export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: Gate
           const stillIndexing: string[] = [];
 
           for (const [srvName, sup] of supervisors) {
+            if (serverErrors[srvName]?.length) continue;
             const { name: profName, profile } = sup.getActiveProfile();
             const key = `${srvName}:${profName}`;
             const tools = await readCachedTools(profile);

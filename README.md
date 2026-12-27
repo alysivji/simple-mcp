@@ -56,7 +56,7 @@ simple-mcp schema
 
 ## Agent setup (once per repo)
 
-Start your agent from the repository root so `simple-mcp serve` finds `.simple-mcp/config.toml` automatically. If you launch from a subfolder, pass `--config /path/to/repo` in `args`.
+`simple-mcp serve` searches the starting folder and each parent folder up to the git repository root for `.simple-mcp/config.toml` (using the closest file, never merging), so you can open your agent from the repo root or any subfolder. Pass `--config <path>` (or set `SIMPLE_MCP_CONFIG`) to override.
 
 ### Claude Code
 

@@ -1,6 +1,6 @@
 # ADR 003: A local gateway with tool search, lazy upstreams, and generated instructions
 
-**Status:** accepted. Validated in Claude Code (`2.1.341`), Codex (`0.177.1`), and Antigravity (`agy` `1.6.3`) with real Tilt and Chrome ([agent validation results](../agent-validation.md)).
+**Status:** accepted. Validated in Claude Code (`2.1.341`), Codex (`0.177.1`), and Antigravity (`agy` `1.6.3`) with real Tilt and Chrome ([agent validation results](../agent-validation.md)). Note: Claude Code and `agy` chose `simple-mcp` on plain prompts without mentioning MCP; Codex `0.177.1` preferred local shell tools (`osascript`, `tilt` CLI) on plain prompts when available and used `simple-mcp` when the prompt mentioned `simple-mcp` or MCP.
 
 ## Context
 

@@ -341,4 +341,160 @@ describe("live config reload", () => {
       await gw.close();
     }
   });
+
+  it("finds a config created mid-session from a subfolder and locks the path once found", async () => {
+    const repoDir = join(dir, "repo-sub");
+    const subDir = join(repoDir, "packages", "app");
+    await mkdir(join(repoDir, ".git"), { recursive: true });
+    await mkdir(subDir, { recursive: true });
+
+    const { discoverConfigPath } = await import("../src/config/config.js");
+    const { checkConfig } = await import("../src/config/check.js");
+
+    const discovery = discoverConfigPath(undefined, { cwd: subDir, env: {} });
+    const checkRes = await checkConfig(
+      discovery.configPath,
+      {},
+      {
+        searchedDirs: discovery.searchedDirs,
+        ...(discovery.repoRoot ? { repoRoot: discovery.repoRoot } : {}),
+      },
+    );
+    expect(checkRes.ok).toBe(false);
+    expect(checkRes.formatted[0]).toContain(subDir);
+    expect(checkRes.formatted[0]).toContain(repoDir);
+    expect(checkRes.formatted[0]).toContain(`run "simple-mcp init" in ${repoDir}`);
+
+    const loaded = await loadConfigLenient(discovery.configPath, {
+      searchedDirs: discovery.searchedDirs,
+      ...(discovery.repoRoot ? { repoRoot: discovery.repoRoot } : {}),
+    });
+    const gw = createGateway(loaded, {
+      searchedDirs: discovery.searchedDirs,
+      ...(discovery.repoRoot ? { repoRoot: discovery.repoRoot } : {}),
+    });
+    try {
+      expect((gw.status() as { configPath?: string }).configPath).toBe(checkRes.configPath);
+
+      // Create config at the repo root mid-session.
+      const rootCfg = join(repoDir, ".simple-mcp", "config.toml");
+      await mkdir(join(repoDir, ".simple-mcp"), { recursive: true });
+      await writeFile(
+        rootCfg,
+        [
+          "version = 1",
+          "",
+          "[servers.a]",
+          'default = "p1"',
+          profileBlock("a", "p1", "from-root"),
+        ].join("\n"),
+      );
+
+      const notice = await gw.checkConfigReload();
+      expect(notice?.reloaded).toBe(true);
+      expect((gw.status() as { configPath?: string }).configPath).toBe(rootCfg);
+
+      // Creating a closer config later does NOT switch the locked path.
+      const subCfg = join(subDir, ".simple-mcp", "config.toml");
+      await mkdir(join(subDir, ".simple-mcp"), { recursive: true });
+      await writeFile(
+        subCfg,
+        [
+          "version = 1",
+          "",
+          "[servers.b]",
+          'default = "p1"',
+          profileBlock("b", "p1", "from-sub"),
+        ].join("\n"),
+      );
+      const second = await gw.checkConfigReload();
+      expect(second).toBeNull();
+      expect((gw.status() as { configPath?: string }).configPath).toBe(rootCfg);
+    } finally {
+      await gw.close();
+    }
+  });
+
+  it("remembers the active profile while a server config is broken, and reports fallback if removed", async () => {
+    const cfgPath = join(dir, "config.toml");
+    await writeFile(
+      cfgPath,
+      [
+        "version = 1",
+        "",
+        "[servers.chrome]",
+        'default = "headless"',
+        profileBlock("chrome", "headless", "h1"),
+        profileBlock("chrome", "remote", "r1"),
+      ].join("\n"),
+    );
+
+    const client = await connectGateway(cfgPath);
+    // Switch chrome to remote.
+    const sw = await callGateway(client, "use_profile", { server: "chrome", profile: "remote" });
+    expect(sw.isError).toBe(false);
+    const first = await callGateway(client, "call_tool", { name: "chrome.whoami" });
+    expect(first.isError).toBe(false);
+    expect(first.text).toContain("r1");
+
+    // Break chrome's config with a bad default.
+    await writeFile(
+      cfgPath,
+      [
+        "version = 1",
+        "",
+        "[servers.chrome]",
+        'default = "does_not_exist"',
+        profileBlock("chrome", "headless", "h1"),
+        profileBlock("chrome", "remote", "r1"),
+      ].join("\n"),
+    );
+    const broken = await callGateway(client, "call_tool", { name: "chrome.whoami" });
+    expect(broken.isError).toBe(true);
+    expect(broken.text).toContain("default must name one of the profiles");
+
+    // Fix chrome's config (default back to headless, remote still exists).
+    await writeFile(
+      cfgPath,
+      [
+        "version = 1",
+        "",
+        "[servers.chrome]",
+        'default = "headless"',
+        profileBlock("chrome", "headless", "h1"),
+        profileBlock("chrome", "remote", "r1"),
+      ].join("\n"),
+    );
+    const fixed = await callGateway(client, "call_tool", { name: "chrome.whoami" });
+    expect(fixed.isError).toBe(false);
+    expect(fixed.text).toContain("r1");
+
+    // Break again, then fix with remote removed: should fall back to headless and say so.
+    await writeFile(
+      cfgPath,
+      [
+        "version = 1",
+        "",
+        "[servers.chrome]",
+        'default = "still_bad"',
+        profileBlock("chrome", "headless", "h1"),
+      ].join("\n"),
+    );
+    await callGateway(client, "status");
+
+    await writeFile(
+      cfgPath,
+      [
+        "version = 1",
+        "",
+        "[servers.chrome]",
+        'default = "headless"',
+        profileBlock("chrome", "headless", "h1"),
+      ].join("\n"),
+    );
+    const fallback = await callGateway(client, "call_tool", { name: "chrome.whoami" });
+    expect(fallback.isError).toBe(false);
+    expect(fallback.blocks[0]).toContain("chrome (remote -> headless)");
+    expect(fallback.text).toContain("h1");
+  }, 20_000);
 });

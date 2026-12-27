@@ -35,7 +35,12 @@ Use this skill whenever a user asks to configure MCP servers for a repository, a
 
 ## Handling setup errors
 
-When `simple-mcp check`, `status`, or a gateway tool returns a `SIMPLE-MCP SETUP ERROR`, retrying will not help. Use the error's `Problem`, `Where`, and `Fix` lines:
+When `simple-mcp check`, `status`, or a gateway tool returns a `SIMPLE-MCP SETUP ERROR`:
+- **Stop and tell the user first:** explain what is wrong (using the error's `Problem`, `Where`, and `Fix` lines) and your proposed fix **before** editing `.simple-mcp/config.toml`.
+- **Never work around it:** do not silently switch to another profile or fall back to a different tool to bypass a broken config.
+- **Do not retry:** retrying the same call will not fix a setup error.
+
+Once the user agrees (or when the user asked you to repair the config), use the error details:
 
 - **Missing config file (`config_missing`):** Run `simple-mcp init`, populate the needed server(s), and run `simple-mcp check`.
 - **TOML syntax error (`toml_syntax`):** Open the reported file and line, fix the syntax, and re-run `simple-mcp check`.
