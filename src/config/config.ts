@@ -1,7 +1,7 @@
-import { statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { extname, join, resolve } from "node:path";
+import { dirname, extname, join, resolve } from "node:path";
 import { parse as parseToml, TomlError } from "smol-toml";
 import { z } from "zod";
 import {
@@ -118,32 +118,120 @@ export type ResolveConfigOptions = {
   env?: NodeJS.ProcessEnv;
 };
 
+export type ConfigDiscovery = {
+  configPath: string;
+  found: boolean;
+  explicit: boolean;
+  searchedDirs: string[];
+  repoRoot?: string;
+};
+
+function isExistingFile(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Walk up from `startDir` looking for a `.git` directory or file (git worktree).
+ * Returns the repository root directory, or `undefined` if not inside a git repo.
+ */
+export function findGitRoot(startDir: string): string | undefined {
+  let current = resolve(startDir);
+  while (true) {
+    if (existsSync(join(current, ".git"))) {
+      return current;
+    }
+    const parent = dirname(current);
+    if (parent === current) {
+      return undefined;
+    }
+    current = parent;
+  }
+}
+
+/**
+ * Discover `.simple-mcp/config.toml`:
+ * 1. Explicit `--config` (a repo folder or a config file)
+ * 2. `$SIMPLE_MCP_CONFIG` (a repo folder or a config file)
+ * 3. Search `cwd` and each parent folder, stopping at the git repo root (inclusive).
+ *    If not inside a git repo, search only `cwd`. Closest file wins; files are never merged.
+ */
+export function discoverConfigPath(
+  explicit?: string,
+  opts?: ResolveConfigOptions,
+): ConfigDiscovery {
+  const cwd = opts?.cwd ?? process.cwd();
+  const env = opts?.env ?? process.env;
+  const candidate = explicit ?? env.SIMPLE_MCP_CONFIG;
+  if (candidate) {
+    const full = resolve(cwd, candidate);
+    let configPath: string;
+    try {
+      configPath = statSync(full).isDirectory() ? join(full, CONFIG_REL_PATH) : full;
+    } catch {
+      // Path does not exist yet: treat paths without an extension (or ending with a separator) as a repo folder.
+      configPath =
+        candidate.endsWith("/") || candidate.endsWith("\\") || extname(full) === ""
+          ? join(full, CONFIG_REL_PATH)
+          : full;
+    }
+    return {
+      configPath,
+      found: isExistingFile(configPath),
+      explicit: true,
+      searchedDirs: [],
+    };
+  }
+
+  const startDir = resolve(cwd);
+  const repoRoot = findGitRoot(startDir);
+  const searchedDirs: string[] = [];
+  if (repoRoot) {
+    let current = startDir;
+    while (true) {
+      searchedDirs.push(current);
+      if (current === repoRoot) break;
+      const parent = dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  } else {
+    searchedDirs.push(startDir);
+  }
+
+  for (const dir of searchedDirs) {
+    const candidatePath = join(dir, CONFIG_REL_PATH);
+    if (isExistingFile(candidatePath)) {
+      return {
+        configPath: candidatePath,
+        found: true,
+        explicit: false,
+        searchedDirs,
+        ...(repoRoot ? { repoRoot } : {}),
+      };
+    }
+  }
+
+  return {
+    configPath: join(repoRoot ?? startDir, CONFIG_REL_PATH),
+    found: false,
+    explicit: false,
+    searchedDirs,
+    ...(repoRoot ? { repoRoot } : {}),
+  };
+}
+
 /**
  * Resolve the config path once:
  * 1. Explicit `--config` (a repo folder or a config file)
  * 2. `$SIMPLE_MCP_CONFIG` (a repo folder or a config file)
- * 3. `.simple-mcp/config.toml` in the starting folder
+ * 3. `.simple-mcp/config.toml` in the starting folder or an ancestor up to the git repo root
  */
 export function resolveConfigPath(explicit?: string, opts?: ResolveConfigOptions): string {
-  const cwd = opts?.cwd ?? process.cwd();
-  const env = opts?.env ?? process.env;
-  const candidate = explicit ?? env.SIMPLE_MCP_CONFIG;
-  if (!candidate) {
-    return resolve(cwd, CONFIG_REL_PATH);
-  }
-  const full = resolve(cwd, candidate);
-  try {
-    if (statSync(full).isDirectory()) {
-      return join(full, CONFIG_REL_PATH);
-    }
-    return full;
-  } catch {
-    // Path does not exist yet: treat paths without an extension (or ending with a separator) as a repo folder.
-    if (candidate.endsWith("/") || candidate.endsWith("\\") || extname(full) === "") {
-      return join(full, CONFIG_REL_PATH);
-    }
-    return full;
-  }
+  return discoverConfigPath(explicit, opts).configPath;
 }
 
 export type LoadedConfig = {
