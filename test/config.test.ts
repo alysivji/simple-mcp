@@ -2,7 +2,8 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { loadConfig, resolveConfigPath } from "../src/config/config.js";
+import { loadConfig, loadConfigLenient, resolveConfigPath } from "../src/config/config.js";
+import { formatSetupError, missingEnvVarError } from "../src/config/errors.js";
 
 let dir: string;
 
@@ -112,5 +113,74 @@ bogus = "x"
 `,
     );
     await expect(loadConfig(profFile)).rejects.toThrow(/bogus|Unrecognized key/i);
+  });
+});
+
+describe("loadConfigLenient and setup error formatting", () => {
+  it("formats setup errors with problem, where, fix, and no-retry notice", () => {
+    const text = formatSetupError(
+      missingEnvVarError({
+        configPath: "/repo/.simple-mcp/config.toml",
+        line: 24,
+        server: "chrome",
+        profile: "remote",
+        field: "args",
+        variable: "CHROME_BROWSER_URL",
+      }),
+    );
+    expect(text).toContain('SIMPLE-MCP SETUP ERROR: "chrome" is not set up correctly.');
+    expect(text).toContain("Problem:");
+    expect(text).toContain("CHROME_BROWSER_URL");
+    expect(text).toContain(
+      "Where:   /repo/.simple-mcp/config.toml:24 (servers.chrome.profiles.remote.args)",
+    );
+    expect(text).toContain("Fix:");
+    expect(text).toContain("make sure your agent passes it on");
+    expect(text).toContain("Retrying will not help.");
+  });
+
+  it("validates server by server so one broken server does not affect valid servers", async () => {
+    const file = join(dir, "mixed.toml");
+    await writeFile(
+      file,
+      `
+version = 1
+
+[servers.good]
+default = "a"
+[servers.good.profiles.a]
+command = "echo"
+args = ["ok"]
+
+[servers.bad]
+default = "missing_profile"
+[servers.bad.profiles.a]
+command = "echo"
+`,
+    );
+
+    const loaded = await loadConfigLenient(file);
+    expect(loaded.fileErrors).toEqual([]);
+    expect(Object.keys(loaded.config.servers)).toEqual(["good"]);
+    expect(loaded.serverErrors.bad).toHaveLength(1);
+    const err = loaded.serverErrors.bad?.[0];
+    expect(err?.server).toBe("bad");
+    expect(err?.field).toBe("default");
+    expect(err?.line).toBeGreaterThan(0);
+    expect(formatSetupError(err!)).toContain("default must name one of the profiles");
+  });
+
+  it("reports missing file and TOML syntax errors with line numbers", async () => {
+    const missing = await loadConfigLenient(join(dir, "nope.toml"));
+    expect(missing.fileErrors).toHaveLength(1);
+    expect(missing.fileErrors[0]?.code).toBe("config_missing");
+    expect(formatSetupError(missing.fileErrors[0]!)).toContain("simple-mcp init");
+
+    const badToml = join(dir, "bad.toml");
+    await writeFile(badToml, "version = 1\n[servers.broken\n");
+    const syntax = await loadConfigLenient(badToml);
+    expect(syntax.fileErrors).toHaveLength(1);
+    expect(syntax.fileErrors[0]?.code).toBe("toml_syntax");
+    expect(syntax.fileErrors[0]?.line).toBe(2);
   });
 });
