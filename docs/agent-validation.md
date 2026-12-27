@@ -62,3 +62,11 @@ Validated the end-to-end CLI setup flow (`simple-mcp add --global`, `simple-mcp 
 
 - All tests ran in isolated homes (`.context/tmp/live-validation/`) without modifying real user harness configs.
 - `simple-mcp install <harness-name>` wrote only the named harness's user-level config, preserved comments/unrelated settings, and listed existing MCP servers by name only with removal commands.
+
+### Isolated-home live tool-call attempt (global fixture server `demo.whoami`)
+
+Attempted a live tool call (`demo.whoami` on a harmless global fixture server) from a non-git folder in isolated homes without modifying real user configs:
+
+- **Claude Code `2.1.341`:** Could not run an LLM turn in an isolated `HOME` (`Not logged in · Please run /login`); `claude mcp list` verified `simple-mcp` connects cleanly (`✔ Connected`) in all three folder types.
+- **Codex `0.177.1`:** Started `simple-mcp` from the isolated `CODEX_HOME` and attempted `simple-mcp/search_tools`, `simple-mcp/describe_tool`, and `simple-mcp/call_tool`, but `codex exec` blocked execution in non-interactive mode (`MCP tool call cancelled: interactive approval is unavailable in exec mode` / `MCP tool call requires approval, but approval policy is never`).
+- **Antigravity (`agy` `1.6.3`):** Could not run an LLM turn in an isolated `HOME` (prompted for interactive Google OAuth and timed out after 60s); `agy mcp list` and the startup probe verified `simple-mcp` is discovered and starts in repo and non-git folders.
