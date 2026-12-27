@@ -605,11 +605,14 @@ export async function loadLayeredConfig(
     sources.repoPath ??
     (sources.globalFound ? sources.globalPath : discoverConfigPath(explicit, opts).configPath);
 
+  const primaryRawText = repoConfig?.rawText ?? globalConfig.rawText;
+
   return {
     configPath: primaryPath,
     config: { version: 1, servers },
     fileErrors,
     serverErrors,
+    ...(primaryRawText !== undefined ? { rawText: primaryRawText } : {}),
     globalPath: sources.globalPath,
     globalFound: sources.globalFound,
     ...(sources.repoPath ? { repoPath: sources.repoPath } : {}),

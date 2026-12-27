@@ -1,11 +1,6 @@
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import {
-  discoverConfigPath,
-  getServer,
-  loadConfig,
-  loadConfigLenient,
-  resolveConfigPath,
-} from "../config/config.js";
+import { getServer, loadLayeredConfig } from "../config/config.js";
+import { formatSetupErrors } from "../config/errors.js";
 import { createGateway } from "../proxy/gateway.js";
 import { createProxy } from "../proxy/proxy.js";
 import { listenControlSocket } from "./control.js";
@@ -13,13 +8,16 @@ import { registerSession } from "./sessions.js";
 
 /** stdout belongs to the MCP transport; all diagnostics go to stderr. */
 export async function serveServer(serverName: string, configPath?: string): Promise<void> {
-  const resolvedPath = resolveConfigPath(configPath);
-  const config = await loadConfig(resolvedPath);
-  const proxy = await createProxy(serverName, getServer(config, serverName));
+  const loaded = await loadLayeredConfig(configPath);
+  const allErrors = [...loaded.fileErrors, ...Object.values(loaded.serverErrors).flat()];
+  if (allErrors.length > 0) {
+    throw new Error(formatSetupErrors(allErrors));
+  }
+  const proxy = await createProxy(serverName, getServer(loaded.config, serverName));
   const session = await registerSession({
     mode: "server",
     server: serverName,
-    configPath: resolvedPath,
+    configPath: loaded.configPath,
   });
 
   proxy.server.oninitialized = () => {
@@ -53,19 +51,10 @@ export async function serveServer(serverName: string, configPath?: string): Prom
 
 /** Gateway mode: one MCP server exposing search, describe, call, use_profile, status. */
 export async function serveGateway(configPath?: string): Promise<void> {
-  const discovery = discoverConfigPath(configPath);
-  const loaded = await loadConfigLenient(discovery.configPath, {
-    searchedDirs: discovery.searchedDirs,
-    ...(discovery.repoRoot ? { repoRoot: discovery.repoRoot } : {}),
-  });
-  const session = await registerSession({ mode: "gateway", configPath: discovery.configPath });
+  const loaded = await loadLayeredConfig(configPath);
+  const session = await registerSession({ mode: "gateway", configPath: loaded.configPath });
   const gateway = createGateway(loaded, {
-    ...(!discovery.found && !discovery.explicit
-      ? {
-          searchedDirs: discovery.searchedDirs,
-          ...(discovery.repoRoot ? { repoRoot: discovery.repoRoot } : {}),
-        }
-      : {}),
+    ...(configPath !== undefined ? { explicitConfigPath: configPath } : {}),
     onTrackedProcessesChange: (upstreams) => {
       void session.updateTrackedUpstreams(upstreams);
     },

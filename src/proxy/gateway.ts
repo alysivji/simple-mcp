@@ -18,7 +18,10 @@ import {
   CONFIG_REL_PATH,
   type Config,
   type LoadedConfig,
+  type LoadedLayeredConfig,
   loadConfigLenient,
+  type ReplacedServer,
+  type ServerSource,
 } from "../config/config.js";
 import { formatSetupError, formatSetupErrors, type SetupError } from "../config/errors.js";
 import type { SessionTrackedUpstream } from "../runtime/sessions.js";
@@ -143,6 +146,9 @@ function errorText(message: string) {
 
 export type GatewayOptions = {
   configPath?: string;
+  explicitConfigPath?: string;
+  cwd?: string;
+  homeDir?: string;
   searchedDirs?: string[];
   repoRoot?: string;
   fileErrors?: SetupError[];
@@ -151,8 +157,16 @@ export type GatewayOptions = {
   onTrackedProcessesChange?: (upstreams: Record<string, SessionTrackedUpstream>) => void;
 };
 
-function isLoadedConfig(input: Config | LoadedConfig): input is LoadedConfig {
+function isLoadedConfig(
+  input: Config | LoadedConfig | LoadedLayeredConfig,
+): input is LoadedConfig {
   return "fileErrors" in input && "serverErrors" in input;
+}
+
+function isLayeredConfig(
+  input: Config | LoadedConfig | LoadedLayeredConfig,
+): input is LoadedLayeredConfig {
+  return isLoadedConfig(input) && "serverSources" in input && "globalPath" in input;
 }
 
 export type ReloadNotice = {
@@ -165,7 +179,10 @@ function configFileKey(loaded: { rawText?: string; fileErrors: SetupError[] }): 
   return `err:${loaded.fileErrors.map((e) => `${e.code}:${e.problem}`).join("|")}`;
 }
 
-export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: GatewayOptions) {
+export function createGateway(
+  configOrLoaded: Config | LoadedConfig | LoadedLayeredConfig,
+  opts?: GatewayOptions,
+) {
   let config = isLoadedConfig(configOrLoaded) ? configOrLoaded.config : configOrLoaded;
   let configPath =
     opts?.configPath ?? (isLoadedConfig(configOrLoaded) ? configOrLoaded.configPath : undefined);
@@ -178,6 +195,22 @@ export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: Gate
   );
   let serverErrors =
     opts?.serverErrors ?? (isLoadedConfig(configOrLoaded) ? configOrLoaded.serverErrors : {});
+  let serverSources: Record<string, ServerSource> = isLayeredConfig(configOrLoaded)
+    ? { ...configOrLoaded.serverSources }
+    : {};
+  let replacedServers: ReplacedServer[] = isLayeredConfig(configOrLoaded)
+    ? [...configOrLoaded.replacedServers]
+    : [];
+  let globalConfigPath = isLayeredConfig(configOrLoaded) ? configOrLoaded.globalPath : undefined;
+  let globalFound = isLayeredConfig(configOrLoaded) ? configOrLoaded.globalFound : false;
+  let repoConfigPath = isLayeredConfig(configOrLoaded) ? configOrLoaded.repoPath : undefined;
+  let repoFound = isLayeredConfig(configOrLoaded) ? configOrLoaded.repoFound : false;
+  let globalRawText = isLayeredConfig(configOrLoaded)
+    ? configOrLoaded.globalConfig.rawText
+    : undefined;
+  let repoRawText = isLayeredConfig(configOrLoaded)
+    ? configOrLoaded.repoConfig?.rawText
+    : undefined;
 
   let rawText =
     opts?.rawText ?? (isLoadedConfig(configOrLoaded) ? configOrLoaded.rawText : undefined);
@@ -189,12 +222,21 @@ export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: Gate
   const trackedUpstreams: Record<string, SessionTrackedUpstream> = {};
   const supervisors = new Map<string, ServerSupervisor>();
 
+  function rawTextForServer(name: string): string | undefined {
+    const src = serverSources[name];
+    if (src?.scope === "global") return globalRawText;
+    if (src?.scope === "repo") return repoRawText;
+    return rawText;
+  }
+
   function addSupervisor(name: string, srvConfig: Config["servers"][string]) {
+    const srvConfigPath = serverSources[name]?.configPath ?? configPath;
+    const srvRawText = rawTextForServer(name);
     supervisors.set(
       name,
       createServerSupervisor(name, srvConfig, {
-        ...(configPath ? { configPath } : {}),
-        ...(rawText !== undefined ? { rawText } : {}),
+        ...(srvConfigPath ? { configPath: srvConfigPath } : {}),
+        ...(srvRawText !== undefined ? { rawText: srvRawText } : {}),
         onTrackedProcessesChange: (tracked) => {
           if (tracked && tracked.processes.length > 0) {
             trackedUpstreams[name] = tracked;
@@ -522,29 +564,43 @@ export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: Gate
 
   function status(serverName?: string) {
     if (serverName) {
+      const source = serverSources[serverName];
       const srvErrs = serverErrors[serverName];
       if (srvErrs && srvErrs.length > 0) {
         return {
           server: serverName,
           state: "error",
+          ...(source ? { source } : {}),
           errors: srvErrs.map(formatSetupError),
         };
       }
-      return getSupervisor(serverName).status();
+      return {
+        ...getSupervisor(serverName).status(),
+        ...(source ? { source } : {}),
+      };
     }
     const servers: Record<string, unknown> = {};
     for (const [name, sup] of supervisors) {
-      servers[name] = sup.status();
+      const source = serverSources[name];
+      servers[name] = {
+        ...sup.status(),
+        ...(source ? { source } : {}),
+      };
     }
     for (const [name, errs] of Object.entries(serverErrors)) {
+      const source = serverSources[name];
       servers[name] = {
         server: name,
         state: "error",
+        ...(source ? { source } : {}),
         errors: errs.map(formatSetupError),
       };
     }
     return {
       ...(configPath ? { configPath } : {}),
+      ...(globalConfigPath && globalFound ? { globalConfigPath } : {}),
+      ...(repoConfigPath && repoFound ? { repoConfigPath } : {}),
+      ...(replacedServers.length > 0 ? { replacedServers } : {}),
       configLoadedAt: loadedAt,
       ...(fileErrors.length > 0 ? { errors: fileErrors.map(formatSetupError) } : {}),
       servers,

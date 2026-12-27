@@ -112,14 +112,15 @@ export const main = defineCommand({
       meta: { description: "Populate the on-disk tool catalog for configured servers" },
       args: { ...optionalServerArg, ...configArg },
       async run({ args }) {
-        const { discoverConfigPath, loadConfig } = await import("../config/config.js");
+        const { loadLayeredConfig } = await import("../config/config.js");
+        const { formatSetupErrors } = await import("../config/errors.js");
         const { indexConfig } = await import("../catalog/catalog.js");
-        const discovery = discoverConfigPath(args.config);
-        const config = await loadConfig(discovery.configPath, {
-          searchedDirs: discovery.searchedDirs,
-          ...(discovery.repoRoot ? { repoRoot: discovery.repoRoot } : {}),
-        });
-        const summary = await indexConfig(config, args.server);
+        const loaded = await loadLayeredConfig(args.config);
+        const allErrors = [...loaded.fileErrors, ...Object.values(loaded.serverErrors).flat()];
+        if (allErrors.length > 0) {
+          throw new Error(formatSetupErrors(allErrors));
+        }
+        const summary = await indexConfig(loaded.config, args.server);
         console.log(JSON.stringify(summary));
       },
     }),
@@ -134,13 +135,14 @@ export const main = defineCommand({
       meta: { description: "List a server's configured profiles" },
       args: { ...serverArg, ...configArg },
       async run({ args }) {
-        const { discoverConfigPath, getServer, loadConfig } = await import("../config/config.js");
-        const discovery = discoverConfigPath(args.config);
-        const config = await loadConfig(discovery.configPath, {
-          searchedDirs: discovery.searchedDirs,
-          ...(discovery.repoRoot ? { repoRoot: discovery.repoRoot } : {}),
-        });
-        const server = getServer(config, args.server);
+        const { getServer, loadLayeredConfig } = await import("../config/config.js");
+        const { formatSetupErrors } = await import("../config/errors.js");
+        const loaded = await loadLayeredConfig(args.config);
+        const allErrors = [...loaded.fileErrors, ...Object.values(loaded.serverErrors).flat()];
+        if (allErrors.length > 0) {
+          throw new Error(formatSetupErrors(allErrors));
+        }
+        const server = getServer(loaded.config, args.server);
         for (const [name, p] of Object.entries(server.profiles)) {
           const mark = name === server.default ? " (default)" : "";
           console.log(`${name}${mark}${p.description ? ` - ${p.description}` : ""}`);
