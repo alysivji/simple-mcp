@@ -1,6 +1,6 @@
 {
-  "name": "simple-mcp",
-  "version": "0.0.0",
+  "name": "@alysivji/simple-mcp",
+  "version": "0.1.0",
   "private": true,
   "description": "Configure MCP servers once and switch their profiles without restarting the agent.",
   "type": "module",
