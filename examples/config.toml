@@ -1,0 +1,51 @@
+#:schema https://raw.githubusercontent.com/alysivji/simple-mcp/main/schema/v1.json
+
+# Example repository config (.simple-mcp/config.toml).
+# Copy to .simple-mcp/config.toml at your repo root and run "simple-mcp check".
+
+version = 1
+
+[servers.tilt]
+default = "local"
+description = "Local dev environment: service status and logs"
+
+[servers.tilt.profiles.local]
+description = "Local Tilt instance (reads TILT_PORT from env, defaulting to 10350)"
+command = "npx"
+args = ["-y", "@0xbigboss/tilt-mcp@0.1.0"]
+env = { TILT_PORT = "${TILT_PORT:-10350}" }
+
+[servers.chrome]
+default = "headless"
+description = "Browser automation"
+
+# Throwaway background browser
+[servers.chrome.profiles.headless]
+description = "Throwaway headless Chrome"
+shutdownGraceMs = 3000
+command = "npx"
+args = [
+  "-y",
+  "chrome-devtools-mcp@1.17.0",
+  "--headless",
+  "--isolated",
+  "--no-usage-statistics",
+]
+
+# Your running Chrome (enable chrome://inspect/#remote-debugging first)
+[servers.chrome.profiles.my-chrome]
+description = "Your running Chrome (enable chrome://inspect/#remote-debugging first)"
+command = "npx"
+args = ["-y", "chrome-devtools-mcp@1.17.0", "--autoConnect", "--no-usage-statistics"]
+
+# A Chrome already running with remote debugging on a custom URL
+[servers.chrome.profiles.remote]
+description = "Remote Chrome via CHROME_BROWSER_URL"
+command = "npx"
+args = [
+  "-y",
+  "chrome-devtools-mcp@1.17.0",
+  "--browserUrl",
+  "${CHROME_BROWSER_URL}",
+  "--no-usage-statistics",
+]

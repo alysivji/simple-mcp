@@ -12,6 +12,7 @@ export type SessionRecord = {
   id: string;
   pid: number;
   cwd: string;
+  configPath?: string;
   mode: "gateway" | "server";
   server?: string;
   clientName?: string;
@@ -49,6 +50,7 @@ export function isPidAlive(pid: number): boolean {
 export async function registerSession(opts: {
   mode: "gateway" | "server";
   server?: string;
+  configPath?: string;
 }): Promise<RegisteredSession> {
   const dir = runtimeDir();
   await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -60,6 +62,7 @@ export async function registerSession(opts: {
     id,
     pid: process.pid,
     cwd: process.cwd(),
+    ...(opts.configPath ? { configPath: opts.configPath } : {}),
     mode: opts.mode,
     ...(opts.server ? { server: opts.server } : {}),
     startedAt: new Date().toISOString(),

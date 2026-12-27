@@ -3,7 +3,10 @@ import { defineCommand, runMain } from "citty";
 import { version } from "../version.js";
 
 const configArg = {
-  config: { type: "string", description: "Path to config file (default ./simple-mcp.json)" },
+  config: {
+    type: "string",
+    description: "Path to a repo folder or config file (default ./.simple-mcp/config.toml)",
+  },
 } as const;
 const serverArg = {
   server: { type: "positional", required: true, description: "Logical server name" },
@@ -33,6 +36,59 @@ export const main = defineCommand({
       meta: { description: "Print the simple-mcp version" },
       run() {
         console.log(version);
+      },
+    }),
+    schema: defineCommand({
+      meta: { description: "Print the JSON Schema for .simple-mcp/config.toml" },
+      async run() {
+        const { renderConfigJsonSchema } = await import("../config/schema.js");
+        process.stdout.write(renderConfigJsonSchema());
+      },
+    }),
+    init: defineCommand({
+      meta: { description: "Create a starter .simple-mcp/config.toml (never overwrites)" },
+      args: { ...configArg },
+      async run({ args }) {
+        const { resolveConfigPath } = await import("../config/config.js");
+        const { initConfigFile } = await import("../config/init.js");
+        const target = resolveConfigPath(args.config);
+        try {
+          await initConfigFile(target);
+          console.log(`Created ${target}`);
+        } catch (err) {
+          console.error(err instanceof Error ? err.message : String(err));
+          process.exitCode = 1;
+        }
+      },
+    }),
+    check: defineCommand({
+      meta: {
+        description:
+          "Validate .simple-mcp/config.toml and report all problems without starting servers",
+      },
+      args: {
+        ...configArg,
+        json: {
+          type: "boolean",
+          description: "Output machine-readable JSON",
+          default: false,
+        },
+      },
+      async run({ args }) {
+        const { resolveConfigPath } = await import("../config/config.js");
+        const { checkConfig } = await import("../config/check.js");
+        const target = resolveConfigPath(args.config);
+        const result = await checkConfig(target);
+        if (args.json) {
+          console.log(JSON.stringify(result, null, 2));
+        } else if (result.ok) {
+          console.log(`OK: ${result.configPath}`);
+        } else {
+          console.log(result.formatted.join("\n\n"));
+        }
+        if (!result.ok) {
+          process.exitCode = 1;
+        }
       },
     }),
     serve: defineCommand({

@@ -1,0 +1,196 @@
+export type SetupErrorCode =
+  | "config_missing"
+  | "config_unreadable"
+  | "toml_syntax"
+  | "config_invalid"
+  | "missing_env_var"
+  | "command_not_found"
+  | "launch_exit"
+  | "launch_timeout"
+  | "launch_error";
+
+export type SetupError = {
+  code: SetupErrorCode;
+  subject: string;
+  problem: string;
+  configPath: string;
+  line?: number;
+  server?: string;
+  profile?: string;
+  field?: string;
+  fix: string;
+};
+
+/** Single source of truth for formatting setup errors across gateway, check, and status. */
+export function formatSetupError(err: SetupError): string {
+  const locPath = err.line !== undefined ? `${err.configPath}:${err.line}` : err.configPath;
+  const fieldParts = [
+    err.server ? `servers.${err.server}` : undefined,
+    err.profile ? `profiles.${err.profile}` : undefined,
+    err.field,
+  ].filter(Boolean);
+  const where = fieldParts.length > 0 ? `${locPath} (${fieldParts.join(".")})` : locPath;
+  return [
+    `SIMPLE-MCP SETUP ERROR: ${err.subject} is not set up correctly.`,
+    `Problem: ${err.problem}`,
+    `Where:   ${where}`,
+    `Fix:     ${err.fix}`,
+    "Retrying will not help. Tell the user if you cannot fix this yourself.",
+  ].join("\n");
+}
+
+export function formatSetupErrors(errors: SetupError[]): string {
+  return errors.map(formatSetupError).join("\n\n");
+}
+
+export function configMissingError(configPath: string): SetupError {
+  return {
+    code: "config_missing",
+    subject: "config",
+    problem: `config file not found at ${configPath}.`,
+    configPath,
+    fix: 'run "simple-mcp init" in the repository root to create .simple-mcp/config.toml, or pass --config <path>.',
+  };
+}
+
+export function configUnreadableError(configPath: string, reason: string): SetupError {
+  return {
+    code: "config_unreadable",
+    subject: "config",
+    problem: `could not read config file: ${reason}.`,
+    configPath,
+    fix: `check file permissions on ${configPath}.`,
+  };
+}
+
+export function tomlSyntaxError(configPath: string, message: string, line?: number): SetupError {
+  const firstLine = message.split("\n")[0] ?? message;
+  return {
+    code: "toml_syntax",
+    subject: "config",
+    problem: `TOML syntax error: ${firstLine}.`,
+    configPath,
+    ...(line !== undefined ? { line } : {}),
+    fix: "fix the TOML syntax error at the indicated line and save the file.",
+  };
+}
+
+export function missingEnvVarError(opts: {
+  configPath: string;
+  server: string;
+  profile: string;
+  field: string;
+  variable: string;
+  line?: number;
+}): SetupError {
+  return {
+    code: "missing_env_var",
+    subject: `"${opts.server}"`,
+    problem: `profile "${opts.profile}" needs ${opts.variable}, which did not reach simple-mcp.`,
+    configPath: opts.configPath,
+    ...(opts.line !== undefined ? { line: opts.line } : {}),
+    server: opts.server,
+    profile: opts.profile,
+    field: opts.field,
+    fix: `set ${opts.variable}, make sure your agent passes it on (it may be set in your shell and still not reach simple-mcp), and restart the agent; or write a default/value in the file.`,
+  };
+}
+
+export function commandNotFoundError(opts: {
+  configPath: string;
+  server: string;
+  profile: string;
+  command: string;
+  line?: number;
+}): SetupError {
+  return {
+    code: "command_not_found",
+    subject: `"${opts.server}"`,
+    problem: `command "${opts.command}" for profile "${opts.profile}" was not found on PATH.`,
+    configPath: opts.configPath,
+    ...(opts.line !== undefined ? { line: opts.line } : {}),
+    server: opts.server,
+    profile: opts.profile,
+    field: "command",
+    fix: `install "${opts.command}" or update the command path for profile "${opts.profile}" in ${opts.configPath}.`,
+  };
+}
+
+export function launchExitError(opts: {
+  configPath: string;
+  server: string;
+  profile: string;
+  reason: string;
+  output?: string;
+  line?: number;
+}): SetupError {
+  const detail = opts.output ? `${opts.reason}\nLast output:\n${opts.output}` : opts.reason;
+  return {
+    code: "launch_exit",
+    subject: `"${opts.server}"`,
+    problem: `profile "${opts.profile}" exited during startup: ${detail}`,
+    configPath: opts.configPath,
+    ...(opts.line !== undefined ? { line: opts.line } : {}),
+    server: opts.server,
+    profile: opts.profile,
+    fix: `check the command, args, and env for profile "${opts.profile}" in ${opts.configPath}.`,
+  };
+}
+
+export function launchTimeoutError(opts: {
+  configPath: string;
+  server: string;
+  profile: string;
+  timeoutMs: number;
+  output?: string;
+  line?: number;
+}): SetupError {
+  const detail = opts.output
+    ? `did not become ready within ${opts.timeoutMs}ms.\nLast output:\n${opts.output}`
+    : `did not become ready within ${opts.timeoutMs}ms.`;
+  return {
+    code: "launch_timeout",
+    subject: `"${opts.server}"`,
+    problem: `profile "${opts.profile}" timed out during startup: ${detail}`,
+    configPath: opts.configPath,
+    ...(opts.line !== undefined ? { line: opts.line } : {}),
+    server: opts.server,
+    profile: opts.profile,
+    fix: `verify the server starts cleanly or increase startTimeout for "${opts.server}" in ${opts.configPath}.`,
+  };
+}
+
+/** Find a 1-based line number in raw TOML text for a server/profile/field if present. */
+export function findTomlLine(
+  rawText: string | undefined,
+  opts: { server?: string; profile?: string; field?: string },
+): number | undefined {
+  if (!rawText) return undefined;
+  const lines = rawText.split("\n");
+  let startIdx = 0;
+
+  if (opts.server && opts.profile) {
+    const header = `[servers.${opts.server}.profiles.${opts.profile}]`;
+    const idx = lines.findIndex((l) => l.trim() === header);
+    if (idx !== -1) startIdx = idx;
+  } else if (opts.server) {
+    const header = `[servers.${opts.server}]`;
+    const idx = lines.findIndex((l) => l.trim() === header);
+    if (idx !== -1) startIdx = idx;
+  }
+
+  if (opts.field) {
+    const key = opts.field.split(".")[0];
+    if (key) {
+      for (let i = startIdx; i < lines.length; i++) {
+        const trimmed = lines[i]?.trim() ?? "";
+        if (i > startIdx && trimmed.startsWith("[")) break;
+        if (new RegExp(`^${key}\\s*=`).test(trimmed)) {
+          return i + 1;
+        }
+      }
+    }
+  }
+
+  return startIdx > 0 ? startIdx + 1 : undefined;
+}

@@ -10,6 +10,7 @@ import {
   StdioClientTransport,
 } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
+import { stringify as stringifyToml } from "smol-toml";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 const run = promisify(execFile);
@@ -50,12 +51,12 @@ beforeEach(async () => {
       },
     },
   };
-  await writeFile(join(dir, "simple-mcp.json"), JSON.stringify(config));
+  await writeFile(join(dir, "config.toml"), stringifyToml(config));
   client = new Client({ name: "test-client", version: "0.0.0" });
   await client.connect(
     new StdioClientTransport({
       command: process.execPath,
-      args: [bin, "serve", "fx", "--config", join(dir, "simple-mcp.json")],
+      args: [bin, "serve", "fx", "--config", join(dir, "config.toml")],
       env,
       stderr: "ignore",
     }),

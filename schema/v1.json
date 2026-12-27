@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/alysivji/simple-mcp/main/schema/v1.json",
+  "title": "simple-mcp config (v1)",
+  "type": "object",
+  "properties": {
+    "version": {
+      "type": "number",
+      "const": 1,
+      "description": "Configuration schema version. Must be 1."
+    },
+    "servers": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "default": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Name of the profile activated by default for this server."
+          },
+          "description": {
+            "description": "Short description shown in gateway startup instructions and tool search.",
+            "type": "string"
+          },
+          "usage": {
+            "description": "Server-wide usage notes included in tool search and describe responses.",
+            "type": "string"
+          },
+          "startTimeout": {
+            "description": "Milliseconds to wait for the server to complete MCP initialization before timing out.",
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "idleTimeout": {
+            "description": "Milliseconds of inactivity after which an idle upstream process is stopped.",
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "shutdownGraceMs": {
+            "description": "Default shutdown grace period in milliseconds for profiles of this server.",
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "profiles": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "command": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Executable to launch for this profile (not template-expanded)."
+                },
+                "args": {
+                  "default": [],
+                  "description": "Arguments passed to the executable. Supports ${VAR} and ${VAR:-default} templates.",
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "env": {
+                  "description": "Extra environment variables passed to the server. Values support ${VAR} and ${VAR:-default} templates.",
+                  "type": "object",
+                  "propertyNames": {
+                    "type": "string"
+                  },
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                },
+                "description": {
+                  "description": "Human-readable summary of what this profile connects to.",
+                  "type": "string"
+                },
+                "usage": {
+                  "description": "Guidance appended to tool search and describe results when this profile is active.",
+                  "type": "string"
+                },
+                "agentSelectable": {
+                  "default": true,
+                  "description": "Whether an agent may switch to this profile via use_profile (default true).",
+                  "type": "boolean"
+                },
+                "shutdownGraceMs": {
+                  "description": "Milliseconds to wait after SIGTERM before sending SIGKILL on shutdown.",
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                }
+              },
+              "required": ["command"],
+              "additionalProperties": false,
+              "description": "Launch configuration for one named profile of an MCP server."
+            },
+            "description": "Named profiles available for this server."
+          }
+        },
+        "required": ["default", "profiles"],
+        "additionalProperties": false,
+        "description": "Logical MCP server with one or more switchable profiles."
+      },
+      "description": "Map of logical server names to their configurations."
+    }
+  },
+  "required": ["version", "servers"],
+  "additionalProperties": false,
+  "description": "Root configuration for .simple-mcp/config.toml."
+}

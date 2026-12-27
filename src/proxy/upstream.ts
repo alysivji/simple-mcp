@@ -6,6 +6,19 @@ import {
   StdioClientTransport,
 } from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { Profile } from "../config/config.js";
+import {
+  commandNotFoundError,
+  findTomlLine,
+  formatSetupError,
+  launchExitError,
+  launchTimeoutError,
+  missingEnvVarError,
+} from "../config/errors.js";
+import {
+  type DefaultedVar,
+  expandProfileTemplates,
+  MissingTemplateVariablesError,
+} from "../config/templates.js";
 import { isPidAlive } from "../runtime/sessions.js";
 import { version } from "../version.js";
 
@@ -23,6 +36,8 @@ export type Upstream = {
   pid: number | null;
   shutdownGraceMs: number;
   trackedProcesses: Map<number, string>;
+  defaultedVars: DefaultedVar[];
+  envValues: string[];
   inFlight: number;
   retired: boolean;
   closed: boolean;
@@ -31,7 +46,32 @@ export type Upstream = {
 export type ConnectOptions = {
   startTimeoutMs?: number;
   shutdownGraceMs?: number;
+  env?: NodeJS.ProcessEnv;
+  serverName?: string;
+  configPath?: string;
+  rawText?: string;
 };
+
+/** Replace any values read from environment variables with [REDACTED]. */
+export function redactEnvValues(text: string, envValues: string[]): string {
+  if (!text || envValues.length === 0) return text;
+  const unique = [...new Set(envValues.filter((v) => v.length > 0))].sort(
+    (a, b) => b.length - a.length,
+  );
+  let out = text;
+  for (const val of unique) {
+    out = out.split(val).join("[REDACTED]");
+  }
+  return out;
+}
+
+function tailLines(text: string, maxLines = 20): string {
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trimEnd())
+    .filter((l) => l.length > 0);
+  return lines.slice(-maxLines).join("\n");
+}
 
 export const DEFAULT_SHUTDOWN_GRACE_MS = 500;
 
@@ -283,16 +323,118 @@ export async function connectUpstream(
   profile: Profile,
   opts?: ConnectOptions,
 ): Promise<Upstream> {
+  const expanded = expandProfileTemplates(profile, opts?.env ?? process.env);
+  if (!expanded.ok) {
+    if (opts?.configPath && opts?.serverName) {
+      const first = expanded.missing[0];
+      if (first) {
+        const line = findTomlLine(opts.rawText, {
+          server: opts.serverName,
+          profile: name,
+          field: first.field,
+        });
+        throw new Error(
+          formatSetupError(
+            missingEnvVarError({
+              configPath: opts.configPath,
+              server: opts.serverName,
+              profile: name,
+              field: first.field,
+              variable: first.variable,
+              ...(line !== undefined ? { line } : {}),
+            }),
+          ),
+        );
+      }
+    }
+    throw new MissingTemplateVariablesError(expanded.missing);
+  }
   const transport = new StdioClientTransport({
     command: profile.command,
-    args: profile.args,
+    args: expanded.args,
     // Only a safe default environment plus explicitly configured variables.
-    env: { ...getDefaultEnvironment(), ...profile.env },
-    stderr: "inherit",
+    env: { ...getDefaultEnvironment(), ...expanded.env },
+    stderr: "pipe",
   });
+  let stderrBuf = "";
+  const stderrStream = transport.stderr;
+  if (stderrStream) {
+    stderrStream.on("data", (chunk: Buffer | string) => {
+      const str = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      stderrBuf += str;
+      if (stderrBuf.length > 8192) {
+        stderrBuf = stderrBuf.slice(-8192);
+      }
+    });
+  }
+
   const client = new Client({ name: "simple-mcp", version });
   const graceMs = profile.shutdownGraceMs ?? opts?.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
 
+  const formatLaunchFailure = async (err: unknown, timedOut: boolean): Promise<Error> => {
+    // Allow any final stderr chunk from a dying child to flush.
+    if (stderrBuf.length === 0) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const redactedMsg = redactEnvValues(rawMsg, expanded.envValues);
+    const output = tailLines(redactEnvValues(stderrBuf, expanded.envValues));
+
+    if (!opts?.configPath || !opts?.serverName) {
+      return new Error(output ? `${redactedMsg}\n${output}` : redactedMsg);
+    }
+
+    const line = findTomlLine(opts.rawText, {
+      server: opts.serverName,
+      profile: name,
+      field: "command",
+    });
+
+    if (timedOut) {
+      return new Error(
+        formatSetupError(
+          launchTimeoutError({
+            configPath: opts.configPath,
+            server: opts.serverName,
+            profile: name,
+            timeoutMs: opts.startTimeoutMs ?? 0,
+            ...(output ? { output } : {}),
+            ...(line !== undefined ? { line } : {}),
+          }),
+        ),
+      );
+    }
+
+    const errno = (err as NodeJS.ErrnoException)?.code;
+    if (errno === "ENOENT" || redactedMsg.includes("ENOENT")) {
+      return new Error(
+        formatSetupError(
+          commandNotFoundError({
+            configPath: opts.configPath,
+            server: opts.serverName,
+            profile: name,
+            command: profile.command,
+            ...(line !== undefined ? { line } : {}),
+          }),
+        ),
+      );
+    }
+
+    return new Error(
+      formatSetupError(
+        launchExitError({
+          configPath: opts.configPath,
+          server: opts.serverName,
+          profile: name,
+          reason: redactedMsg,
+          ...(output ? { output } : {}),
+          ...(line !== undefined ? { line } : {}),
+        }),
+      ),
+    );
+  };
+
+  let timedOut = false;
   if (opts?.startTimeoutMs !== undefined && opts.startTimeoutMs > 0) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -300,6 +442,7 @@ export async function connectUpstream(
         client.connect(transport),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
+            timedOut = true;
             reject(new Error(`Start timed out after ${opts.startTimeoutMs}ms`));
           }, opts.startTimeoutMs);
           timer.unref();
@@ -307,7 +450,7 @@ export async function connectUpstream(
       ]);
     } catch (err) {
       await terminateProcessTree(transport.pid, () => client.close(), graceMs);
-      throw err;
+      throw await formatLaunchFailure(err, timedOut);
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -316,7 +459,7 @@ export async function connectUpstream(
       await client.connect(transport);
     } catch (err) {
       await terminateProcessTree(transport.pid, () => client.close(), graceMs);
-      throw err;
+      throw await formatLaunchFailure(err, false);
     }
   }
 
@@ -327,6 +470,8 @@ export async function connectUpstream(
     pid: transport.pid,
     shutdownGraceMs: graceMs,
     trackedProcesses: new Map(),
+    defaultedVars: expanded.defaulted,
+    envValues: expanded.envValues,
     inFlight: 0,
     retired: false,
     closed: false,

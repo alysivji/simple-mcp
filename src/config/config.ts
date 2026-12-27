@@ -1,59 +1,335 @@
+import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { extname, join, resolve } from "node:path";
+import { parse as parseToml, TomlError } from "smol-toml";
 import { z } from "zod";
+import {
+  configMissingError,
+  configUnreadableError,
+  findTomlLine,
+  formatSetupErrors,
+  type SetupError,
+  tomlSyntaxError,
+} from "./errors.js";
 
-export const ProfileSchema = z.object({
-  command: z.string().min(1),
-  args: z.array(z.string()).default([]),
-  env: z.record(z.string(), z.string()).optional(),
-  description: z.string().optional(),
-  usage: z.string().optional(),
-  agentSelectable: z.boolean().default(true),
-  shutdownGraceMs: z.number().int().positive().optional(),
-});
+export const CONFIG_REL_PATH = join(".simple-mcp", "config.toml");
+
+export const ProfileSchema = z
+  .strictObject({
+    command: z
+      .string()
+      .min(1)
+      .describe("Executable to launch for this profile (not template-expanded)."),
+    args: z
+      .array(z.string())
+      .default([])
+      .describe(
+        "Arguments passed to the executable. Supports ${VAR} and ${VAR:-default} templates.",
+      ),
+    env: z
+      .record(z.string(), z.string())
+      .optional()
+      .describe(
+        "Extra environment variables passed to the server. Values support ${VAR} and ${VAR:-default} templates.",
+      ),
+    description: z
+      .string()
+      .optional()
+      .describe("Human-readable summary of what this profile connects to."),
+    usage: z
+      .string()
+      .optional()
+      .describe(
+        "Guidance appended to tool search and describe results when this profile is active.",
+      ),
+    agentSelectable: z
+      .boolean()
+      .default(true)
+      .describe("Whether an agent may switch to this profile via use_profile (default true)."),
+    shutdownGraceMs: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe("Milliseconds to wait after SIGTERM before sending SIGKILL on shutdown."),
+  })
+  .describe("Launch configuration for one named profile of an MCP server.");
 
 export const ServerSchema = z
-  .object({
-    default: z.string().min(1),
-    description: z.string().optional(),
-    usage: z.string().optional(),
-    startTimeout: z.number().int().positive().optional(),
-    idleTimeout: z.number().int().positive().optional(),
-    shutdownGraceMs: z.number().int().positive().optional(),
-    profiles: z.record(z.string(), ProfileSchema),
+  .strictObject({
+    default: z
+      .string()
+      .min(1)
+      .describe("Name of the profile activated by default for this server."),
+    description: z
+      .string()
+      .optional()
+      .describe("Short description shown in gateway startup instructions and tool search."),
+    usage: z
+      .string()
+      .optional()
+      .describe("Server-wide usage notes included in tool search and describe responses."),
+    startTimeout: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe(
+        "Milliseconds to wait for the server to complete MCP initialization before timing out.",
+      ),
+    idleTimeout: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe("Milliseconds of inactivity after which an idle upstream process is stopped."),
+    shutdownGraceMs: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe("Default shutdown grace period in milliseconds for profiles of this server."),
+    profiles: z
+      .record(z.string(), ProfileSchema)
+      .describe("Named profiles available for this server."),
   })
   .refine((s) => s.default in s.profiles, {
     message: "default must name one of the profiles",
     path: ["default"],
-  });
+  })
+  .describe("Logical MCP server with one or more switchable profiles.");
 
-export const ConfigSchema = z.object({
-  version: z.literal(1),
-  servers: z.record(z.string(), ServerSchema),
-});
+export const ConfigSchema = z
+  .strictObject({
+    version: z.literal(1).describe("Configuration schema version. Must be 1."),
+    servers: z
+      .record(z.string(), ServerSchema)
+      .describe("Map of logical server names to their configurations."),
+  })
+  .describe("Root configuration for .simple-mcp/config.toml.");
 
 export type Profile = z.infer<typeof ProfileSchema>;
 export type ServerConfig = z.infer<typeof ServerSchema>;
 export type Config = z.infer<typeof ConfigSchema>;
 
-/** Explicit path, then $SIMPLE_MCP_CONFIG, then ./simple-mcp.json. */
-export function resolveConfigPath(explicit?: string): string {
-  return resolve(explicit ?? process.env.SIMPLE_MCP_CONFIG ?? "simple-mcp.json");
+export type ResolveConfigOptions = {
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+};
+
+/**
+ * Resolve the config path once:
+ * 1. Explicit `--config` (a repo folder or a config file)
+ * 2. `$SIMPLE_MCP_CONFIG` (a repo folder or a config file)
+ * 3. `.simple-mcp/config.toml` in the starting folder
+ */
+export function resolveConfigPath(explicit?: string, opts?: ResolveConfigOptions): string {
+  const cwd = opts?.cwd ?? process.cwd();
+  const env = opts?.env ?? process.env;
+  const candidate = explicit ?? env.SIMPLE_MCP_CONFIG;
+  if (!candidate) {
+    return resolve(cwd, CONFIG_REL_PATH);
+  }
+  const full = resolve(cwd, candidate);
+  try {
+    if (statSync(full).isDirectory()) {
+      return join(full, CONFIG_REL_PATH);
+    }
+    return full;
+  } catch {
+    // Path does not exist yet: treat paths without an extension (or ending with a separator) as a repo folder.
+    if (candidate.endsWith("/") || candidate.endsWith("\\") || extname(full) === "") {
+      return join(full, CONFIG_REL_PATH);
+    }
+    return full;
+  }
 }
 
-export async function loadConfig(path: string): Promise<Config> {
+export type LoadedConfig = {
+  configPath: string;
+  config: Config;
+  fileErrors: SetupError[];
+  serverErrors: Record<string, SetupError[]>;
+  rawText?: string;
+};
+
+function zodIssuesToSetupErrors(
+  issues: z.core.$ZodIssue[],
+  opts: { configPath: string; server?: string; rawText?: string },
+): SetupError[] {
+  return issues.map((issue) => {
+    const pathParts = issue.path.map(String);
+    let profile: string | undefined;
+    let fieldParts = pathParts;
+    if (opts.server && pathParts[0] === "profiles" && pathParts[1]) {
+      profile = pathParts[1];
+      fieldParts = pathParts.slice(2);
+    }
+    const field = fieldParts.length > 0 ? fieldParts.join(".") : undefined;
+    const line = findTomlLine(opts.rawText, {
+      ...(opts.server ? { server: opts.server } : {}),
+      ...(profile ? { profile } : {}),
+      ...(field ? { field } : {}),
+    });
+    const subject = opts.server ? `"${opts.server}"` : "config";
+    const fix =
+      issue.code === "unrecognized_keys"
+        ? `remove the unknown key(s) (${issue.keys.join(", ")}) from ${opts.configPath}.`
+        : `fix the invalid value in ${opts.configPath} (run "simple-mcp schema" to see valid fields).`;
+    return {
+      code: "config_invalid",
+      subject,
+      problem: issue.message,
+      configPath: opts.configPath,
+      ...(line !== undefined ? { line } : {}),
+      ...(opts.server ? { server: opts.server } : {}),
+      ...(profile ? { profile } : {}),
+      ...(field ? { field } : {}),
+      fix,
+    };
+  });
+}
+
+/**
+ * Load and validate a config file server by server without throwing.
+ * Valid servers remain usable even when another server has configuration errors.
+ */
+export async function loadConfigLenient(path: string): Promise<LoadedConfig> {
   let raw: string;
   try {
     raw = await readFile(path, "utf8");
-  } catch {
-    throw new Error(`Config file not found: ${path}`);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    const setupErr =
+      code === "ENOENT"
+        ? configMissingError(path)
+        : configUnreadableError(path, err instanceof Error ? err.message : String(err));
+    return {
+      configPath: path,
+      config: { version: 1, servers: {} },
+      fileErrors: [setupErr],
+      serverErrors: {},
+    };
   }
-  const result = ConfigSchema.safeParse(JSON.parse(raw));
-  if (!result.success) {
-    throw new Error(`Invalid config ${path}:\n${z.prettifyError(result.error)}`);
+
+  let parsed: unknown;
+  try {
+    parsed = parseToml(raw);
+  } catch (err) {
+    const line = err instanceof TomlError ? err.line : undefined;
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      configPath: path,
+      config: { version: 1, servers: {} },
+      fileErrors: [tomlSyntaxError(path, msg, line)],
+      serverErrors: {},
+      rawText: raw,
+    };
   }
-  return result.data;
+
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return {
+      configPath: path,
+      config: { version: 1, servers: {} },
+      fileErrors: [
+        {
+          code: "config_invalid",
+          subject: "config",
+          problem: "config root must be a TOML table.",
+          configPath: path,
+          fix: 'run "simple-mcp init" or "simple-mcp schema" to see the expected format.',
+        },
+      ],
+      serverErrors: {},
+      rawText: raw,
+    };
+  }
+
+  const rootObj = parsed as Record<string, unknown>;
+  const fileErrors: SetupError[] = [];
+
+  // Validate top-level keys (strict: only `version` and `servers` allowed).
+  const allowedTop = new Set(["version", "servers"]);
+  const unknownTop = Object.keys(rootObj).filter((k) => !allowedTop.has(k));
+  if (unknownTop.length > 0) {
+    fileErrors.push({
+      code: "config_invalid",
+      subject: "config",
+      problem: `Unrecognized key(s): ${unknownTop.join(", ")}.`,
+      configPath: path,
+      field: unknownTop[0] ?? "",
+      fix: `remove the unknown key(s) (${unknownTop.join(", ")}) from ${path}.`,
+    });
+  }
+
+  if (rootObj.version !== 1) {
+    fileErrors.push({
+      code: "config_invalid",
+      subject: "config",
+      problem: `version must be 1 (got ${JSON.stringify(rootObj.version)}).`,
+      configPath: path,
+      field: "version",
+      fix: `set "version = 1" at the top of ${path}.`,
+    });
+  }
+
+  const rawServers = rootObj.servers;
+  if (
+    rawServers !== undefined &&
+    (typeof rawServers !== "object" || rawServers === null || Array.isArray(rawServers))
+  ) {
+    fileErrors.push({
+      code: "config_invalid",
+      subject: "config",
+      problem: '"servers" must be a table of server definitions.',
+      configPath: path,
+      field: "servers",
+      fix: `define servers under [servers.<name>] in ${path}.`,
+    });
+    return {
+      configPath: path,
+      config: { version: 1, servers: {} },
+      fileErrors,
+      serverErrors: {},
+      rawText: raw,
+    };
+  }
+
+  const validServers: Record<string, ServerConfig> = {};
+  const serverErrors: Record<string, SetupError[]> = {};
+
+  if (rawServers && typeof rawServers === "object") {
+    for (const [serverName, rawServer] of Object.entries(rawServers as Record<string, unknown>)) {
+      const res = ServerSchema.safeParse(rawServer);
+      if (res.success) {
+        validServers[serverName] = res.data;
+      } else {
+        serverErrors[serverName] = zodIssuesToSetupErrors(res.error.issues, {
+          configPath: path,
+          server: serverName,
+          rawText: raw,
+        });
+      }
+    }
+  }
+
+  return {
+    configPath: path,
+    config: { version: 1, servers: validServers },
+    fileErrors,
+    serverErrors,
+    rawText: raw,
+  };
+}
+
+export async function loadConfig(path: string): Promise<Config> {
+  const loaded = await loadConfigLenient(path);
+  const allErrors = [...loaded.fileErrors, ...Object.values(loaded.serverErrors).flat()];
+  if (allErrors.length > 0) {
+    throw new Error(formatSetupErrors(allErrors));
+  }
+  return loaded.config;
 }
 
 export function getServer(config: Config, name: string): ServerConfig {

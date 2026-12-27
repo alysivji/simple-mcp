@@ -1,0 +1,105 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { cacheFilePath, profileCacheKey, writeCachedTools } from "../src/catalog/catalog.js";
+import type { Profile } from "../src/config/config.js";
+import { expandProfileTemplates } from "../src/config/templates.js";
+
+let dir: string;
+const origCacheDir = process.env.SIMPLE_MCP_CACHE_DIR;
+
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), "smcp-tpl-"));
+  process.env.SIMPLE_MCP_CACHE_DIR = join(dir, "cache");
+});
+
+afterEach(async () => {
+  if (origCacheDir === undefined) delete process.env.SIMPLE_MCP_CACHE_DIR;
+  else process.env.SIMPLE_MCP_CACHE_DIR = origCacheDir;
+  await rm(dir, { recursive: true, force: true });
+});
+
+describe("expandProfileTemplates", () => {
+  it("expands ${VAR} and ${VAR:-default} in args and env while keeping each arg as one element", () => {
+    const profile: Profile = {
+      command: "${SHOULD_NOT_EXPAND}",
+      args: ["--url", "${CHROME_URL}", "--label", "hello ${LABEL:-world}"],
+      env: {
+        TILT_PORT: "${TILT_PORT:-10350}",
+        API_KEY: "${SECRET_TOKEN}",
+      },
+      agentSelectable: true,
+    };
+
+    const res = expandProfileTemplates(profile, {
+      CHROME_URL: "http://localhost:9222/with spaces",
+      SECRET_TOKEN: "super-secret-value",
+    });
+
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.args).toEqual([
+      "--url",
+      "http://localhost:9222/with spaces",
+      "--label",
+      "hello world",
+    ]);
+    expect(res.env).toEqual({
+      TILT_PORT: "10350",
+      API_KEY: "super-secret-value",
+    });
+    expect(res.defaulted).toEqual([
+      { variable: "LABEL", defaultValue: "world", field: "args" },
+      { variable: "TILT_PORT", defaultValue: "10350", field: "env" },
+    ]);
+    expect(res.envValues).toEqual(["http://localhost:9222/with spaces", "super-secret-value"]);
+  });
+
+  it("fails only when a required variable is missing or empty", () => {
+    const profile: Profile = {
+      command: "npx",
+      args: ["--browserUrl", "${CHROME_BROWSER_URL}"],
+      agentSelectable: true,
+    };
+
+    const missing = expandProfileTemplates(profile, {});
+    expect(missing.ok).toBe(false);
+    if (!missing.ok) {
+      expect(missing.missing).toEqual([
+        { variable: "CHROME_BROWSER_URL", field: "args", argIndex: 1 },
+      ]);
+    }
+
+    const empty = expandProfileTemplates(profile, { CHROME_BROWSER_URL: "" });
+    expect(empty.ok).toBe(false);
+  });
+
+  it("never stores resolved env values in the cache key or cache file, and changing values does not re-index", async () => {
+    const profile: Profile = {
+      command: "npx",
+      args: ["-y", "tilt-mcp"],
+      env: { TILT_PORT: "${TILT_PORT:-10350}", TOKEN: "${MY_SECRET}" },
+      agentSelectable: true,
+    };
+
+    process.env.TILT_PORT = "55642";
+    process.env.MY_SECRET = "top-secret-123";
+    const key1 = profileCacheKey(profile);
+    await writeCachedTools(profile, [{ name: "status", inputSchema: { type: "object" } }]);
+
+    process.env.TILT_PORT = "99999";
+    process.env.MY_SECRET = "other-secret-456";
+    const key2 = profileCacheKey(profile);
+
+    expect(key1).toBe(key2);
+
+    const rawCache = await readFile(cacheFilePath(profile), "utf8");
+    expect(rawCache).not.toContain("55642");
+    expect(rawCache).not.toContain("top-secret-123");
+    expect(rawCache).not.toContain("99999");
+
+    delete process.env.TILT_PORT;
+    delete process.env.MY_SECRET;
+  });
+});

@@ -1,5 +1,5 @@
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { getServer, loadConfig, resolveConfigPath } from "../config/config.js";
+import { getServer, loadConfig, loadConfigLenient, resolveConfigPath } from "../config/config.js";
 import { createGateway } from "../proxy/gateway.js";
 import { createProxy } from "../proxy/proxy.js";
 import { listenControlSocket } from "./control.js";
@@ -7,9 +7,14 @@ import { registerSession } from "./sessions.js";
 
 /** stdout belongs to the MCP transport; all diagnostics go to stderr. */
 export async function serveServer(serverName: string, configPath?: string): Promise<void> {
-  const config = await loadConfig(resolveConfigPath(configPath));
+  const resolvedPath = resolveConfigPath(configPath);
+  const config = await loadConfig(resolvedPath);
   const proxy = await createProxy(serverName, getServer(config, serverName));
-  const session = await registerSession({ mode: "server", server: serverName });
+  const session = await registerSession({
+    mode: "server",
+    server: serverName,
+    configPath: resolvedPath,
+  });
 
   proxy.server.oninitialized = () => {
     const client = proxy.server.getClientVersion();
@@ -42,9 +47,10 @@ export async function serveServer(serverName: string, configPath?: string): Prom
 
 /** Gateway mode: one MCP server exposing search, describe, call, use_profile, status. */
 export async function serveGateway(configPath?: string): Promise<void> {
-  const config = await loadConfig(resolveConfigPath(configPath));
-  const session = await registerSession({ mode: "gateway" });
-  const gateway = createGateway(config, {
+  const resolvedPath = resolveConfigPath(configPath);
+  const loaded = await loadConfigLenient(resolvedPath);
+  const session = await registerSession({ mode: "gateway", configPath: resolvedPath });
+  const gateway = createGateway(loaded, {
     onTrackedProcessesChange: (upstreams) => {
       void session.updateTrackedUpstreams(upstreams);
     },
@@ -78,6 +84,6 @@ export async function serveGateway(configPath?: string): Promise<void> {
 
   await gateway.connect(new StdioServerTransport());
   gateway.startBackgroundIndexing();
-  const names = Object.keys(config.servers).join(", ") || "(none)";
+  const names = Object.keys(loaded.config.servers).join(", ") || "(none)";
   process.stderr.write(`[simple-mcp] serving gateway (${names}) [session ${session.record.id}]\n`);
 }
