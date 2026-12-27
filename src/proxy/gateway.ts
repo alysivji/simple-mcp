@@ -120,6 +120,7 @@ function errorText(message: string) {
 }
 
 export type GatewayOptions = {
+  configPath?: string;
   onTrackedProcessesChange?: (upstreams: Record<string, SessionTrackedUpstream>) => void;
 };
 
@@ -298,7 +299,10 @@ export function createGateway(config: Config, opts?: GatewayOptions) {
     for (const [name, sup] of supervisors) {
       servers[name] = sup.status();
     }
-    return { servers };
+    return {
+      ...(opts?.configPath ? { configPath: opts.configPath } : {}),
+      servers,
+    };
   }
 
   async function switchProfile(serverName: string, profileName: string) {

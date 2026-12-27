@@ -3,7 +3,10 @@ import { defineCommand, runMain } from "citty";
 import { version } from "../version.js";
 
 const configArg = {
-  config: { type: "string", description: "Path to config file (default ./simple-mcp.json)" },
+  config: {
+    type: "string",
+    description: "Path to a repo folder or config file (default ./.simple-mcp/config.toml)",
+  },
 } as const;
 const serverArg = {
   server: { type: "positional", required: true, description: "Logical server name" },

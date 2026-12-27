@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +9,7 @@ import {
   getDefaultEnvironment,
   StdioClientTransport,
 } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { stringify as stringifyToml } from "smol-toml";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { isPidAlive } from "../src/runtime/sessions.js";
 
@@ -51,7 +52,8 @@ beforeAll(() => run("npm", ["run", "build"], { cwd: root }), 60_000);
 
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "smcp-gw-"));
-  configPath = join(dir, "simple-mcp.json");
+  await mkdir(join(dir, ".simple-mcp"), { recursive: true });
+  configPath = join(dir, ".simple-mcp", "config.toml");
   env = {
     ...getDefaultEnvironment(),
     SIMPLE_MCP_RUNTIME_DIR: join(dir, "run"),
@@ -87,8 +89,8 @@ beforeEach(async () => {
       },
     },
   };
-  await writeFile(configPath, JSON.stringify(config, null, 2));
-  await cli("index", "--config", configPath);
+  await writeFile(configPath, stringifyToml(config));
+  await cli("index", "--config", dir);
 });
 
 afterEach(async () => {
@@ -133,8 +135,12 @@ describe("gateway spike (0.3)", () => {
 
     // Neither upstream should have started.
     const st = JSON.parse((await callGateway(client, "status")).text);
+    expect(st.configPath).toBe(configPath);
     expect(st.servers.fx.state).toBe("stopped");
     expect(st.servers.math.state).toBe("stopped");
+
+    const sessions = JSON.parse((await cli("sessions")).stdout) as { configPath?: string }[];
+    expect(sessions[0]?.configPath).toBe(configPath);
   });
 
   it("lazily starts an upstream once across concurrent first calls", async () => {
@@ -278,7 +284,7 @@ describe("gateway spike (0.3)", () => {
 
   it("reaps a SIGKILLed session's leftovers but never processes it did not start", async () => {
     const gcFile = join(dir, "gc.pid");
-    const killConfigPath = join(dir, "kill-config.json");
+    const killConfigPath = join(dir, "kill-config.toml");
     // Stands in for the user's own browser: running, but not started by simple-mcp.
     const external = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], {
       stdio: "ignore",
@@ -286,7 +292,7 @@ describe("gateway spike (0.3)", () => {
     const externalPid = external.pid ?? 0;
     await writeFile(
       killConfigPath,
-      JSON.stringify({
+      stringifyToml({
         version: 1,
         servers: {
           srv: {

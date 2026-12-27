@@ -7,9 +7,14 @@ import { registerSession } from "./sessions.js";
 
 /** stdout belongs to the MCP transport; all diagnostics go to stderr. */
 export async function serveServer(serverName: string, configPath?: string): Promise<void> {
-  const config = await loadConfig(resolveConfigPath(configPath));
+  const resolvedPath = resolveConfigPath(configPath);
+  const config = await loadConfig(resolvedPath);
   const proxy = await createProxy(serverName, getServer(config, serverName));
-  const session = await registerSession({ mode: "server", server: serverName });
+  const session = await registerSession({
+    mode: "server",
+    server: serverName,
+    configPath: resolvedPath,
+  });
 
   proxy.server.oninitialized = () => {
     const client = proxy.server.getClientVersion();
@@ -42,9 +47,11 @@ export async function serveServer(serverName: string, configPath?: string): Prom
 
 /** Gateway mode: one MCP server exposing search, describe, call, use_profile, status. */
 export async function serveGateway(configPath?: string): Promise<void> {
-  const config = await loadConfig(resolveConfigPath(configPath));
-  const session = await registerSession({ mode: "gateway" });
+  const resolvedPath = resolveConfigPath(configPath);
+  const config = await loadConfig(resolvedPath);
+  const session = await registerSession({ mode: "gateway", configPath: resolvedPath });
   const gateway = createGateway(config, {
+    configPath: resolvedPath,
     onTrackedProcessesChange: (upstreams) => {
       void session.updateTrackedUpstreams(upstreams);
     },
