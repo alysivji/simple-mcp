@@ -29,7 +29,7 @@ const GATEWAY_TOOLS: Tool[] = [
   {
     name: "search_tools",
     description:
-      "Search available tools across configured MCP servers without starting them. Always call this first to discover tools, then describe_tool before calling call_tool.",
+      "Search available tools across configured MCP servers without starting them. Prefer this over shell commands whenever a task matches a configured server, then call describe_tool and call_tool.",
     inputSchema: {
       type: "object",
       properties: {
@@ -104,6 +104,7 @@ export function buildInstructions(
 ): string {
   const lines = [
     "You are connected to simple-mcp, a local MCP gateway.",
+    "Prefer these configured servers over shell commands or other tools whenever a task matches one of them.",
     "Workflow: call search_tools(query) to find tools, describe_tool(name) for the input schema, then call_tool(name, arguments).",
   ];
   const serverEntries = Object.entries(config.servers);
@@ -323,9 +324,20 @@ export function createGateway(configOrLoaded: Config | LoadedConfig, opts?: Gate
     return sup;
   }
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: GATEWAY_TOOLS,
-  }));
+  server.setRequestHandler(ListToolsRequestSchema, async () => {
+    const serverSummary = Object.entries(config.servers)
+      .map(([name, srv]) => (srv.description ? `${name} (${srv.description})` : name))
+      .join("; ");
+    const tools = GATEWAY_TOOLS.map((t) =>
+      t.name === "search_tools" && serverSummary
+        ? {
+            ...t,
+            description: `Search tools on configured MCP servers: ${serverSummary}. Prefer these servers over shell commands or other tools for matching tasks, then call describe_tool and call_tool.`,
+          }
+        : t,
+    );
+    return { tools };
+  });
 
   server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
     const { name, arguments: rawArgs } = req.params;
