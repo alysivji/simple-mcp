@@ -62,14 +62,14 @@ flowchart LR
 | Module | Responsibility |
 | --- | --- |
 | `src/config/config.ts` | Strict Zod schema for `.simple-mcp/config.toml` (`version: 1`, servers and profiles), server-by-server lenient loading, path resolution (`--config` folder/file, `$SIMPLE_MCP_CONFIG`, starting folder), runtime and cache directories. |
-| `src/config/templates.ts` | Launch-time `${VAR}` and `${VAR:-default}` expansion in `args` and `env` (never `command`, never cached). |
+| `src/config/templates.ts` | Launch-time `${VAR}` and `${VAR:-default}` expansion in `args` and `env` (never `command`, never cached), plus `sameLaunchSettings` to compare final expanded launch settings without exposing env values. |
 | `src/config/errors.ts` | Single setup-error format (`Problem`, `Where`, `Fix`, no-retry notice) shared by the gateway, `status`, and `check`. |
 | `src/config/schema.ts` | Generates `schema/v1.json` from the Zod schema for editor validation and `simple-mcp schema`. |
 | `src/config/init.ts` | Creates a commented starter `.simple-mcp/config.toml` without overwriting existing files. |
 | `src/config/check.ts` | Offline validation for `simple-mcp check` (syntax, schema, unknown keys, missing env vars, missing commands). |
 | `src/catalog/catalog.ts` | Per-profile tool cache, keyed by a hash of `{command, args, env}`. Keyword search. Minimal argument validation (required fields, basic types, enums). |
-| `src/proxy/gateway.ts` | The 5 gateway tools, generated `instructions`, `server.tool` namespacing. |
-| `src/proxy/supervisor-core.ts` | The supervisor actor's brain ([ADR 004](decisions/004-actor-supervisor.md)): a pure `step(state, msg) → [state, effects]` that owns every lifecycle rule (lazy start, backoff, switch, idle stop, close). No I/O. |
+| `src/proxy/gateway.ts` | The 5 gateway tools, generated `instructions`, `server.tool` namespacing, and per-call live config reload (coalescing concurrent calls, indexing new profiles, reporting reloads and `configLoadedAt` in `status`, and keeping running servers alive with an error prefix if the file becomes unparseable). |
+| `src/proxy/supervisor-core.ts` | The supervisor actor's brain ([ADR 004](decisions/004-actor-supervisor.md)): a pure `step(state, msg) → [state, effects]` that owns every lifecycle rule (lazy start, backoff, switch, live `configChanged`, idle stop, close). No I/O. |
 | `src/proxy/supervisor.ts` | The actor's runtime, built on Effect: a mailbox read one message at a time, with effects run as fibers. Each upstream is acquired in its own scope, so closing always terminates its process tree. |
 | `src/proxy/upstream.ts` | Starting an upstream through the SDK's `StdioClientTransport`; process-tree tracking and bounded termination. |
 | `src/proxy/proxy.ts` | The 0.2 single-server proxy (`serve <server>`), kept for comparison. |
@@ -86,7 +86,7 @@ flowchart LR
 | `describe_tool(name)` | Full input schema for one tool. | No |
 | `call_tool(name, arguments)` | Validate the arguments, then forward to the active profile. | Yes, on first use |
 | `use_profile(server, profile)` | Switch profile. Refused if the profile has `agentSelectable: false`. | Only if the server is already running |
-| `status()` | State, active profile, profiles, failure reason. | No |
+| `status()` | Config path, `configLoadedAt` timestamp, state, active profile, profiles, failure reason. | No |
 
 ## Process model
 
