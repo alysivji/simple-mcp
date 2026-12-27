@@ -283,4 +283,220 @@ describe("supervisor core", () => {
       expect(a.state.consecutiveFailures).toBe(1); // a stale success doesn't reset backoff
     });
   });
+
+  describe("configChanged", () => {
+    it("updates config while stopped without spawning and clears backoff when active changed", () => {
+      const a = actor();
+      a.send({ type: "call", id: "c1" }, { type: "startFailed", gen: 1, error: "bad" });
+      expect(serverState(a.state)).toBe("failed");
+
+      // Unchanged active profile keeps backoff.
+      expect(
+        main(a.send({ type: "configChanged", id: "cfg1", config, changedProfiles: ["b"] })),
+      ).toEqual([{ type: "resolve", id: "cfg1", value: { restarted: false } }]);
+      expect(serverState(a.state)).toBe("failed");
+
+      // Changed active profile clears backoff without spawning immediately.
+      expect(
+        main(a.send({ type: "configChanged", id: "cfg2", config, changedProfiles: ["a"] })),
+      ).toEqual([{ type: "resolve", id: "cfg2", value: { restarted: false } }]);
+      expect(serverState(a.state)).toBe("stopped");
+      expect(main(a.send({ type: "call", id: "c2" }))).toEqual([
+        { type: "spawn", gen: 2, profile: "a" },
+      ]);
+    });
+
+    it("keeps a running upstream untouched when its active profile did not change", () => {
+      const a = actor();
+      a.send(
+        { type: "call", id: "c1" },
+        { type: "started", gen: 1 },
+        { type: "callDone", gen: 1, id: "c1", ok: true },
+      );
+
+      expect(
+        main(a.send({ type: "configChanged", id: "cfg1", config, changedProfiles: ["b"] })),
+      ).toEqual([{ type: "resolve", id: "cfg1", value: { restarted: false } }]);
+      expect(a.state.current).toBe(1);
+      expect(main(a.send({ type: "call", id: "c2" }))).toEqual([
+        { type: "forward", id: "c2", gen: 1 },
+      ]);
+    });
+
+    it("terminates an idle running upstream when active changed and spawns on next call", () => {
+      const a = actor();
+      a.send(
+        { type: "call", id: "c1" },
+        { type: "started", gen: 1 },
+        { type: "callDone", gen: 1, id: "c1", ok: true },
+      );
+
+      expect(
+        main(a.send({ type: "configChanged", id: "cfg1", config, changedProfiles: ["a"] })),
+      ).toEqual([
+        { type: "terminate", gen: 1 },
+        { type: "resolve", id: "cfg1", value: { restarted: true } },
+      ]);
+      expect(a.state.current).toBeNull();
+
+      // Next call waits for old gen 1 to terminate before spawning gen 2.
+      expect(main(a.send({ type: "call", id: "c2" }))).toEqual([]);
+      expect(main(a.send({ type: "terminated", gen: 1 }))).toEqual([
+        { type: "spawn", gen: 2, profile: "a" },
+      ]);
+      expect(main(a.send({ type: "started", gen: 2 }))).toEqual([
+        { type: "forward", id: "c2", gen: 2 },
+      ]);
+    });
+
+    it("retires a running upstream with calls in progress so they finish before the new copy starts", () => {
+      const a = actor();
+      a.send({ type: "call", id: "c1" }, { type: "started", gen: 1 });
+
+      expect(
+        main(a.send({ type: "configChanged", id: "cfg1", config, changedProfiles: ["a"] })),
+      ).toEqual([{ type: "resolve", id: "cfg1", value: { restarted: true } }]);
+      expect(a.state.current).toBeNull();
+      expect(a.state.upstreams[1]?.status).toBe("retiring");
+
+      // New call arriving while c1 is still in flight defers spawn until gen 1 terminates.
+      expect(main(a.send({ type: "call", id: "c2" }))).toEqual([]);
+      expect(main(a.send({ type: "callDone", gen: 1, id: "c1", ok: true }))).toEqual([
+        { type: "terminate", gen: 1 },
+      ]);
+      expect(main(a.send({ type: "terminated", gen: 1 }))).toEqual([
+        { type: "spawn", gen: 2, profile: "a" },
+      ]);
+      expect(main(a.send({ type: "started", gen: 2 }))).toEqual([
+        { type: "forward", id: "c2", gen: 2 },
+      ]);
+    });
+
+    it("handles config change while a lazy start is in progress", () => {
+      const a = actor();
+      a.send({ type: "call", id: "c1" }); // spawns gen 1
+
+      expect(
+        main(a.send({ type: "configChanged", id: "cfg1", config, changedProfiles: ["a"] })),
+      ).toEqual([
+        { type: "spawn", gen: 2, profile: "a" },
+        { type: "resolve", id: "cfg1", value: { restarted: true } },
+      ]);
+
+      // Stale gen 1 finishes starting -> terminated immediately without forwarding c1.
+      expect(main(a.send({ type: "started", gen: 1 }))).toEqual([{ type: "terminate", gen: 1 }]);
+      expect(main(a.send({ type: "terminated", gen: 1 }))).toEqual([]);
+
+      // Fresh gen 2 finishes starting -> forwards c1.
+      expect(main(a.send({ type: "started", gen: 2 }))).toEqual([
+        { type: "forward", id: "c1", gen: 2 },
+      ]);
+    });
+
+    it("handles config change while switching: re-spawns changed target and rejects removed target", () => {
+      // Case 1: target profile settings changed
+      const a = actor();
+      a.send(
+        { type: "call", id: "c1" },
+        { type: "started", gen: 1 },
+        { type: "callDone", gen: 1, id: "c1", ok: true },
+        { type: "switch", id: "s1", profile: "b" }, // spawns gen 2
+      );
+      expect(
+        main(a.send({ type: "configChanged", id: "cfg1", config, changedProfiles: ["b"] })),
+      ).toEqual([
+        { type: "spawn", gen: 3, profile: "b" },
+        { type: "resolve", id: "cfg1", value: { restarted: true } },
+      ]);
+      expect(main(a.send({ type: "started", gen: 2 }))).toEqual([{ type: "terminate", gen: 2 }]);
+      expect(main(a.send({ type: "started", gen: 3 }))).toEqual([
+        { type: "terminate", gen: 1 },
+        { type: "resolve", id: "s1", value: { from: "a", to: "b" } },
+      ]);
+
+      // Case 2: target profile removed
+      const b = actor();
+      b.send(
+        { type: "call", id: "c1" },
+        { type: "started", gen: 1 },
+        { type: "callDone", gen: 1, id: "c1", ok: true },
+        { type: "switch", id: "s1", profile: "b" }, // spawns gen 2
+      );
+      const withoutB: CoreConfig = {
+        serverName: "fx",
+        defaultProfile: "a",
+        profiles: { a: { agentSelectable: true } },
+      };
+      expect(
+        main(b.send({ type: "configChanged", id: "cfg2", config: withoutB, changedProfiles: [] })),
+      ).toEqual([
+        { type: "reject", id: "s1", error: 'Profile "b" was removed in config reload' },
+        { type: "resolve", id: "cfg2", value: { restarted: false } },
+      ]);
+      expect(main(b.send({ type: "started", gen: 2 }))).toEqual([{ type: "terminate", gen: 2 }]);
+    });
+
+    it("falls back to default profile when the active profile is removed", () => {
+      const a = actor();
+      a.send(
+        { type: "call", id: "c1" },
+        { type: "started", gen: 1 },
+        { type: "callDone", gen: 1, id: "c1", ok: true },
+        { type: "switch", id: "s1", profile: "b" },
+        { type: "started", gen: 2 },
+        { type: "terminated", gen: 1 },
+      );
+      expect(a.state.active).toBe("b");
+
+      const withoutB: CoreConfig = {
+        serverName: "fx",
+        defaultProfile: "a",
+        profiles: { a: { agentSelectable: true } },
+      };
+      expect(
+        main(a.send({ type: "configChanged", id: "cfg1", config: withoutB, changedProfiles: [] })),
+      ).toEqual([
+        { type: "terminate", gen: 2 },
+        {
+          type: "resolve",
+          id: "cfg1",
+          value: { restarted: true, profileFallback: { from: "b", to: "a" } },
+        },
+      ]);
+      expect(a.state.active).toBe("a");
+    });
+
+    it("returns an error when new settings fail to start instead of falling back to old settings", () => {
+      const a = actor();
+      a.send(
+        { type: "call", id: "c1" },
+        { type: "started", gen: 1 },
+        { type: "callDone", gen: 1, id: "c1", ok: true },
+      );
+      a.send(
+        { type: "configChanged", id: "cfg1", config, changedProfiles: ["a"] },
+        { type: "terminated", gen: 1 },
+      );
+      expect(main(a.send({ type: "call", id: "c2" }))).toEqual([
+        { type: "spawn", gen: 2, profile: "a" },
+      ]);
+      expect(main(a.send({ type: "startFailed", gen: 2, error: "bad new settings" }))).toEqual([
+        { type: "reject", id: "c2", error: "bad new settings" },
+      ]);
+      expect(a.state.current).toBeNull();
+      expect(serverState(a.state)).toBe("failed");
+    });
+
+    it("cleans up cleanly when a server is removed (closed) while retiring or running", () => {
+      const a = actor();
+      a.send({ type: "call", id: "c1" }, { type: "started", gen: 1 });
+      a.send({ type: "configChanged", id: "cfg1", config, changedProfiles: ["a"] });
+      expect(a.state.upstreams[1]?.status).toBe("retiring");
+
+      expect(main(a.send({ type: "close", id: "x" }))).toEqual([{ type: "terminate", gen: 1 }]);
+      expect(main(a.send({ type: "terminated", gen: 1 }))).toEqual([
+        { type: "resolve", id: "x", value: undefined },
+      ]);
+    });
+  });
 });

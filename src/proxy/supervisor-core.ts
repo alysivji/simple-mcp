@@ -41,11 +41,19 @@ export type UpstreamEntry = {
   inFlight: string[];
   /** spawn is held until an older copy of the same profile finishes terminating */
   spawnDeferred?: boolean;
+  /** started with an older config; terminate as soon as it finishes starting */
+  stale?: boolean;
 };
 
 export type PendingSwitch = { id: string; profile: string; fromAgent: boolean };
 
+export type ConfigChangeResult = {
+  restarted: boolean;
+  profileFallback?: { from: string; to: string };
+};
+
 export type CoreState = {
+  config: CoreConfig;
   active: string;
   /** gen of the serving upstream, if any */
   current: number | null;
@@ -67,6 +75,7 @@ export type CoreState = {
 
 export function initialState(config: CoreConfig): CoreState {
   return {
+    config: structuredClone(config),
     active: config.defaultProfile,
     current: null,
     nextGen: 1,
@@ -89,6 +98,13 @@ export type Msg =
   // requests (each carries a reply id)
   | { type: "call"; id: string }
   | { type: "switch"; id: string; profile: string; fromAgent?: boolean }
+  | {
+      type: "configChanged";
+      id: string;
+      config: CoreConfig;
+      /** Profiles whose final launch settings changed compared to the previous config. */
+      changedProfiles: string[];
+    }
   | { type: "close"; id: string }
   // events produced by effects
   | { type: "started"; gen: number }
@@ -116,13 +132,13 @@ export type Effect =
 export function step(
   state: CoreState,
   msg: Msg,
-  config: CoreConfig,
+  _config: CoreConfig,
   ctx: Ctx,
 ): [CoreState, Effect[]] {
   // Work on a copy so callers can keep the previous state (snapshots, tests).
   const s = structuredClone(state);
   const fx: Effect[] = [];
-  const t = new Transition(s, fx, config, ctx);
+  const t = new Transition(s, fx, ctx);
   t.handle(msg);
   return [s, fx];
 }
@@ -131,9 +147,12 @@ class Transition {
   constructor(
     private s: CoreState,
     private fx: Effect[],
-    private config: CoreConfig,
     private ctx: Ctx,
   ) {}
+
+  private get config(): CoreConfig {
+    return this.s.config;
+  }
 
   handle(msg: Msg) {
     switch (msg.type) {
@@ -145,6 +164,8 @@ class Transition {
           profile: msg.profile,
           fromAgent: msg.fromAgent ?? false,
         });
+      case "configChanged":
+        return this.configChanged(msg.id, msg.config, msg.changedProfiles);
       case "close":
         return this.close(msg.id);
       case "started":
@@ -220,6 +241,84 @@ class Transition {
     s.switching = { ...req, from, gen };
   }
 
+  private configChanged(id: string, newConfig: CoreConfig, changedProfiles: string[]) {
+    const s = this.s;
+    if (s.closed) return this.reject(id, this.closedError());
+
+    const changed = new Set(changedProfiles);
+    const oldActive = s.active;
+    let profileFallback: { from: string; to: string } | undefined;
+
+    s.config = structuredClone(newConfig);
+
+    if (!(oldActive in newConfig.profiles)) {
+      s.active = newConfig.defaultProfile;
+      profileFallback = { from: oldActive, to: s.active };
+    }
+
+    const activeChanged = profileFallback !== undefined || changed.has(s.active);
+    let restarted = false;
+
+    // Handle an in-progress switch if its target profile was removed or changed.
+    if (s.switching) {
+      const sw = s.switching;
+      if (!(sw.profile in newConfig.profiles)) {
+        this.markStale(sw.gen);
+        s.switching = null;
+        this.reject(sw.id, `Profile "${sw.profile}" was removed in config reload`);
+      } else if (changed.has(sw.profile)) {
+        this.markStale(sw.gen);
+        const newGen = this.spawn(sw.profile);
+        s.switching = { ...sw, gen: newGen };
+        restarted = true;
+      }
+    }
+
+    // Handle an in-progress lazy start if the active profile changed.
+    const lazyGen = this.lazyStartGen();
+    if (lazyGen !== null && activeChanged) {
+      this.markStale(lazyGen);
+      restarted = true;
+      if (s.queuedCalls.length > 0) {
+        this.spawn(s.active);
+      }
+    }
+
+    // Handle a currently serving upstream if the active profile changed.
+    if (s.current !== null && activeChanged) {
+      this.fx.push({ type: "clearIdleTimer" });
+      const prev = s.current;
+      s.current = null;
+      this.retire(prev);
+      restarted = true;
+    }
+
+    if (activeChanged) {
+      this.clearFailure();
+    } else if (s.current !== null && !s.switching) {
+      // Idle timeout may have changed even if launch settings did not.
+      this.fx.push({ type: "clearIdleTimer" });
+      this.maybeScheduleIdle();
+    }
+
+    const result: ConfigChangeResult = {
+      restarted,
+      ...(profileFallback ? { profileFallback } : {}),
+    };
+    this.resolve(id, result);
+    this.drainSwitchQueue();
+  }
+
+  private markStale(gen: number) {
+    const up = this.s.upstreams[gen];
+    if (!up) return;
+    if (up.spawnDeferred) {
+      delete this.s.upstreams[gen];
+    } else {
+      up.stale = true;
+    }
+  }
+
   private close(id: string) {
     const s = this.s;
     s.closeReplies.push(id);
@@ -247,8 +346,8 @@ class Transition {
     const up = s.upstreams[gen];
     if (up?.status !== "starting") return;
 
-    // Closed while it was starting: this is the leak ADR 004 fixes.
-    if (s.closed) return this.terminate(gen);
+    // Closed or superseded by a config reload while starting: terminate immediately.
+    if (s.closed || up.stale) return this.terminate(gen);
 
     if (s.switching?.gen === gen) {
       const sw = s.switching;
@@ -277,6 +376,7 @@ class Transition {
     delete s.upstreams[gen];
 
     if (s.closed) return this.maybeFinishClose();
+    if (up.stale) return;
 
     if (s.switching?.gen === gen) {
       // The previous profile stays active.
@@ -334,7 +434,7 @@ class Transition {
   private terminated(gen: number) {
     delete this.s.upstreams[gen];
     for (const [g, up] of this.entries()) {
-      if (up.spawnDeferred && !this.terminatingCopyOf(up.profile)) {
+      if (up.spawnDeferred && !this.olderCopyOf(up.profile)) {
         delete up.spawnDeferred;
         if (this.s.closed)
           delete this.s.upstreams[g]; // never spawned, nothing to stop
@@ -350,10 +450,10 @@ class Transition {
     return Object.entries(this.s.upstreams).map(([g, up]) => [Number(g), up]);
   }
 
-  /** gen of a lazy start (not a switch target) in progress */
+  /** gen of a non-stale lazy start (not a switch target) in progress */
   private lazyStartGen(): number | null {
     for (const [gen, up] of this.entries()) {
-      if (up.status === "starting" && this.s.switching?.gen !== gen) return gen;
+      if (up.status === "starting" && !up.stale && this.s.switching?.gen !== gen) return gen;
     }
     return null;
   }
@@ -363,7 +463,7 @@ class Transition {
     // Two copies of one profile may fight over a resource (a Chrome profile
     // directory, a port, a lock file), so wait for an older copy to exit.
     // Different profiles overlap freely; that's how a switch works.
-    if (this.terminatingCopyOf(profile)) {
+    if (this.olderCopyOf(profile)) {
       this.s.upstreams[gen] = { profile, status: "starting", inFlight: [], spawnDeferred: true };
     } else {
       this.s.upstreams[gen] = { profile, status: "starting", inFlight: [] };
@@ -372,9 +472,9 @@ class Transition {
     return gen;
   }
 
-  private terminatingCopyOf(profile: string): boolean {
+  private olderCopyOf(profile: string): boolean {
     return Object.values(this.s.upstreams).some(
-      (u) => u.profile === profile && u.status === "terminating",
+      (u) => u.profile === profile && (u.status === "terminating" || u.status === "retiring"),
     );
   }
 
