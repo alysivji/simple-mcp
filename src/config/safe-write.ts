@@ -219,3 +219,98 @@ async function atomicWrite(path: string, content: string, newFileMode?: number):
     throw err;
   }
 }
+
+export interface BackupEntry {
+  originalPath: string;
+  backupPath: string;
+}
+
+export interface ApplyWithBackupResult {
+  backupDir: string | null;
+  backups: BackupEntry[];
+}
+
+function makeBackupFileName(originalPath: string, index: number): string {
+  const sanitized = originalPath
+    .replace(/^[/\\]+/, "")
+    .replace(/[^A-Za-z0-9._-]+/g, "_")
+    .slice(-120);
+  return `${String(index + 1).padStart(2, "0")}-${sanitized || "file"}`;
+}
+
+/**
+ * Apply planned changes in order with user-only (0700/0600) backups written before
+ * any modification, and automatic rollback of already-written files if a write fails.
+ */
+export async function applyPlannedChangesWithBackup(
+  changes: PlannedFileChange[],
+  options: {
+    backupDir: string;
+    /** Optional hook invoked before each write (used in tests to simulate mid-write failures). */
+    beforeWrite?: (change: PlannedFileChange) => Promise<void> | void;
+  },
+): Promise<ApplyWithBackupResult> {
+  const actionable = changes.filter(hasChanges);
+  if (actionable.length === 0) {
+    return { backupDir: null, backups: [] };
+  }
+
+  for (const change of actionable) {
+    const current = await readIfExists(change.path);
+    if (current !== change.before) {
+      throw new Error(
+        `Refusing to write ${change.path}: file changed after preview. Re-run the command to review the latest contents.`,
+      );
+    }
+  }
+
+  // Create user-only backup directory and write 0600 backups before any change
+  const backups: BackupEntry[] = [];
+  let createdBackupDir = false;
+  for (let i = 0; i < actionable.length; i++) {
+    const change = actionable[i];
+    if (!change || change.before === null) continue;
+    if (!createdBackupDir) {
+      await mkdir(options.backupDir, { recursive: true, mode: 0o700 });
+      await chmod(options.backupDir, 0o700);
+      createdBackupDir = true;
+    }
+    const backupPath = `${options.backupDir}/${makeBackupFileName(change.path, i)}`;
+    await writeFile(backupPath, change.before, { encoding: "utf8", mode: 0o600 });
+    await chmod(backupPath, 0o600);
+    backups.push({ originalPath: change.path, backupPath });
+  }
+
+  const applied: PlannedFileChange[] = [];
+  try {
+    for (const change of actionable) {
+      if (options.beforeWrite) {
+        await options.beforeWrite(change);
+      }
+      await atomicWrite(change.path, change.after, change.newFileMode);
+      applied.push(change);
+    }
+  } catch (err) {
+    for (let i = applied.length - 1; i >= 0; i--) {
+      const prev = applied[i];
+      if (!prev) continue;
+      try {
+        if (prev.before === null) {
+          await rm(prev.path, { force: true });
+        } else {
+          await atomicWrite(prev.path, prev.before, prev.newFileMode);
+        }
+      } catch {
+        // Best-effort rollback; backups remain intact.
+      }
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    const backupNote = createdBackupDir ? ` Backups are kept at ${options.backupDir}.` : "";
+    throw new Error(`Write failed (${msg}). Restored original files.${backupNote}`);
+  }
+
+  return {
+    backupDir: createdBackupDir ? options.backupDir : null,
+    backups,
+  };
+}

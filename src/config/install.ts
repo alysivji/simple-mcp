@@ -79,7 +79,7 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-function resolveHomeDir(options: { homeDir?: string; env?: NodeJS.ProcessEnv }): string {
+export function resolveHomeDir(options: { homeDir?: string; env?: NodeJS.ProcessEnv }): string {
   return (
     options.homeDir ??
     options.env?.SIMPLE_MCP_HOME ??
@@ -122,7 +122,7 @@ function isBinaryOnPath(binary: string, pathEnv: string | undefined): boolean {
   return false;
 }
 
-function isHarnessInstalled(
+export function isHarnessInstalled(
   harness: HarnessName,
   configPath: string,
   env: NodeJS.ProcessEnv,
@@ -371,8 +371,8 @@ function formatTomlStringArray(values: readonly string[]): string {
   return `[${values.map((v) => JSON.stringify(v)).join(", ")}]`;
 }
 
-function renderCodexBlock(envVars: string[]): string {
-  const serveEntry = buildServeEntry();
+export function renderCodexBlock(envVars: string[], pkgVersion: string = version): string {
+  const serveEntry = buildServeEntry(pkgVersion);
   const lines = [
     "[mcp_servers.simple-mcp]",
     `command = ${JSON.stringify(serveEntry.command)}`,
@@ -454,13 +454,14 @@ function updateTomlKeyInSection(
   return [...sectionLines.slice(0, insertAt), newLine, ...sectionLines.slice(insertAt)];
 }
 
-function editCodexTable(
+export function editCodexTable(
   before: string,
   configPath: string,
   options: {
     hasExistingSimpleMcp: boolean;
     updateCommandAndArgs: boolean;
     envVars: string[];
+    pkgVersion?: string;
   },
 ): { after: string; previewLines: string[] } {
   const lines = before.split("\n");
@@ -472,7 +473,7 @@ function editCodexTable(
         `Cannot safely edit existing simple-mcp entry in ${configPath} without modifying unrelated text (expected a [mcp_servers.simple-mcp] table). Update it manually.`,
       );
     }
-    const block = renderCodexBlock(options.envVars);
+    const block = renderCodexBlock(options.envVars, options.pkgVersion);
     const previewLines = block
       .trimEnd()
       .split("\n")
@@ -494,7 +495,7 @@ function editCodexTable(
   const previewLines: string[] = [];
 
   if (options.updateCommandAndArgs) {
-    const serveEntry = buildServeEntry();
+    const serveEntry = buildServeEntry(options.pkgVersion);
     const commandLine = `command = ${JSON.stringify(serveEntry.command)}`;
     const argsLine = `args = ${formatTomlStringArray(serveEntry.args)}`;
     section = updateTomlKeyInSection(section, "command", commandLine);

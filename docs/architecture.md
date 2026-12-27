@@ -45,7 +45,7 @@ flowchart LR
 
     U1["Upstream: chrome-devtools-mcp<br/>(active profile)"]
     U2["Upstream: other MCP server"]
-    CLI["simple-mcp CLI<br/>install / add / init / list / check / schema / sessions / status / switch / index"]
+    CLI["simple-mcp CLI<br/>setup / install / add / init / list / check / schema / sessions / status / switch / index"]
 
     M <-- "stdio JSON-RPC<br/>5 gateway tools" --> G
     G --> S1 & S2
@@ -79,10 +79,12 @@ flowchart LR
 | `src/runtime/serve.ts` | Wires everything together. Background indexing on first run. Signal handling. |
 | `src/runtime/sessions.ts` | Session records, `sessions` listing, pruning dead sessions and reaping their leftovers. |
 | `src/runtime/control.ts` | Local management channel: one JSON request per connection over a Unix socket. |
-| `src/config/safe-write.ts` | Diff preview formatting and safe atomic file writes that refuse to write if the file changed after preview. |
+| `src/config/safe-write.ts` | Diff preview formatting, safe atomic file writes (refusing to write if the file changed after preview), user-only (`0700`/`0600`) backups, and automatic rollback if a multi-file write fails. |
 | `src/config/add.ts` | Plans `simple-mcp add <name> -- <command...>` edits to the closest repo config or global config, preserving comments and `${VAR}` templates. |
 | `src/config/install.ts` | Plans `simple-mcp install <harness-name>` user-level entries for `claude-code`, `codex` (including `env_vars` names), and `agy` using a pinned `npx` GitHub release URL (`buildServeEntry`), with existing-server warnings and no secret leakage. |
-| `src/cli/confirm.ts` | Interactive confirmation helper (`--yes`, TTY prompt, non-TTY refusal) shared by `add` and `install`. |
+| `src/config/setup.ts` | Pure planning logic for `simple-mcp setup`: discovers installed agents and their user/local servers, converts and merges identical stdio servers, redacts secrets into `${VAR}`, plans surgical removals and pinned `simple-mcp` entries, and applies changes with backups and rollback. |
+| `src/cli/setup.ts` | Interactive prompts, single redacted preview, single confirmation, and non-interactive flags (`--yes`, `--agents`, `--folder-servers`) for `simple-mcp setup`. |
+| `src/cli/confirm.ts` | Interactive confirmation helper (`--yes`, TTY prompt, non-TTY refusal) shared by `setup`, `add`, and `install`. |
 | `src/cli/main.ts` | Citty commands. Each command lazy-loads its module, so `--help` stays fast. |
 
 ### Gateway tools

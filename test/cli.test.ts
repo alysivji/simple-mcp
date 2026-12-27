@@ -343,4 +343,75 @@ command = ${JSON.stringify(process.execPath)}
     expect(checkJson.useGlobalSource).toContain("repo/.simple-mcp/config.toml");
     expect(checkJson.errors).toEqual([]);
   });
+
+  it("setup refuses without --yes in non-interactive mode, imports with --yes, redacts secrets, and is idempotent", async () => {
+    const home = join(dir, "setup-home");
+    const repo = join(dir, "setup-repo");
+    await mkdir(home, { recursive: true });
+    await mkdir(repo, { recursive: true });
+    const fakeSecret = "sk-cli-test-secret-do-not-print-55555";
+
+    const claudePath = join(home, ".claude.json");
+    const originalClaude = JSON.stringify(
+      {
+        mcpServers: {
+          "chrome-devtools": {
+            type: "stdio",
+            command: "npx",
+            args: ["-y", "chrome-devtools-mcp@latest"],
+          },
+          "secret-srv": {
+            type: "stdio",
+            command: "my-mcp",
+            env: { API_TOKEN: fakeSecret },
+          },
+        },
+        projects: {
+          [repo]: {
+            mcpServers: {
+              firefox: {
+                type: "stdio",
+                command: "npx",
+                args: ["-y", "firefox-devtools-mcp"],
+              },
+            },
+          },
+        },
+      },
+      null,
+      2,
+    );
+    await writeFile(claudePath, originalClaude);
+
+    const env = { ...process.env, SIMPLE_MCP_HOME: home, HOME: home, PATH: "" };
+
+    // Without --yes in non-interactive mode, refuses and writes nothing
+    await expect(run(process.execPath, [bin, "setup"], { cwd: dir, env })).rejects.toThrow(
+      /Re-run with --yes/,
+    );
+    expect(await readFile(claudePath, "utf8")).toBe(originalClaude);
+
+    // With --yes, imports user servers, skips folder-specific servers, redacts secrets, shows backup path
+    const { stdout, stderr } = await run(process.execPath, [bin, "setup", "--yes"], {
+      cwd: dir,
+      env,
+    });
+    expect(stdout).toContain("Backups saved to:");
+    expect(stdout).toContain("API_TOKEN");
+    expect(stdout).not.toContain(fakeSecret);
+    expect(stderr).not.toContain(fakeSecret);
+
+    const globalCfg = await readFile(join(home, ".simple-mcp", "config.toml"), "utf8");
+    expect(globalCfg).toContain("chrome-devtools");
+    expect(globalCfg).toContain("${API_TOKEN}");
+    expect(globalCfg).not.toContain(fakeSecret);
+    expect(globalCfg).not.toContain("firefox");
+
+    // Running setup --yes a second time makes no further changes
+    const { stdout: secondOut } = await run(process.execPath, [bin, "setup", "--yes"], {
+      cwd: dir,
+      env,
+    });
+    expect(secondOut).toContain("No changes needed");
+  });
 });

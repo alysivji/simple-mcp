@@ -1,0 +1,546 @@
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  applySetupPlan,
+  convertDiscoveredServer,
+  discoverAgents,
+  folderServerKey,
+  planServerConversions,
+  planSetup,
+} from "../src/config/setup.js";
+
+describe("setup discovery", () => {
+  const tempDirs: string[] = [];
+
+  async function makeTempHome(): Promise<string> {
+    const dir = await mkdtemp(join(tmpdir(), "simple-mcp-setup-"));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  afterEach(async () => {
+    for (const dir of tempDirs.splice(0)) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("discovers all three agents, user-level servers, folder-specific servers, and missing folders", async () => {
+    const home = await makeTempHome();
+    const existingRepo = join(home, "repos", "web-app");
+    const missingRepo = join(home, "repos", "deleted-app");
+    await mkdir(existingRepo, { recursive: true });
+
+    // Claude Code: shared chrome-devtools, folder-specific firefox (exists) and tilt (missing)
+    await writeFile(
+      join(home, ".claude.json"),
+      JSON.stringify(
+        {
+          mcpServers: {
+            "chrome-devtools": {
+              type: "stdio",
+              command: "npx",
+              args: ["-y", "chrome-devtools-mcp@latest"],
+            },
+            "remote-docs": {
+              type: "http",
+              url: "https://example.com/mcp",
+            },
+          },
+          projects: {
+            [existingRepo]: {
+              mcpServers: {
+                firefox: {
+                  type: "stdio",
+                  command: "npx",
+                  args: ["-y", "firefox-devtools-mcp"],
+                },
+              },
+            },
+            [missingRepo]: {
+              mcpServers: {
+                tilt: {
+                  type: "stdio",
+                  command: "tilt",
+                  args: ["mcp", "start"],
+                },
+              },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    // Codex: shared chrome-devtools
+    await mkdir(join(home, ".codex"), { recursive: true });
+    await writeFile(
+      join(home, ".codex", "config.toml"),
+      [
+        "[mcp_servers.chrome-devtools]",
+        'command = "npx"',
+        'args = ["-y", "chrome-devtools-mcp@latest"]',
+        "",
+      ].join("\n"),
+    );
+
+    // Antigravity: empty mcpServers
+    await mkdir(join(home, ".gemini", "config"), { recursive: true });
+    await writeFile(
+      join(home, ".gemini", "config", "mcp_config.json"),
+      JSON.stringify({ mcpServers: {} }, null, 2),
+    );
+
+    const result = await discoverAgents({ homeDir: home, env: { PATH: "" } });
+    expect(result.agents.map((a) => [a.harness, a.installed])).toEqual([
+      ["claude-code", true],
+      ["codex", true],
+      ["agy", true],
+    ]);
+
+    const claude = result.agents.find((a) => a.harness === "claude-code")!;
+    expect(claude.servers).toHaveLength(4);
+    expect(claude.servers.find((s) => s.name === "chrome-devtools")).toMatchObject({
+      scope: "user",
+      transport: "stdio",
+      command: "npx",
+      args: ["-y", "chrome-devtools-mcp@latest"],
+    });
+    expect(claude.servers.find((s) => s.name === "remote-docs")).toMatchObject({
+      scope: "user",
+      transport: "remote",
+    });
+    expect(claude.servers.find((s) => s.name === "firefox")).toMatchObject({
+      scope: "local",
+      directory: existingRepo,
+      folderExists: true,
+      transport: "stdio",
+    });
+    expect(claude.servers.find((s) => s.name === "tilt")).toMatchObject({
+      scope: "local",
+      directory: missingRepo,
+      folderExists: false,
+      transport: "stdio",
+    });
+
+    const codex = result.agents.find((a) => a.harness === "codex")!;
+    expect(codex.servers).toHaveLength(1);
+    expect(codex.servers[0]).toMatchObject({
+      name: "chrome-devtools",
+      scope: "user",
+      transport: "stdio",
+      command: "npx",
+      args: ["-y", "chrome-devtools-mcp@latest"],
+    });
+
+    const agy = result.agents.find((a) => a.harness === "agy")!;
+    expect(agy.servers).toEqual([]);
+  });
+});
+
+describe("setup conversion and secret redaction", () => {
+  const tempDirs: string[] = [];
+
+  async function makeTempHome(): Promise<string> {
+    const dir = await mkdtemp(join(tmpdir(), "simple-mcp-convert-"));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  afterEach(async () => {
+    for (const dir of tempDirs.splice(0)) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("merges identical servers, reports conflicts/remote/unsupported, and redacts secrets in args and env", async () => {
+    const home = await makeTempHome();
+    const fakeEnvSecret = "super-secret-env-token-99999";
+    const fakeArgSecret = "sk-fake-secret-arg-value-123456";
+    const fakeUrlSecret = "https://alice:hunter2secret@db.example.com/mcp";
+
+    await writeFile(
+      join(home, ".claude.json"),
+      JSON.stringify(
+        {
+          mcpServers: {
+            "chrome-devtools": {
+              type: "stdio",
+              command: "npx",
+              args: ["-y", "chrome-devtools-mcp@latest"],
+            },
+            conflict: {
+              type: "stdio",
+              command: "node",
+              args: ["server-a.js"],
+            },
+            "secret-srv": {
+              type: "stdio",
+              command: "my-mcp",
+              args: ["--token", fakeArgSecret, fakeUrlSecret],
+              env: {
+                PORT: "9222",
+                DEBUG: "true",
+                API_KEY: fakeEnvSecret,
+              },
+            },
+            "remote-srv": {
+              type: "http",
+              url: "https://example.com/mcp",
+            },
+            "cwd-srv": {
+              type: "stdio",
+              command: "my-tool",
+              cwd: "/tmp",
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    await mkdir(join(home, ".codex"), { recursive: true });
+    await writeFile(
+      join(home, ".codex", "config.toml"),
+      [
+        "[mcp_servers.chrome-devtools]",
+        'command = "npx"',
+        'args = ["-y", "chrome-devtools-mcp@latest"]',
+        "",
+        "[mcp_servers.conflict]",
+        'command = "node"',
+        'args = ["server-b.js"]',
+        "",
+      ].join("\n"),
+    );
+
+    const discovered = await discoverAgents({ homeDir: home, env: { PATH: "" } });
+    const allServers = discovered.agents.flatMap((a) => a.servers);
+    const result = await planServerConversions({ homeDir: home, servers: allServers });
+
+    // chrome-devtools merged into one import with two sources
+    const chrome = result.imports.find((i) => i.name === "chrome-devtools");
+    expect(chrome).toBeDefined();
+    expect(chrome?.sources).toHaveLength(2);
+
+    // secret-srv imported with secrets replaced by ${VAR} and harmless values kept
+    const secretSrv = result.imports.find((i) => i.name === "secret-srv");
+    expect(secretSrv).toBeDefined();
+    expect(secretSrv?.converted.env.PORT).toBe("9222");
+    expect(secretSrv?.converted.env.DEBUG).toBe("true");
+    expect(secretSrv?.converted.env.API_KEY).toBe("${API_KEY}");
+    expect(secretSrv?.converted.args[1]).toBe("${SECRET_SRV_TOKEN}");
+    expect(secretSrv?.converted.args[2]).toBe("${SECRET_SRV_SECRET}");
+    expect(result.createdEnvVars).toEqual(["API_KEY", "SECRET_SRV_SECRET", "SECRET_SRV_TOKEN"]);
+
+    // Verify fake secrets NEVER appear in generated TOML
+    const configText = result.configChanges.map((c) => c.after).join("\n");
+    expect(configText).not.toContain(fakeEnvSecret);
+    expect(configText).not.toContain(fakeArgSecret);
+    expect(configText).not.toContain(fakeUrlSecret);
+
+    // Conflicts, remote, and unsupported are reported in unimported
+    expect(result.unimported.filter((u) => u.name === "conflict")).toHaveLength(2);
+    expect(result.unimported.find((u) => u.name === "remote-srv")?.reason).toMatch(/remote/i);
+    expect(result.unimported.find((u) => u.name === "cwd-srv")?.reason).toMatch(/cwd/i);
+  });
+
+  it("places folder-specific servers into global, repo, or skip, and refuses repo for missing folders", async () => {
+    const home = await makeTempHome();
+    const existingRepo = join(home, "repos", "app");
+    const missingRepo = join(home, "repos", "gone");
+    await mkdir(existingRepo, { recursive: true });
+
+    await writeFile(
+      join(home, ".claude.json"),
+      JSON.stringify(
+        {
+          projects: {
+            [existingRepo]: {
+              mcpServers: {
+                firefox: { type: "stdio", command: "npx", args: ["-y", "firefox-mcp"] },
+              },
+            },
+            [missingRepo]: {
+              mcpServers: {
+                tilt: { type: "stdio", command: "tilt", args: ["mcp", "start"] },
+              },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    const discovered = await discoverAgents({ homeDir: home, env: { PATH: "" } });
+    const allServers = discovered.agents.flatMap((a) => a.servers);
+
+    // Default (no placements): both skipped
+    const skipped = await planServerConversions({ homeDir: home, servers: allServers });
+    expect(skipped.imports).toHaveLength(0);
+    expect(skipped.unimported).toHaveLength(2);
+
+    // Place firefox -> repo, tilt -> global
+    const placed = await planServerConversions({
+      homeDir: home,
+      servers: allServers,
+      folderPlacements: {
+        [folderServerKey(existingRepo, "firefox")]: "repo",
+        [folderServerKey(missingRepo, "tilt")]: "global",
+      },
+    });
+    expect(placed.imports).toHaveLength(2);
+    expect(placed.imports.find((i) => i.name === "firefox")?.targetPath).toBe(
+      join(existingRepo, ".simple-mcp", "config.toml"),
+    );
+    expect(placed.imports.find((i) => i.name === "tilt")?.targetPath).toBe(
+      join(home, ".simple-mcp", "config.toml"),
+    );
+
+    // Attempting repo for missing folder leaves it unimported
+    const badRepo = await planServerConversions({
+      homeDir: home,
+      servers: allServers,
+      folderPlacements: {
+        [folderServerKey(missingRepo, "tilt")]: "repo",
+      },
+    });
+    expect(badRepo.imports).toHaveLength(0);
+    expect(badRepo.unimported.find((u) => u.name === "tilt")?.reason).toMatch(/no longer exists/i);
+  });
+
+  it("preserves existing ${VAR} references without flagging them as newly created", () => {
+    const converted = convertDiscoveredServer({
+      name: "demo",
+      harness: "claude-code",
+      scope: "user",
+      configPath: "/tmp/.claude.json",
+      transport: "stdio",
+      command: "demo",
+      args: ["--token", "${EXISTING_TOKEN}"],
+      env: { API_KEY: "${EXISTING_KEY}" },
+      envVars: [],
+    });
+    expect(converted.createdEnvVars).toEqual([]);
+    expect(converted.referencedEnvVars).toEqual(["EXISTING_KEY", "EXISTING_TOKEN"]);
+  });
+});
+
+describe("setup agent edits and idempotency", () => {
+  const tempDirs: string[] = [];
+
+  async function makeTempHome(): Promise<string> {
+    const dir = await mkdtemp(join(tmpdir(), "simple-mcp-plan-"));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  afterEach(async () => {
+    for (const dir of tempDirs.splice(0)) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("removes imported servers, adds pinned simple-mcp, preserves unrelated text, and keeps secrets out of previews", async () => {
+    const home = await makeTempHome();
+    const repoDir = join(home, "repos", "app");
+    await mkdir(repoDir, { recursive: true });
+    const fakeSecret = "sk-do-not-leak-in-preview-987654";
+
+    await writeFile(
+      join(home, ".claude.json"),
+      JSON.stringify(
+        {
+          theme: "dark",
+          mcpServers: {
+            "chrome-devtools": {
+              type: "stdio",
+              command: "npx",
+              args: ["-y", "chrome-devtools-mcp@latest"],
+            },
+            "secret-srv": {
+              type: "stdio",
+              command: "my-mcp",
+              env: { MY_TOKEN: fakeSecret },
+            },
+            "remote-srv": {
+              type: "http",
+              url: "https://example.com/mcp",
+            },
+          },
+          projects: {
+            [repoDir]: {
+              allowedTools: ["Read"],
+              mcpServers: {
+                firefox: {
+                  type: "stdio",
+                  command: "npx",
+                  args: ["-y", "firefox-devtools-mcp"],
+                },
+              },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    await mkdir(join(home, ".codex"), { recursive: true });
+    await writeFile(
+      join(home, ".codex", "config.toml"),
+      [
+        "# User Codex settings",
+        'model = "o3"',
+        "",
+        "[mcp_servers.chrome-devtools]",
+        'command = "npx"',
+        'args = ["-y", "chrome-devtools-mcp@latest"]',
+        "",
+      ].join("\n"),
+    );
+
+    const plan = await planSetup({
+      homeDir: home,
+      env: { PATH: "" },
+      folderPlacements: { [folderServerKey(repoDir, "firefox")]: "repo" },
+      pkgVersion: "0.1.0",
+    });
+
+    // Previews must never contain the fake secret
+    const allPreviews = [...plan.configChanges, ...plan.agentChanges]
+      .map((c) => c.preview ?? c.after)
+      .join("\n");
+    expect(allPreviews).not.toContain(fakeSecret);
+
+    // Claude Code: imported servers removed, remote-srv kept, unrelated keys kept, simple-mcp added
+    const claudeChange = plan.agentChanges.find((c) => c.path === join(home, ".claude.json"));
+    expect(claudeChange).toBeDefined();
+    const claudeAfter = JSON.parse(claudeChange?.after ?? "{}") as Record<string, unknown>;
+    expect(claudeAfter.theme).toBe("dark");
+    const claudeMcp = claudeAfter.mcpServers as Record<string, unknown>;
+    expect(claudeMcp["chrome-devtools"]).toBeUndefined();
+    expect(claudeMcp["secret-srv"]).toBeUndefined();
+    expect(claudeMcp["remote-srv"]).toBeDefined();
+    expect(claudeMcp["simple-mcp"]).toMatchObject({
+      type: "stdio",
+      command: "npx",
+      args: [
+        "-y",
+        "https://github.com/alysivji/simple-mcp/releases/download/v0.1.0/simple-mcp.tgz",
+        "serve",
+      ],
+    });
+    const proj = (claudeAfter.projects as Record<string, Record<string, unknown>>)[repoDir];
+    expect(proj?.allowedTools).toEqual(["Read"]);
+    expect(proj?.mcpServers).toEqual({});
+
+    // Codex: comment & model preserved, chrome-devtools removed, simple-mcp added with MY_TOKEN in env_vars
+    const codexChange = plan.agentChanges.find(
+      (c) => c.path === join(home, ".codex", "config.toml"),
+    );
+    expect(codexChange).toBeDefined();
+    expect(codexChange?.after).toContain("# User Codex settings");
+    expect(codexChange?.after).toContain('model = "o3"');
+    expect(codexChange?.after).not.toContain("chrome-devtools");
+    expect(codexChange?.after).toContain('env_vars = ["MY_TOKEN"]');
+
+    // Apply changes manually to test idempotency and version bump
+    for (const c of [...plan.configChanges, ...plan.agentChanges]) {
+      await mkdir(join(c.path, ".."), { recursive: true });
+      await writeFile(c.path, c.after);
+    }
+
+    // Running planSetup again at same version makes no changes
+    const secondPlan = await planSetup({
+      homeDir: home,
+      env: { PATH: "" },
+      pkgVersion: "0.1.0",
+    });
+    expect(secondPlan.configChanges).toHaveLength(0);
+    expect(secondPlan.agentChanges).toHaveLength(0);
+
+    // Running planSetup at a newer version updates only the pinned version
+    const upgradePlan = await planSetup({
+      homeDir: home,
+      env: { PATH: "" },
+      pkgVersion: "0.2.0",
+    });
+    expect(upgradePlan.configChanges).toHaveLength(0);
+    expect(upgradePlan.agentChanges).toHaveLength(2);
+    for (const change of upgradePlan.agentChanges) {
+      expect(change.after).toContain("v0.2.0/simple-mcp.tgz");
+    }
+  });
+});
+
+describe("setup backups, write order, and rollback", () => {
+  const tempDirs: string[] = [];
+
+  async function makeTempHome(): Promise<string> {
+    const dir = await mkdtemp(join(tmpdir(), "simple-mcp-apply-"));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  afterEach(async () => {
+    for (const dir of tempDirs.splice(0)) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("writes user-only backups, writes simple-mcp configs before agent configs, and rolls back on failure", async () => {
+    const home = await makeTempHome();
+    const claudePath = join(home, ".claude.json");
+    const originalClaude = JSON.stringify(
+      {
+        mcpServers: {
+          "chrome-devtools": {
+            type: "stdio",
+            command: "npx",
+            args: ["-y", "chrome-devtools-mcp@latest"],
+          },
+        },
+      },
+      null,
+      2,
+    );
+    await writeFile(claudePath, originalClaude);
+
+    const plan = await planSetup({ homeDir: home, env: { PATH: "" }, pkgVersion: "0.1.0" });
+    const writeOrder: string[] = [];
+
+    // Simulate failure when writing the agent config (second write)
+    await expect(
+      applySetupPlan(plan, {
+        beforeWrite: (change) => {
+          writeOrder.push(change.path);
+          if (change.path === claudePath) {
+            throw new Error("simulated disk full");
+          }
+        },
+      }),
+    ).rejects.toThrow(/Restored original files/);
+
+    // simple-mcp config was attempted before agent config
+    expect(writeOrder).toEqual([join(home, ".simple-mcp", "config.toml"), claudePath]);
+
+    // Rollback removed the newly created simple-mcp config and kept original claude config
+    await expect(readFile(join(home, ".simple-mcp", "config.toml"), "utf8")).rejects.toThrow();
+    expect(await readFile(claudePath, "utf8")).toBe(originalClaude);
+
+    // Now apply cleanly and verify backup permissions (0700 dir, 0600 file)
+    const result = await applySetupPlan(plan);
+    expect(result.backupDir).toBeTruthy();
+    expect(result.backups).toHaveLength(1);
+    const dirStat = await stat(result.backupDir ?? "");
+    expect(dirStat.mode & 0o777).toBe(0o700);
+    const fileStat = await stat(result.backups[0]?.backupPath ?? "");
+    expect(fileStat.mode & 0o777).toBe(0o600);
+    expect(await readFile(result.backups[0]?.backupPath ?? "", "utf8")).toBe(originalClaude);
+  });
+});
