@@ -9,6 +9,8 @@ export interface PlannedFileChange {
   after: string;
   /** Optional short label describing this file change. */
   description?: string;
+  /** Number of unchanged context lines to show in diff previews (default 2). */
+  contextLines?: number;
 }
 
 export function hasChanges(change: PlannedFileChange): boolean {
@@ -53,7 +55,7 @@ export function formatChangePreview(change: PlannedFileChange): string {
     suffix++;
   }
 
-  const context = 2;
+  const context = change.contextLines ?? 2;
   const ctxBeforeStart = Math.max(0, prefix - context);
   const ctxAfterEnd = Math.min(afterLines.length, afterLines.length - suffix + context);
 

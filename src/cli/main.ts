@@ -68,6 +68,74 @@ export const main = defineCommand({
         }
       },
     }),
+    install: defineCommand({
+      meta: {
+        description:
+          "Install simple-mcp as a user-level MCP server in one harness (claude-code, codex, or agy)",
+      },
+      args: {
+        harness: {
+          type: "positional",
+          required: false,
+          description: "Harness name: claude-code, codex, or agy",
+        },
+        ...configArg,
+        yes: {
+          type: "boolean",
+          alias: "y",
+          description: "Apply changes without prompting",
+          default: false,
+        },
+      },
+      async run({ args }) {
+        const { formatInstallWarnings, planInstall } = await import("../config/install.js");
+        const { applyPlannedChanges, formatChangePreview } = await import(
+          "../config/safe-write.js"
+        );
+        const { confirmAction } = await import("./confirm.js");
+
+        try {
+          const plan = await planInstall({
+            harness: args.harness,
+            ...(args.config ? { config: args.config } : {}),
+          });
+
+          const warningsText = formatInstallWarnings(plan);
+          if (warningsText) {
+            console.log(warningsText);
+            console.log("");
+          }
+
+          if (plan.changes.length === 0) {
+            console.log(
+              `Already configured for ${plan.harness} (${plan.harnessConfigPath}). No changes needed.`,
+            );
+            return;
+          }
+
+          for (const change of plan.changes) {
+            console.log(formatChangePreview(change));
+            console.log("");
+          }
+
+          const decision = await confirmAction({
+            yes: args.yes,
+            prompt: `Apply these changes for ${plan.harness}? [y/N] `,
+          });
+          if (!decision.confirmed) {
+            console.error(decision.message);
+            process.exitCode = 1;
+            return;
+          }
+
+          await applyPlannedChanges(plan.changes);
+          console.log(`Installed simple-mcp for ${plan.harness} (${plan.harnessConfigPath}).`);
+        } catch (err) {
+          console.error(err instanceof Error ? err.message : String(err));
+          process.exitCode = 1;
+        }
+      },
+    }),
     add: defineCommand({
       meta: {
         description:
