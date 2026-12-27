@@ -517,14 +517,25 @@ function allocateVarName(base: string, used: Set<string>): string {
   return name;
 }
 
+export interface ConvertOptions {
+  /** Env keys that must be prefixed with the server name to avoid clashing with another server or existing config. */
+  disambiguateEnvKeys?: ReadonlySet<string>;
+  /** Variable names already in use in the target config or other servers. */
+  reservedVarNames?: Set<string>;
+}
+
 /**
  * Convert a discovered stdio server into simple-mcp profile fields,
  * replacing possibly secret values in args and env with `${VAR}`.
  */
-export function convertDiscoveredServer(server: DiscoveredServer): ConvertedServer {
+export function convertDiscoveredServer(
+  server: DiscoveredServer,
+  options: ConvertOptions = {},
+): ConvertedServer {
   const created = new Set<string>();
   const referenced = new Set<string>();
-  const usedArgVars = new Set<string>();
+  const usedVars = options.reservedVarNames ?? new Set<string>();
+  const disambiguateEnvKeys = options.disambiguateEnvKeys ?? new Set<string>();
   const serverPrefix = toEnvVarName(server.name);
 
   // Convert args
@@ -547,7 +558,7 @@ export function convertDiscoveredServer(server: DiscoveredServer): ConvertedServ
       const val = arg.slice(eqIdx + 1);
       if (SECRET_FLAG_RE.test(flag) || looksLikeSecretArgValue(val)) {
         const flagPart = toEnvVarName(flag.replace(/^-+/, ""));
-        const varName = allocateVarName(`${serverPrefix}_${flagPart}`, usedArgVars);
+        const varName = allocateVarName(`${serverPrefix}_${flagPart}`, usedVars);
         created.add(varName);
         referenced.add(varName);
         convertedArgs.push(`${flag}=\${${varName}}`);
@@ -566,7 +577,7 @@ export function convertDiscoveredServer(server: DiscoveredServer): ConvertedServ
         continue;
       }
       const flagPart = toEnvVarName(arg.replace(/^-+/, ""));
-      const varName = allocateVarName(`${serverPrefix}_${flagPart}`, usedArgVars);
+      const varName = allocateVarName(`${serverPrefix}_${flagPart}`, usedVars);
       created.add(varName);
       referenced.add(varName);
       convertedArgs.push(arg, `\${${varName}}`);
@@ -576,7 +587,7 @@ export function convertDiscoveredServer(server: DiscoveredServer): ConvertedServ
 
     // Handle standalone secret-looking arg
     if (looksLikeSecretArgValue(arg)) {
-      const varName = allocateVarName(`${serverPrefix}_SECRET`, usedArgVars);
+      const varName = allocateVarName(`${serverPrefix}_SECRET`, usedVars);
       created.add(varName);
       referenced.add(varName);
       convertedArgs.push(`\${${varName}}`);
@@ -599,7 +610,12 @@ export function convertDiscoveredServer(server: DiscoveredServer): ConvertedServ
       convertedEnv[k] = v;
       continue;
     }
-    const varName = toEnvVarName(k);
+    const baseName = toEnvVarName(k);
+    const preferred =
+      disambiguateEnvKeys.has(baseName) || usedVars.has(baseName)
+        ? `${serverPrefix}_${baseName}`
+        : baseName;
+    const varName = allocateVarName(preferred, usedVars);
     created.add(varName);
     referenced.add(varName);
     convertedEnv[k] = `\${${varName}}`;
@@ -621,6 +637,29 @@ export function convertDiscoveredServer(server: DiscoveredServer): ConvertedServ
     createdEnvVars: [...created].sort(),
     referencedEnvVars: [...referenced].sort(),
   };
+}
+
+function sameRawDiscoveredServer(a: DiscoveredServer, b: DiscoveredServer): boolean {
+  if (a.command !== b.command) return false;
+  if (a.args.length !== b.args.length) return false;
+  for (let i = 0; i < a.args.length; i++) {
+    if (a.args[i] !== b.args[i]) return false;
+  }
+  const aKeys = Object.keys(a.env).sort();
+  const bKeys = Object.keys(b.env).sort();
+  if (aKeys.length !== bKeys.length) return false;
+  for (let i = 0; i < aKeys.length; i++) {
+    const k = aKeys[i];
+    if (k !== bKeys[i]) return false;
+    if (k && a.env[k] !== b.env[k]) return false;
+  }
+  const aVars = [...a.envVars].sort();
+  const bVars = [...b.envVars].sort();
+  if (aVars.length !== bVars.length) return false;
+  for (let i = 0; i < aVars.length; i++) {
+    if (aVars[i] !== bVars[i]) return false;
+  }
+  return true;
 }
 
 function sameConvertedServer(a: ConvertedServer, b: ConvertedServer): boolean {
@@ -727,7 +766,7 @@ export async function planServerConversions(options: {
       targetPath: string;
       scope: "global" | "repo";
       directory?: string;
-      items: Array<{ source: DiscoveredServer; converted: ConvertedServer }>;
+      sources: DiscoveredServer[];
     }
   >();
 
@@ -777,89 +816,157 @@ export async function planServerConversions(options: {
       }
     }
 
-    const converted = convertDiscoveredServer(server);
     const groupKey = `${targetPath}\0${server.name}`;
     const existing = grouped.get(groupKey);
     if (existing) {
-      existing.items.push({ source: server, converted });
+      existing.sources.push(server);
     } else {
       grouped.set(groupKey, {
         name: server.name,
         targetPath,
         scope,
         ...(targetDir ? { directory: targetDir } : {}),
-        items: [{ source: server, converted }],
+        sources: [server],
       });
     }
   }
 
-  // Read existing target config files once
+  // Read existing target config files once and collect already-used ${VAR} names
   const existingContents = new Map<string, string | null>();
+  const reservedVarsByTarget = new Map<string, Set<string>>();
   for (const group of grouped.values()) {
     if (!existingContents.has(group.targetPath)) {
-      existingContents.set(group.targetPath, await readOptionalFile(group.targetPath));
+      const content = await readOptionalFile(group.targetPath);
+      existingContents.set(group.targetPath, content);
+      const used = new Set<string>();
+      if (content) {
+        const nonComment = content
+          .split("\n")
+          .filter((line) => !line.trimStart().startsWith("#"))
+          .join("\n");
+        for (const v of extractTemplateVarNames(nonComment)) used.add(v);
+      }
+      reservedVarsByTarget.set(group.targetPath, used);
     }
+  }
+
+  // Filter out conflicting groups BEFORE redaction by comparing original values
+  const nonConflictingGroups: Array<{
+    name: string;
+    targetPath: string;
+    scope: "global" | "repo";
+    directory?: string;
+    sources: DiscoveredServer[];
+  }> = [];
+
+  for (const group of grouped.values()) {
+    const first = group.sources[0];
+    if (!first) continue;
+
+    const allMatch = group.sources.every((src) => sameRawDiscoveredServer(first, src));
+    if (!allMatch) {
+      const agents = [...new Set(group.sources.map((s) => s.harness))].join(", ");
+      for (const src of group.sources) {
+        unimported.push({
+          name: src.name,
+          harness: src.harness,
+          scope: src.scope,
+          ...(src.directory ? { directory: src.directory } : {}),
+          reason: `conflicting definitions across agents (${agents})`,
+        });
+      }
+      continue;
+    }
+    nonConflictingGroups.push(group);
+  }
+
+  // Detect env keys used with different secret values across different servers in the same target file
+  const disambiguateByTarget = new Map<string, Set<string>>();
+  const envValueByTargetAndKey = new Map<string, Map<string, Set<string>>>();
+  for (const group of nonConflictingGroups) {
+    const first = group.sources[0];
+    if (!first) continue;
+    let keyMap = envValueByTargetAndKey.get(group.targetPath);
+    if (!keyMap) {
+      keyMap = new Map();
+      envValueByTargetAndKey.set(group.targetPath, keyMap);
+    }
+    for (const [k, v] of Object.entries(first.env)) {
+      if (extractTemplateVarNames(v).length > 0 || isHarmlessEnvValue(k, v)) continue;
+      const varKey = toEnvVarName(k);
+      let vals = keyMap.get(varKey);
+      if (!vals) {
+        vals = new Set();
+        keyMap.set(varKey, vals);
+      }
+      vals.add(v);
+    }
+  }
+  for (const [targetPath, keyMap] of envValueByTargetAndKey) {
+    const disambig = new Set<string>();
+    for (const [varKey, vals] of keyMap) {
+      if (vals.size > 1) disambig.add(varKey);
+    }
+    disambiguateByTarget.set(targetPath, disambig);
   }
 
   const imports: PlannedServerImport[] = [];
   const createdEnvVars = new Set<string>();
   const referencedEnvVars = new Set<string>();
 
-  for (const group of grouped.values()) {
-    const first = group.items[0];
+  for (const group of nonConflictingGroups) {
+    const first = group.sources[0];
     if (!first) continue;
 
-    // Check for conflicts across agents
-    const allMatch = group.items.every((item) =>
-      sameConvertedServer(first.converted, item.converted),
-    );
-    if (!allMatch) {
-      const agents = [...new Set(group.items.map((i) => i.source.harness))].join(", ");
-      for (const item of group.items) {
-        unimported.push({
-          name: item.source.name,
-          harness: item.source.harness,
-          scope: item.source.scope,
-          ...(item.source.directory ? { directory: item.source.directory } : {}),
-          reason: `conflicting definitions across agents (${agents})`,
-        });
-      }
-      continue;
-    }
-
-    // Check against existing simple-mcp config
     const before = existingContents.get(group.targetPath) ?? null;
+    const reservedVars = reservedVarsByTarget.get(group.targetPath) ?? new Set<string>();
+    const disambiguateEnvKeys = disambiguateByTarget.get(group.targetPath) ?? new Set<string>();
+
+    // Check against existing simple-mcp config first (using a fresh copy of reservedVars if checking match)
     let alreadyInConfig = false;
+    let converted: ConvertedServer;
     if (before !== null && before.trim() !== "") {
       const existing = readExistingProfile(before, group.name);
       if (existing.exists) {
-        if (existing.converted && sameConvertedServer(existing.converted, first.converted)) {
+        const probe = convertDiscoveredServer(first, { disambiguateEnvKeys });
+        if (existing.converted && sameConvertedServer(existing.converted, probe)) {
           alreadyInConfig = true;
+          converted = probe;
         } else {
-          for (const item of group.items) {
+          for (const src of group.sources) {
             unimported.push({
-              name: item.source.name,
-              harness: item.source.harness,
-              scope: item.source.scope,
-              ...(item.source.directory ? { directory: item.source.directory } : {}),
+              name: src.name,
+              harness: src.harness,
+              scope: src.scope,
+              ...(src.directory ? { directory: src.directory } : {}),
               reason: `already exists in ${group.targetPath} with different settings`,
             });
           }
           continue;
         }
+      } else {
+        converted = convertDiscoveredServer(first, {
+          disambiguateEnvKeys,
+          reservedVarNames: reservedVars,
+        });
       }
+    } else {
+      converted = convertDiscoveredServer(first, {
+        disambiguateEnvKeys,
+        reservedVarNames: reservedVars,
+      });
     }
 
-    for (const v of first.converted.createdEnvVars) createdEnvVars.add(v);
-    for (const v of first.converted.referencedEnvVars) referencedEnvVars.add(v);
+    for (const v of converted.createdEnvVars) createdEnvVars.add(v);
+    for (const v of converted.referencedEnvVars) referencedEnvVars.add(v);
 
     imports.push({
       name: group.name,
       targetPath: group.targetPath,
       scope: group.scope,
       ...(group.directory ? { directory: group.directory } : {}),
-      converted: first.converted,
-      sources: group.items.map((i) => i.source),
+      converted,
+      sources: group.sources,
       alreadyInConfig,
     });
   }

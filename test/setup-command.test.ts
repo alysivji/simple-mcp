@@ -544,3 +544,104 @@ describe("setup backups, write order, and rollback", () => {
     expect(await readFile(result.backups[0]?.backupPath ?? "", "utf8")).toBe(originalClaude);
   });
 });
+
+describe("setup regression fixes", () => {
+  const tempDirs: string[] = [];
+
+  async function makeTempHome(): Promise<string> {
+    const dir = await mkdtemp(join(tmpdir(), "simple-mcp-reg-"));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  afterEach(async () => {
+    for (const dir of tempDirs.splice(0)) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("1. reports conflict when same server has different secrets across agents, and disambiguates shared env names across servers and existing config", async () => {
+    const home = await makeTempHome();
+    const secretOne = "FAKE_SECRET_ONE_111";
+    const secretThree = "FAKE_SECRET_THREE_333";
+    const secretAlpha = "FAKE_ALPHA_KEY_AAA";
+    const secretBeta = "FAKE_BETA_KEY_BBB";
+    const secretGamma = "FAKE_GAMMA_KEY_CCC";
+
+    // Pre-existing global config already uses ${SHARED_TOKEN}
+    await mkdir(join(home, ".simple-mcp"), { recursive: true });
+    await writeFile(
+      join(home, ".simple-mcp", "config.toml"),
+      [
+        "version = 1",
+        "",
+        "[servers.existing]",
+        'default = "default"',
+        "",
+        "[servers.existing.profiles.default]",
+        'command = "existing-bin"',
+        "",
+        "[servers.existing.profiles.default.env]",
+        'SHARED_TOKEN = "${SHARED_TOKEN}"',
+        "",
+      ].join("\n"),
+    );
+
+    await writeFile(
+      join(home, ".claude.json"),
+      JSON.stringify(
+        {
+          mcpServers: {
+            svc: { type: "stdio", command: "svc-bin", env: { API_KEY: secretOne } },
+            alpha: { type: "stdio", command: "alpha-bin", env: { API_KEY: secretAlpha } },
+            beta: { type: "stdio", command: "beta-bin", env: { API_KEY: secretBeta } },
+            gamma: { type: "stdio", command: "gamma-bin", env: { SHARED_TOKEN: secretGamma } },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    await mkdir(join(home, ".codex"), { recursive: true });
+    await writeFile(
+      join(home, ".codex", "config.toml"),
+      [
+        "[mcp_servers.svc]",
+        'command = "svc-bin"',
+        "",
+        "[mcp_servers.svc.env]",
+        `API_KEY = "${secretThree}"`,
+        "",
+      ].join("\n"),
+    );
+
+    const plan = await planSetup({ homeDir: home, env: { PATH: "" }, pkgVersion: "0.1.0" });
+
+    // svc has different secret values across Claude Code and Codex -> conflict, both left untouched
+    expect(plan.imports.find((i) => i.name === "svc")).toBeUndefined();
+    const svcConflicts = plan.unimported.filter((u) => u.name === "svc");
+    expect(svcConflicts).toHaveLength(2);
+    expect(svcConflicts[0]?.reason).toMatch(/conflicting/i);
+
+    // alpha and beta each get distinct variables for API_KEY
+    const alpha = plan.imports.find((i) => i.name === "alpha");
+    const beta = plan.imports.find((i) => i.name === "beta");
+    expect(alpha?.converted.env.API_KEY).toBe("${ALPHA_API_KEY}");
+    expect(beta?.converted.env.API_KEY).toBe("${BETA_API_KEY}");
+
+    // gamma avoids clashing with existing ${SHARED_TOKEN} in global config
+    const gamma = plan.imports.find((i) => i.name === "gamma");
+    expect(gamma?.converted.env.SHARED_TOKEN).toBe("${GAMMA_SHARED_TOKEN}");
+
+    // No fake secret appears in any generated config, preview, or unimported reason
+    const allText = [
+      ...plan.configChanges.map((c) => c.after),
+      ...plan.agentChanges.map((c) => c.preview ?? ""),
+      ...plan.unimported.map((u) => u.reason),
+    ].join("\n");
+    for (const s of [secretOne, secretThree, secretAlpha, secretBeta, secretGamma]) {
+      expect(allText).not.toContain(s);
+    }
+  });
+});
