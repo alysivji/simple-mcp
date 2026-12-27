@@ -4,17 +4,17 @@
 
 Configure your project's MCP servers and named profiles once in `.simple-mcp/config.toml`, add one `simple-mcp` entry per agent, and let `simple-mcp` handle tool search, lazy startup, live config reloads, clear setup errors, and runtime profile switching — without restarting your agent.
 
-**Status:** MVP in progress (validating in Claude Code, Codex, and Antigravity `agy`). See [docs/roadmap.md](docs/roadmap.md) and [docs/architecture.md](docs/architecture.md).
+**Status:** MVP validated in Claude Code, Codex, and Antigravity (`agy`) ([validation results](docs/agent-validation.md)). See [docs/roadmap.md](docs/roadmap.md) and [docs/architecture.md](docs/architecture.md).
 
 ## Which file does what
 
-| File | Where | Committed? | Purpose |
-| --- | --- | --- | --- |
-| `.simple-mcp/config.toml` | Repo root | Yes | Your MCP servers, named profiles, and `${VAR}` / `${VAR:-default}` templates. Shared by all agents. |
-| `.mcp.json` | Repo root | Yes | Claude Code's single `simple-mcp` entry. |
-| `.codex/config.toml` | Repo root | Yes | Codex's single `simple-mcp` entry and `env_vars` allowlist. |
-| `.agents/mcp_config.json` | Repo root | Yes | Antigravity (`agy`)'s single `simple-mcp` entry. |
-| `~/.simple-mcp/` | Home dir | No | Local runtime session files and tool cache. Never committed. |
+| File                      | Where     | Committed? | Purpose                                                                                             |
+| ------------------------- | --------- | ---------- | --------------------------------------------------------------------------------------------------- |
+| `.simple-mcp/config.toml` | Repo root | Yes        | Your MCP servers, named profiles, and `${VAR}` / `${VAR:-default}` templates. Shared by all agents. |
+| `.mcp.json`               | Repo root | Yes        | Claude Code's single `simple-mcp` entry.                                                            |
+| `.codex/config.toml`      | Repo root | Yes        | Codex's single `simple-mcp` entry and `env_vars` allowlist.                                         |
+| `.agents/mcp_config.json` | Repo root | Yes        | Antigravity (`agy`)'s single `simple-mcp` entry.                                                    |
+| `~/.simple-mcp/`          | Home dir  | No         | Local runtime session files and tool cache. Never committed.                                        |
 
 No machine-specific paths or secrets belong in `.simple-mcp/config.toml`. Machine-specific values (such as `TILT_PORT` or `CHROME_BROWSER_URL`) come from environment variables.
 
@@ -114,12 +114,12 @@ Create `.agents/mcp_config.json` at the repo root:
 
 ## What needs a restart (and what doesn't)
 
-| Change | Restart agent? | What happens |
-| --- | --- | --- |
-| Edit `.simple-mcp/config.toml` (add/edit servers, fix a typo, change `${VAR:-default}` default) | **No** | Applied automatically on the next gateway tool call. Only servers whose active launch settings changed are restarted; other servers and open pages stay untouched. |
-| Switch profiles (`use_profile` or `simple-mcp switch`) | **No** | Starts the new profile first, swaps only if it initializes, and lets in-flight calls finish on the old process. |
-| Change a shell environment variable (e.g. `TILT_PORT`, `CHROME_BROWSER_URL`) | **Yes** | `simple-mcp serve` inherits its environment when the agent starts it. |
-| Edit `.mcp.json`, `.codex/config.toml`, or `.agents/mcp_config.json` | **Yes** | The agent reads its own MCP config at startup. |
+| Change                                                                                          | Restart agent? | What happens                                                                                                                                                       |
+| ----------------------------------------------------------------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Edit `.simple-mcp/config.toml` (add/edit servers, fix a typo, change `${VAR:-default}` default) | **No**         | Applied automatically on the next gateway tool call. Only servers whose active launch settings changed are restarted; other servers and open pages stay untouched. |
+| Switch profiles (`use_profile` or `simple-mcp switch`)                                          | **No**         | Starts the new profile first, swaps only if it initializes, and lets in-flight calls finish on the old process.                                                    |
+| Change a shell environment variable (e.g. `TILT_PORT`, `CHROME_BROWSER_URL`)                    | **Yes**        | `simple-mcp serve` inherits its environment when the agent starts it.                                                                                              |
+| Edit `.mcp.json`, `.codex/config.toml`, or `.agents/mcp_config.json`                            | **Yes**        | The agent reads its own MCP config at startup.                                                                                                                     |
 
 If `.simple-mcp/config.toml` is missing or broken, `simple-mcp serve` still starts and explains the exact problem, file/line, and fix through its tools — you never see a bare `Connection closed`.
 

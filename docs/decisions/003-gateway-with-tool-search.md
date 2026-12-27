@@ -1,6 +1,6 @@
 # ADR 003: A local gateway with tool search, lazy upstreams, and generated instructions
 
-**Status:** proposed. To be validated by the 0.3 spike.
+**Status:** accepted. Validated in Claude Code (`2.1.341`), Codex (`0.177.1`), and Antigravity (`agy` `1.6.3`) with real Tilt and Chrome ([agent validation results](../agent-validation.md)).
 
 ## Context
 
