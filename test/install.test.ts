@@ -515,4 +515,84 @@ describe("planAddServer (remote servers)", () => {
     expect(() => parseHeaderArg("MissingColon")).toThrow(/Expected "Name: value"/);
     expect(() => parseHeaderArg(": value")).toThrow(/cannot be empty/);
   });
+
+  it("refuses template defaults, literals next to templates, and URL credentials with templates", async () => {
+    const cases = [
+      {
+        secret: "LITSECRET2",
+        opts: {
+          name: "s1",
+          url: "https://example.com/mcp",
+          headers: { Authorization: "Bearer ${T:-LITSECRET2}" },
+        },
+      },
+      {
+        secret: "LITSECRET3",
+        opts: {
+          name: "s2",
+          url: "https://example.com/mcp",
+          headers: { Authorization: "Bearer LITSECRET3${T}" },
+        },
+      },
+      {
+        secret: "LITSECRET5",
+        opts: {
+          name: "s3",
+          url: "https://u:LITSECRET5@a.com/${P}",
+        },
+      },
+    ];
+
+    for (const { secret, opts } of cases) {
+      let errMsg = "";
+      try {
+        await planAddServer({ ...opts, cwd: repo, env: { HOME: home } });
+      } catch (err) {
+        errMsg = err instanceof Error ? err.message : String(err);
+      }
+      expect(errMsg).not.toBe("");
+      expect(errMsg).not.toContain(secret);
+    }
+  });
+
+  it("accepts Bearer ${T}, Sentry-Bearer ${T}, ${T}, Cookie templates, and harmless literals", async () => {
+    const plan = await planAddServer({
+      name: "good",
+      url: "https://example.com/mcp?v=1",
+      headers: {
+        Authorization: "Bearer ${T}",
+        "X-Alt-Auth": "Sentry-Bearer ${T}",
+        "X-Api-Key": "${T}",
+        Cookie: "sid=${SID}; theme=${THEME}",
+        "X-Version": "1",
+      },
+      cwd: repo,
+      env: { HOME: home },
+    });
+    expect(plan.change.after).toContain('url = "https://example.com/mcp?v=1"');
+    expect(plan.change.after).toContain('Authorization = "Bearer ${T}"');
+    expect(plan.change.after).toContain('X-Alt-Auth = "Sentry-Bearer ${T}"');
+    expect(plan.change.after).toContain('X-Api-Key = "${T}"');
+    expect(plan.change.after).toContain('Cookie = "sid=${SID}; theme=${THEME}"');
+    expect(plan.change.after).toContain('X-Version = "1"');
+  });
+
+  it("suggests --global in env set when adding globally", async () => {
+    let errMsg = "";
+    try {
+      await planAddServer({
+        name: "sentry",
+        url: "https://mcp.sentry.dev/mcp",
+        headers: { Authorization: "Sentry-Bearer literal-secret-999" },
+        global: true,
+        cwd: repo,
+        env: { HOME: home },
+      });
+    } catch (err) {
+      errMsg = err instanceof Error ? err.message : String(err);
+    }
+    expect(errMsg).toContain("simple-mcp env set --global SENTRY_TOKEN=<value>");
+    expect(errMsg).toContain("--header 'Authorization: Sentry-Bearer ${SENTRY_TOKEN}'");
+    expect(errMsg).not.toContain("literal-secret-999");
+  });
 });

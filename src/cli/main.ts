@@ -185,7 +185,7 @@ export const main = defineCommand({
     add: defineCommand({
       meta: {
         description:
-          'Add an MCP server to the closest repo config or global config (`simple-mcp add <name> --url <url> [--header "Name: value"]` or `simple-mcp add <name> -- <command...>`)',
+          "Add an MCP server to the closest repo config or global config (`simple-mcp add <name> --url <url> [--header 'Name: value']` or `simple-mcp add <name> -- <command...>`)",
       },
       args: {
         name: {
@@ -199,7 +199,8 @@ export const main = defineCommand({
         },
         header: {
           type: "string",
-          description: 'HTTP header for a remote server ("Name: value", repeatable)',
+          description:
+            "HTTP header for a remote server ('Name: value', repeatable; use single quotes around ${VAR} so the shell does not expand it)",
         },
         ...configArg,
         global: {

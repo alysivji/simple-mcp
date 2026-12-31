@@ -9,7 +9,12 @@ import {
 import { formatSafeParseError } from "./errors.js";
 import { STARTER_CONFIG } from "./init.js";
 import type { PlannedFileChange } from "./safe-write.js";
-import { parseTemplate, validateExpandedHeader, validateExpandedRemoteUrl } from "./templates.js";
+import {
+  parseTemplate,
+  type TemplateToken,
+  validateExpandedHeader,
+  validateExpandedRemoteUrl,
+} from "./templates.js";
 
 export interface AddServerOptions {
   name: string;
@@ -40,8 +45,48 @@ const SECRET_NAME_RE =
 const KNOWN_SECRET_VALUE_RE =
   /^(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|gho_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|glpat-[A-Za-z0-9_-]{10,}|npm_[A-Za-z0-9]{10,}|(?:[A-Za-z0-9_-]+-)?Bearer\s+\S+|Basic\s+\S+)/i;
 
+const URL_EMBEDDED_CREDENTIALS_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i;
+const LEADING_AUTH_SCHEME_RE = /^[A-Za-z0-9_-]+\s+$/;
+const SCHEME_ONLY_RE = /^[A-Za-z0-9_-]+$/;
+const COOKIE_TEMPLATE_RE =
+  /^\s*[A-Za-z0-9_.-]+\s*=\s*__T__(?:\s*;\s*[A-Za-z0-9_.-]+\s*=\s*__T__)*\s*;?\s*$/;
+
 function hasTemplateExpression(value: string): boolean {
   return parseTemplate(value).some((t) => t.kind !== "text");
+}
+
+function hasNonEmptyTemplateDefault(tokens: TemplateToken[]): boolean {
+  return tokens.some(
+    (t) => t.kind === "env" && t.defaultValue !== undefined && t.defaultValue !== "",
+  );
+}
+
+function isAllowedCredentialHeaderTemplate(headerName: string, tokens: TemplateToken[]): boolean {
+  if (hasNonEmptyTemplateDefault(tokens)) return false;
+  if (!tokens.some((t) => t.kind !== "text")) return false;
+
+  if (headerName.toLowerCase() === "cookie") {
+    const rendered = tokens.map((t) => (t.kind === "text" ? t.value : "__T__")).join("");
+    return COOKIE_TEMPLATE_RE.test(rendered);
+  }
+
+  if (tokens.length === 1 && tokens[0]?.kind !== "text") {
+    return true;
+  }
+  if (
+    tokens.length === 2 &&
+    tokens[0]?.kind === "text" &&
+    LEADING_AUTH_SCHEME_RE.test(tokens[0].value) &&
+    tokens[1]?.kind !== "text"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isAllowedSecretQueryTemplate(tokens: TemplateToken[]): boolean {
+  if (hasNonEmptyTemplateDefault(tokens)) return false;
+  return tokens.length === 1 && tokens[0]?.kind !== "text";
 }
 
 function toEnvVarName(raw: string): string {
@@ -82,8 +127,10 @@ function assertNoLiteralSecretsInRemote(
   serverName: string,
   url: string,
   headers: Record<string, string>,
+  isGlobal: boolean,
 ): void {
   const prefix = toEnvVarName(serverName);
+  const envSetPrefix = isGlobal ? "simple-mcp env set --global" : "simple-mcp env set";
 
   // Check URL query parameters for literal secrets.
   const queryStart = url.indexOf("?");
@@ -108,11 +155,13 @@ function assertNoLiteralSecretsInRemote(
       } catch {
         // Keep raw value if not valid percent-encoding.
       }
-      if (!val || hasTemplateExpression(val)) continue;
-      if (SECRET_NAME_RE.test(key) || KNOWN_SECRET_VALUE_RE.test(val)) {
+      if (!val) continue;
+      const tokens = parseTemplate(val);
+      const isSecretParam = SECRET_NAME_RE.test(key) || KNOWN_SECRET_VALUE_RE.test(val);
+      if (isSecretParam && !isAllowedSecretQueryTemplate(tokens)) {
         const varName = `${prefix}_${toEnvVarName(key)}`;
         throw new Error(
-          `Refusing to write a literal secret for URL query parameter "${key}" into config.toml. Save it first with \`simple-mcp env set ${varName}=<value>\` and use \`\${${varName}}\` in the URL instead.`,
+          `Refusing to write a literal secret for URL query parameter "${key}" into config.toml. Save it first with \`${envSetPrefix} ${varName}=<value>\` and pass \`--url '...${key}=\${${varName}}...'\` using single quotes so the shell does not expand \`\${${varName}}\`.`,
         );
       }
     }
@@ -124,16 +173,36 @@ function assertNoLiteralSecretsInRemote(
     if (headerErr) {
       throw new Error(`Invalid header "${headerName}": ${headerErr}.`);
     }
-    if (!headerValue || hasTemplateExpression(headerValue)) continue;
-    if (SECRET_NAME_RE.test(headerName) || KNOWN_SECRET_VALUE_RE.test(headerValue)) {
-      const varName =
-        headerName.toLowerCase() === "authorization"
-          ? `${prefix}_TOKEN`
-          : `${prefix}_${toEnvVarName(headerName)}`;
-      const schemeMatch = /^([A-Za-z0-9_-]+)\s+\S+/.exec(headerValue);
+    const lowerName = headerName.toLowerCase();
+    const isSecretHeader = SECRET_NAME_RE.test(headerName);
+    const varName =
+      lowerName === "authorization" ? `${prefix}_TOKEN` : `${prefix}_${toEnvVarName(headerName)}`;
+    const trimmed = headerValue.trim();
+
+    if (
+      isSecretHeader &&
+      (trimmed === "" ||
+        ((lowerName === "authorization" || lowerName === "proxy-authorization") &&
+          SCHEME_ONLY_RE.test(trimmed)))
+    ) {
+      const exampleVal =
+        trimmed !== ""
+          ? `${trimmed} \${${varName}}`
+          : lowerName === "authorization" || lowerName === "proxy-authorization"
+            ? `Bearer \${${varName}}`
+            : `\${${varName}}`;
+      throw new Error(
+        `Header "${headerName}" is missing a token (the shell probably expanded an unset variable). Save it first with \`${envSetPrefix} ${varName}=<value>\` and pass \`--header '${headerName}: ${exampleVal}'\` using single quotes so the shell does not expand \`\${${varName}}\`.`,
+      );
+    }
+
+    const tokens = parseTemplate(headerValue);
+    const looksSecret = isSecretHeader || KNOWN_SECRET_VALUE_RE.test(headerValue);
+    if (looksSecret && !isAllowedCredentialHeaderTemplate(headerName, tokens)) {
+      const schemeMatch = /^([A-Za-z0-9_-]+)\s+\S+/.exec(trimmed);
       const exampleVal = schemeMatch ? `${schemeMatch[1]} \${${varName}}` : `\${${varName}}`;
       throw new Error(
-        `Refusing to write a literal secret for header "${headerName}" into config.toml. Save it first with \`simple-mcp env set ${varName}=<value>\` and pass \`--header "${headerName}: ${exampleVal}"\` instead.`,
+        `Refusing to write a literal secret for header "${headerName}" into config.toml. Save it first with \`${envSetPrefix} ${varName}=<value>\` and pass \`--header '${headerName}: ${exampleVal}'\` using single quotes so the shell does not expand \`\${${varName}}\`.`,
       );
     }
   }
@@ -220,13 +289,18 @@ export async function planAddServer(options: AddServerOptions): Promise<PlannedA
     throw new Error("--header can only be used with --url.");
   }
   if (url) {
+    if (URL_EMBEDDED_CREDENTIALS_RE.test(url)) {
+      throw new Error(
+        "Invalid --url: must not contain embedded credentials (user:pass@); use headers instead.",
+      );
+    }
     if (!hasTemplateExpression(url)) {
       const urlErr = validateExpandedRemoteUrl(url);
       if (urlErr) {
         throw new Error(`Invalid --url: ${urlErr}.`);
       }
     }
-    assertNoLiteralSecretsInRemote(name, url, headers);
+    assertNoLiteralSecretsInRemote(name, url, headers, Boolean(options.global));
   }
   const profile = options.profile?.trim() || "default";
   const resolveOpts: ResolveConfigOptions = {

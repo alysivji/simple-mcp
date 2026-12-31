@@ -367,10 +367,55 @@ args = ["-y", "chrome-devtools-mcp"]
     expect(caughtErr).toBeDefined();
     const combinedOut = `${caughtErr?.stdout ?? ""}\n${caughtErr?.stderr ?? ""}`;
     expect(combinedOut).toContain("simple-mcp env set LEAKED_TOKEN=<value>");
+    expect(combinedOut).toContain("--header 'Authorization: Sentry-Bearer ${LEAKED_TOKEN}'");
+    expect(combinedOut).toMatch(/single quotes/i);
     expect(combinedOut).not.toContain(literalSecret);
     const afterRefusal = await readFile(repoCfg, "utf8");
     expect(afterRefusal).not.toContain(literalSecret);
     expect(afterRefusal).not.toContain("[servers.leaked]");
+
+    // Running the suggested --header flag through `sh -c` with LEAKED_TOKEN unset writes ${LEAKED_TOKEN}
+    const suggestedMatch = /(`--header '[^']+'`)/.exec(combinedOut);
+    expect(suggestedMatch).not.toBeNull();
+    const suggestedFlag = (suggestedMatch?.[1] ?? "").slice(1, -1);
+    const cleanEnv: NodeJS.ProcessEnv = { ...env };
+    delete cleanEnv.LEAKED_TOKEN;
+    await run(
+      "sh",
+      [
+        "-c",
+        `"${process.execPath}" "${bin}" add leaked --url https://mcp.sentry.dev/mcp ${suggestedFlag} --yes`,
+      ],
+      { cwd: repo, env: cleanEnv },
+    );
+    const afterSuggested = await readFile(repoCfg, "utf8");
+    expect(afterSuggested).toContain(
+      'headers = { Authorization = "Sentry-Bearer ${LEAKED_TOKEN}" }',
+    );
+
+    // Scheme-only credential header (e.g. shell expanded an unset variable) preserves the scheme
+    let schemeOnlyErr: { stdout?: string; stderr?: string } | undefined;
+    try {
+      await run(
+        process.execPath,
+        [
+          bin,
+          "add",
+          "schemeonly",
+          "--url",
+          "https://mcp.sentry.dev/mcp",
+          "--header",
+          "Authorization: Sentry-Bearer",
+          "--yes",
+        ],
+        { cwd: repo, env },
+      );
+    } catch (err) {
+      schemeOnlyErr = err as { stdout?: string; stderr?: string };
+    }
+    const schemeOnlyOut = `${schemeOnlyErr?.stdout ?? ""}\n${schemeOnlyErr?.stderr ?? ""}`;
+    expect(schemeOnlyOut).toMatch(/shell probably expanded an unset variable/i);
+    expect(schemeOnlyOut).toContain("--header 'Authorization: Sentry-Bearer ${SCHEMEONLY_TOKEN}'");
   });
 
   it("list and check show when global servers are turned off by useGlobal = false", async () => {
