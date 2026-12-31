@@ -13,11 +13,12 @@ Use this skill whenever a user asks to configure MCP servers for a repository, d
    ```sh
    simple-mcp init            # create repo .simple-mcp/config.toml
    simple-mcp init --global   # create global ~/.simple-mcp/config.toml
-   simple-mcp add <name> -- <command...>          # add to closest repo config
-   simple-mcp add <name> --global -- <command...> # add to global config
+   simple-mcp add <name> -- <command...>          # add local stdio server to repo config
+   simple-mcp add <name> --global -- <command...> # add local stdio server to global config
+   simple-mcp add <name> --url https://... [--header 'Authorization: Bearer ${TOKEN}'] [--global]
    simple-mcp list            # see active config files and server sources
    ```
-   `init` creates a starter config with comments and the `#:schema` header, and never overwrites an existing file. `add` previews the diff, preserves comments and `${VAR}` templates, and asks before writing.
+   `init` creates a starter config with comments and the `#:schema` header, and never overwrites an existing file. `add` previews the diff, preserves comments and `${VAR}` templates, rejects literal secrets in `--header` or query params, and asks before writing.
 
 2. **Read the exact schema before editing:**
    ```sh
@@ -29,10 +30,13 @@ Use this skill whenever a user asks to configure MCP servers for a repository, d
    - Keep `#:schema ...` on line 1 and `version = 1`.
    - To load only the repo's own servers and ignore `~/.simple-mcp/config.toml`, set `useGlobal = false` at the top level of the repo config (default `true`; rejected in the global config).
    - Define each server under `[servers.<name>]` with `default`, `description`, and one or more `[servers.<name>.profiles.<profile>]` tables.
+   - Each profile has **either** `command` (local stdio, with optional `args`, `env`, `shutdownGraceMs`) **or** `url` (remote Streamable HTTP, with optional `headers`) — never both. One server can mix local and remote profiles.
+   - **HTTPS rule:** `url` must use `https://`, except for `http://localhost`, `http://127.0.0.1`, or `http://[::1]`.
+   - **Current remote limits:** OAuth browser login, legacy SSE-only servers, and importing remote servers in `simple-mcp setup` are not supported yet.
    - Keep committed files portable and secret-free: never hardcode secrets or machine-specific paths.
-   - Declare configurable settings under `[servers.<name>.settings.<key>]` (`description`, `env`, `default`, `type`, `allowed`, `secret`, `agentSettable`) and reference them as `${settings.<key>}` in profile `args` and `env`.
+   - Declare configurable settings under `[servers.<name>.settings.<key>]` (`description`, `env`, `default`, `type`, `allowed`, `secret`, `agentSettable`) and reference them as `${settings.<key>}` in profile `args`, `env`, `url`, and `headers`. Agent-settable settings are allowed in a remote `url`'s path or query, never its scheme, host, or port.
    - Use `secret = true` for tokens/passwords (blocks agent access and always redacts).
-   - `${VAR}` and `${VAR:-default}` also work in profile `args` and `env` and resolve from `process.env`, repo `.simple-mcp/.env`, and global `~/.simple-mcp/.env`. Templates are not expanded in `command`.
+   - `${VAR}` and `${VAR:-default}` also work in profile `args`, `env`, `url`, and `headers` and resolve from `process.env`, repo `.simple-mcp/.env`, and global `~/.simple-mcp/.env`. Templates are not expanded in `command`.
 
 4. **Declare settings and secrets cleanly:**
    ```toml

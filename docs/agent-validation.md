@@ -70,3 +70,18 @@ Attempted a live tool call (`demo.whoami` on a harmless global fixture server) f
 - **Claude Code `2.1.341`:** Could not run an LLM turn in an isolated `HOME` (`Not logged in · Please run /login`); `claude mcp list` verified `simple-mcp` connects cleanly (`✔ Connected`) in all three folder types.
 - **Codex `0.177.1`:** Started `simple-mcp` from the isolated `CODEX_HOME` and attempted `simple-mcp/search_tools`, `simple-mcp/describe_tool`, and `simple-mcp/call_tool`, but `codex exec` blocked execution in non-interactive mode (`MCP tool call cancelled: interactive approval is unavailable in exec mode` / `MCP tool call requires approval, but approval policy is never`).
 - **Antigravity (`agy` `1.6.3`):** Could not run an LLM turn in an isolated `HOME` (prompted for interactive Google OAuth and timed out after 60s); `agy mcp list` and the startup probe verified `simple-mcp` is discovered and starts in repo and non-git folders.
+
+---
+
+## Remote Streamable HTTP smoke tests (manual, opt-in)
+
+Manual runs against real hosted MCP servers over Streamable HTTP (not part of CI).
+
+- **Date:** `2026-12-31`
+- **`simple-mcp` version:** `0.1.0`
+- **Node.js:** `v24.16.0`
+
+| Server | URL | Auth | Result | Notes |
+| --- | --- | --- | --- | --- |
+| **DeepWiki** | `https://mcp.deepwiki.com/mcp` | None | **Pass** | `search_tools("wiki")` indexed and returned `deepwiki.ask_wiki_question`, `deepwiki.read_wiki_contents`, and `deepwiki.read_wiki_structure`. `call_tool("deepwiki.read_wiki_structure", { repoName: "modelcontextprotocol/typescript-sdk" })` succeeded (`isError: false`) and returned the repository's documentation topics through `simple-mcp`. |
+| **Sentry or GitHub** | `https://mcp.sentry.dev/mcp` or `https://api.githubcopilot.com/mcp/` | Header token (`simple-mcp env set`) | **Not run** | Requires interactive user choice of server and saving a personal token locally via `simple-mcp env set` in the user's own terminal (never in chat). |

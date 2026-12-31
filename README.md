@@ -69,7 +69,11 @@ Or add a server from the CLI (shows a diff preview and asks before writing; pass
 ```sh
 simple-mcp add chrome --global -- npx -y chrome-devtools-mcp@1.17.0 --headless
 simple-mcp add tilt -- npx -y @0xbigboss/tilt-mcp@0.1.0
+simple-mcp add deepwiki --global --url https://mcp.deepwiki.com/mcp
+simple-mcp add github --global --url https://api.githubcopilot.com/mcp/ --header 'Authorization: Bearer ${GITHUB_PERSONAL_ACCESS_TOKEN}'
 ```
+
+`simple-mcp add --url` rejects literal secrets in `--header` or query parameters — pass a `${VAR}` or `${settings.<key>}` template instead and save the value with `simple-mcp env set`.
 
 Or start from the Tilt + Chrome example in [examples/config.toml](examples/config.toml).
 
@@ -79,7 +83,7 @@ See which config files apply in the current folder, where each server comes from
 simple-mcp list          # add --json for machine-readable output
 ```
 
-Validate both global and repo configs (checks syntax, unknown keys, missing env vars, and whether commands are installed — without starting any server):
+Validate both global and repo configs (checks syntax, unknown keys, missing env vars, URL/header rules, and whether local commands are installed — without starting any server or making network requests):
 
 ```sh
 simple-mcp check         # add --json for machine-readable output
@@ -93,9 +97,77 @@ To inspect the JSON Schema for `.simple-mcp/config.toml` (also referenced via `#
 simple-mcp schema
 ```
 
+## Remote MCP servers (Streamable HTTP)
+
+A profile can point to a remote MCP server with `url` (and optional `headers`) instead of a local `command`. Each profile has **either** `command` **or** `url` — never both — and one logical server can mix local and remote profiles.
+
+- **HTTPS required:** `url` must use `https://`, except for `http://localhost`, `http://127.0.0.1`, or `http://[::1]`.
+- **Templates:** `url` and `headers` support `${settings.<key>}`, `${VAR}`, and `${VAR:-default}`. Agent-settable settings can only be used in the URL path or query (never scheme, host, or port) so an agent cannot redirect headers to another host.
+- **Current limits:** OAuth browser login, legacy SSE-only servers, and importing remote servers via `simple-mcp setup` are not supported yet.
+
+### Public remote server (no auth)
+
+```toml
+[servers.deepwiki]
+default = "remote"
+description = "Public repository documentation search (DeepWiki)"
+
+[servers.deepwiki.profiles.remote]
+url = "https://mcp.deepwiki.com/mcp"
+```
+
+### Authenticated remote server (token in `.env`)
+
+Declare the token as a `secret = true` setting and save it with `simple-mcp env set` (never commit literal tokens):
+
+```toml
+[servers.sentry]
+default = "remote"
+description = "Sentry issues and events"
+
+[servers.sentry.settings.token]
+description = "Sentry access token"
+env = "SENTRY_ACCESS_TOKEN"
+secret = true
+
+[servers.sentry.profiles.remote]
+url = "https://mcp.sentry.dev/mcp"
+headers = { Authorization = "Sentry-Bearer ${settings.token}" }
+```
+
+```sh
+simple-mcp env set SENTRY_ACCESS_TOKEN=<your-token> --global
+```
+
+### Mixing local and remote profiles on one server
+
+One server can switch between a local stdio profile and a remote HTTP profile with `use_profile` or `simple-mcp switch`:
+
+```toml
+[servers.github]
+default = "remote"
+description = "GitHub repositories, issues, and pull requests"
+
+[servers.github.settings.token]
+description = "GitHub personal access token"
+env = "GITHUB_PERSONAL_ACCESS_TOKEN"
+secret = true
+
+[servers.github.profiles.remote]
+description = "Hosted GitHub MCP server"
+url = "https://api.githubcopilot.com/mcp/"
+headers = { Authorization = "Bearer ${settings.token}" }
+
+[servers.github.profiles.local]
+description = "Local stdio GitHub MCP server"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${settings.token}" }
+```
+
 ## Settings, secrets, and `.env` files
 
-Declare configurable values explicitly under `[servers.<name>.settings.<key>]` and reference them as `${settings.<key>}` in profile `args` and `env`:
+Declare configurable values explicitly under `[servers.<name>.settings.<key>]` and reference them as `${settings.<key>}` in profile `args`, `env`, `url`, and `headers`:
 
 ```toml
 [servers.tilt]
