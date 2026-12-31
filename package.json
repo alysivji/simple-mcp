@@ -1,6 +1,6 @@
 {
   "name": "@simple-mcp/cli",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "description": "MCP configuration made easy and dynamic. Set up your MCP servers once, use them in every agent, and change them without restarting.",
   "license": "MIT",
   "repository": {

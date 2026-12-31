@@ -261,7 +261,7 @@ To load **only** the repo's own servers and ignore `~/.simple-mcp/config.toml`, 
 ### Claude Code
 
 ```sh
-claude mcp add --scope project simple-mcp -- npx -y @simple-mcp/cli@0.1.0 serve
+claude mcp add --scope project simple-mcp -- npx -y @simple-mcp/cli@0.0.1 serve
 ```
 
 This writes `.mcp.json` at the repo root:
@@ -272,7 +272,7 @@ This writes `.mcp.json` at the repo root:
     "simple-mcp": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "@simple-mcp/cli@0.1.0", "serve"]
+      "args": ["-y", "@simple-mcp/cli@0.0.1", "serve"]
     }
   }
 }
@@ -288,7 +288,7 @@ Create `.codex/config.toml` at the repo root:
 ```toml
 [mcp_servers.simple-mcp]
 command = "npx"
-args = ["-y", "@simple-mcp/cli@0.1.0", "serve"]
+args = ["-y", "@simple-mcp/cli@0.0.1", "serve"]
 env_vars = ["TILT_PORT", "CHROME_BROWSER_URL"]
 ```
 
@@ -304,7 +304,7 @@ Create `.agents/mcp_config.json` at the repo root:
   "mcpServers": {
     "simple-mcp": {
       "command": "npx",
-      "args": ["-y", "@simple-mcp/cli@0.1.0", "serve"]
+      "args": ["-y", "@simple-mcp/cli@0.0.1", "serve"]
     }
   }
 }
