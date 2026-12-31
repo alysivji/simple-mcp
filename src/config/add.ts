@@ -9,11 +9,7 @@ import {
 import { formatSafeParseError } from "./errors.js";
 import { STARTER_CONFIG } from "./init.js";
 import type { PlannedFileChange } from "./safe-write.js";
-import {
-  parseTemplate,
-  validateExpandedHeader,
-  validateExpandedRemoteUrl,
-} from "./templates.js";
+import { parseTemplate, validateExpandedHeader, validateExpandedRemoteUrl } from "./templates.js";
 
 export interface AddServerOptions {
   name: string;
