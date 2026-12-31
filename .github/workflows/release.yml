@@ -1,46 +1,102 @@
 name: Release
 
+# Manual release, same flow as fhir-zod: bump the version with the
+# "Prepare Version Bump" workflow, merge that PR, then run this on main.
+# Needs the NPM_TOKEN repository secret.
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref to release
+        required: true
+        default: main
+        type: string
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   release:
+    concurrency:
+      group: release-${{ github.workflow }}-${{ inputs.ref }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+
+      - name: Set up Node
+        uses: actions/setup-node@v6
         with:
           node-version-file: .nvmrc
           cache: npm
-      - name: Verify tag matches package.json version
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          PKG_VERSION="$(node -p "require('./package.json').version")"
-          if [ "$TAG" != "v$PKG_VERSION" ]; then
-            echo "Error: tag $TAG does not match package.json version v$PKG_VERSION" >&2
-            exit 1
-          fi
-      - run: npm ci
-      - run: npm run check
-      - name: Pack and smoke-test release tarball
+          registry-url: https://registry.npmjs.org
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint, typecheck, build, and test
+        run: npm run check
+
+      - name: Check package contents
+        run: npm run pack:check
+
+      - name: Smoke-test the packed package through npx
         run: |
           TARBALL="$(npm pack --silent | tail -n 1)"
-          mv "$TARBALL" simple-mcp.tgz
           EMPTY_DIR="$(mktemp -d)"
-          trap 'rm -rf "$EMPTY_DIR"' EXIT
-          VERSION="$(cd "$EMPTY_DIR" && npx -y "file:$GITHUB_WORKSPACE/simple-mcp.tgz" version)"
+          VERSION="$(cd "$EMPTY_DIR" && npx -y "file:$GITHUB_WORKSPACE/$TARBALL" version)"
           PKG_VERSION="$(node -p "require('./package.json').version")"
           test "$VERSION" = "$PKG_VERSION"
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          rm -rf "$EMPTY_DIR" "$TARBALL"
+
+      - name: Read release version
+        id: version
         run: |
-          gh release create "${GITHUB_REF_NAME}" simple-mcp.tgz \
-            --title "${GITHUB_REF_NAME}" \
-            --generate-notes
+          VERSION=$(node -p "require('./package.json').version")
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Ensure release tag does not already exist
+        run: |
+          if git rev-parse "${{ steps.version.outputs.tag }}" >/dev/null 2>&1; then
+            echo "Tag ${{ steps.version.outputs.tag }} already exists locally."
+            exit 1
+          fi
+
+          if git ls-remote --exit-code --tags origin "refs/tags/${{ steps.version.outputs.tag }}" >/dev/null 2>&1; then
+            echo "Tag ${{ steps.version.outputs.tag }} already exists on origin."
+            exit 1
+          fi
+
+      - name: Publish release artifacts
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          PUBLISH_SUCCEEDED=0
+
+          cleanup() {
+            if [ "$PUBLISH_SUCCEEDED" != "1" ] && git ls-remote --exit-code --tags origin "refs/tags/${{ steps.version.outputs.tag }}" >/dev/null 2>&1; then
+              git push --delete origin "${{ steps.version.outputs.tag }}"
+            fi
+          }
+
+          trap cleanup EXIT
+
+          git tag "${{ steps.version.outputs.tag }}"
+          git push origin "${{ steps.version.outputs.tag }}"
+          npm publish --provenance --ignore-scripts
+          PUBLISH_SUCCEEDED=1
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ steps.version.outputs.tag }}" --title "${{ steps.version.outputs.tag }}" --generate-notes

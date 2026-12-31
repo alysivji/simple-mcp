@@ -45,3 +45,10 @@ To explore by hand after `up`, run `source "$(cat .simple-mcp-sandbox)/env.sh"`.
 - **`"private": true` in `package.json` blocks publishing.** The sandbox strips it from its copy and warns if it ever comes back.
 - **npm 11 warns `"bin[...]" script name ... was invalid and removed` when the bin path starts with `./`.** The real fix is to write it as `dist/cli/main.js`. Despite the wording, it's only a path normalization, not a permissions problem: npm sets the executable bit on bin files at install time.
 - If `simple-mcp` is already on your PATH (for example from `npm link`), `npx -y @simple-mcp/cli` still runs the sandbox package. Check that `version` prints the `0.0.0-sandbox.*` version.
+
+## The real release (after the sandbox passes)
+
+This works the same way as fhir-zod: two manually run GitHub Actions workflows.
+
+1. Run **Prepare Version Bump** (`version-bump.yml`) and choose patch, minor, or major. It opens a PR that bumps `package.json`. It needs the `APP_ID` and `APP_PRIVATE_KEY` secrets so CI runs on that PR.
+2. Merge the PR, then run **Release** (`release.yml`) on `main`. It runs `npm run check` and `pack:check`, smoke-tests the package through `npx`, tags `v<version>`, and runs `npm publish --provenance` (needs the `NPM_TOKEN` secret). If the publish fails, it deletes the tag again. Finally, it creates the GitHub release.

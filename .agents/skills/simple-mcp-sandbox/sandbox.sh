@@ -33,7 +33,7 @@ publish_cli() {
     echo "warning: package.json has \"private\": true; a real npm publish will refuse it" >&2
     npm pkg delete private
   fi
-  NPM_CONFIG_USERCONFIG="$S/.npmrc" npm publish --registry "$REGISTRY" --tag latest --loglevel error
+  NPM_CONFIG_USERCONFIG="$S/.npmrc" npm publish --registry "$REGISTRY" --tag latest --ignore-scripts --loglevel error
   cd - >/dev/null
   echo "published @simple-mcp/cli@$ver"
 }
