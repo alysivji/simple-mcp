@@ -133,18 +133,22 @@ export function extractSettingRefNames(input: string): string[] {
   return [...names];
 }
 
+export type TemplateField = "args" | "env" | "url" | "headers";
+
 export type MissingVar = {
   variable: string;
-  field: "args" | "env";
+  field: TemplateField;
   envKey?: string;
   argIndex?: number;
+  headerName?: string;
 };
 
 export type MissingSetting = {
   setting: string;
-  field: "args" | "env";
+  field: TemplateField;
   envKey?: string;
   argIndex?: number;
+  headerName?: string;
   definition: SettingDefinition;
 };
 
@@ -154,10 +158,15 @@ export type InvalidSetting = {
   definition: SettingDefinition;
 };
 
+export type InvalidHeader = {
+  headerName: string;
+  reason: string;
+};
+
 export type DefaultedVar = {
   variable: string;
   defaultValue: string;
-  field: "args" | "env";
+  field: TemplateField;
 };
 
 export type ResolvedSetting = {
@@ -180,6 +189,8 @@ export type ExpandOptions = {
 export type ExpandedProfile = {
   args: string[];
   env: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
   defaulted: DefaultedVar[];
   /** Sensitive values read from environment / `.env` / secret settings, used to redact logs/errors. */
   envValues: string[];
@@ -192,16 +203,25 @@ export type TemplateResolution =
       missing: MissingVar[];
       missingSettings: MissingSetting[];
       invalidSettings: InvalidSetting[];
+      invalidUrl?: string;
+      invalidHeaders?: InvalidHeader[];
     };
 
 export class MissingTemplateVariablesError extends Error {
   readonly missing: MissingVar[];
   readonly missingSettings: MissingSetting[];
   readonly invalidSettings: InvalidSetting[];
+  readonly invalidUrl?: string;
+  readonly invalidHeaders: InvalidHeader[];
   constructor(
     missing: MissingVar[],
     message?: string,
-    extra?: { missingSettings?: MissingSetting[]; invalidSettings?: InvalidSetting[] },
+    extra?: {
+      missingSettings?: MissingSetting[];
+      invalidSettings?: InvalidSetting[];
+      invalidUrl?: string;
+      invalidHeaders?: InvalidHeader[];
+    },
   ) {
     const parts: string[] = [];
     if (missing.length > 0) {
@@ -219,11 +239,24 @@ export class MissingTemplateVariablesError extends Error {
     if (inv.length > 0) {
       parts.push(`Invalid setting(s): ${inv.map((i) => `${i.setting} (${i.reason})`).join(", ")}`);
     }
+    if (extra?.invalidUrl) {
+      parts.push(`Invalid URL: ${extra.invalidUrl}`);
+    }
+    const invHeaders = extra?.invalidHeaders ?? [];
+    if (invHeaders.length > 0) {
+      parts.push(
+        `Invalid header(s): ${invHeaders.map((h) => `${h.headerName} (${h.reason})`).join(", ")}`,
+      );
+    }
     super(message ?? (parts.join("; ") || "Template expansion failed"));
     this.name = "MissingTemplateVariablesError";
     this.missing = missing;
     this.missingSettings = ms;
     this.invalidSettings = inv;
+    if (extra?.invalidUrl !== undefined) {
+      this.invalidUrl = extra.invalidUrl;
+    }
+    this.invalidHeaders = invHeaders;
   }
 }
 
@@ -311,12 +344,58 @@ export function resolveServerSettings(
   return result;
 }
 
+const LOCALHOST_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+/**
+ * Validate an expanded remote profile URL.
+ * Requires `https://`, except `http://` is allowed for localhost (`localhost`, `127.0.0.1`, `[::1]`).
+ * Rejects embedded credentials (`user:pass@`).
+ * Returns a human-readable error message or null if valid.
+ */
+export function validateExpandedRemoteUrl(url: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return "must be a valid URL";
+  }
+
+  if (parsed.username !== "" || parsed.password !== "") {
+    return "must not contain embedded credentials (user:pass@); use headers instead";
+  }
+
+  if (parsed.protocol === "https:") {
+    return null;
+  }
+
+  if (parsed.protocol === "http:") {
+    if (LOCALHOST_HOSTS.has(parsed.hostname.toLowerCase())) {
+      return null;
+    }
+    return `plain http:// is only allowed for localhost, 127.0.0.1, or [::1] (got host "${parsed.hostname}"); use https://`;
+  }
+
+  return `unsupported URL scheme "${parsed.protocol}"; use https://`;
+}
+
+/** Validate an HTTP header name and expanded value without ever echoing the value in errors. */
+export function validateExpandedHeader(name: string, value: string): string | null {
+  if (!HEADER_NAME_RE.test(name)) {
+    return "header name contains invalid characters";
+  }
+  if (/[\r\n\0]/.test(value)) {
+    return "header value contains invalid control characters (CR, LF, or NUL)";
+  }
+  return null;
+}
+
 function expandString(
   input: string,
   opts: Required<Pick<ExpandOptions, "env">> & Omit<ExpandOptions, "env">,
   resolvedSettings: Record<string, ResolvedSetting>,
-  field: "args" | "env",
-  meta: { argIndex?: number; envKey?: string },
+  field: TemplateField,
+  meta: { argIndex?: number; envKey?: string; headerName?: string },
   missing: MissingVar[],
   missingSettings: MissingSetting[],
   invalidSettings: InvalidSetting[],
@@ -339,6 +418,7 @@ function expandString(
           field,
           ...(meta.argIndex !== undefined ? { argIndex: meta.argIndex } : {}),
           ...(meta.envKey !== undefined ? { envKey: meta.envKey } : {}),
+          ...(meta.headerName !== undefined ? { headerName: meta.headerName } : {}),
           definition: { type: "string", secret: false },
         });
         continue;
@@ -349,6 +429,7 @@ function expandString(
           field,
           ...(meta.argIndex !== undefined ? { argIndex: meta.argIndex } : {}),
           ...(meta.envKey !== undefined ? { envKey: meta.envKey } : {}),
+          ...(meta.headerName !== undefined ? { headerName: meta.headerName } : {}),
           definition: resolved.definition,
         });
         continue;
@@ -397,6 +478,7 @@ function expandString(
         field,
         ...(meta.argIndex !== undefined ? { argIndex: meta.argIndex } : {}),
         ...(meta.envKey !== undefined ? { envKey: meta.envKey } : {}),
+        ...(meta.headerName !== undefined ? { headerName: meta.headerName } : {}),
       });
     }
   }
@@ -405,8 +487,9 @@ function expandString(
 }
 
 /**
- * Expand `${settings.<key>}`, `${VAR}`, and `${VAR:-default}` in a profile's `args` and `env`.
- * `command` is never expanded. Each arg remains a single argument (no shell splitting).
+ * Expand `${settings.<key>}`, `${VAR}`, and `${VAR:-default}` in a profile's `args`, `env`, `url`,
+ * and `headers` values. `command` and header names are never expanded.
+ * Each arg remains a single argument (no shell splitting).
  */
 export function expandProfileTemplates(
   profile: Profile,
@@ -462,15 +545,91 @@ export function expandProfileTemplates(
     }
   }
 
-  if (missing.length > 0 || missingSettings.length > 0 || invalidSettings.length > 0) {
-    return { ok: false, missing, missingSettings, invalidSettings };
+  let resolvedUrl: string | undefined;
+  let invalidUrl: string | undefined;
+  if (profile.url !== undefined) {
+    const missingBefore = missing.length + missingSettings.length + invalidSettings.length;
+    resolvedUrl = expandString(
+      profile.url,
+      opts,
+      resolvedSettings,
+      "url",
+      {},
+      missing,
+      missingSettings,
+      invalidSettings,
+      defaulted,
+      envValues,
+    );
+    const missingAfter = missing.length + missingSettings.length + invalidSettings.length;
+    if (missingAfter === missingBefore) {
+      invalidUrl = validateExpandedRemoteUrl(resolvedUrl) ?? undefined;
+    }
   }
 
-  return { ok: true, args, env: resolvedEnv, defaulted, envValues };
+  let resolvedHeaders: Record<string, string> | undefined;
+  const invalidHeaders: InvalidHeader[] = [];
+  if (profile.headers !== undefined) {
+    resolvedHeaders = {};
+    for (const [headerName, val] of Object.entries(profile.headers)) {
+      const missingBefore = missing.length + missingSettings.length + invalidSettings.length;
+      const expandedVal = expandString(
+        val,
+        opts,
+        resolvedSettings,
+        "headers",
+        { headerName },
+        missing,
+        missingSettings,
+        invalidSettings,
+        defaulted,
+        envValues,
+      );
+      const missingAfter = missing.length + missingSettings.length + invalidSettings.length;
+      if (missingAfter === missingBefore) {
+        const err = validateExpandedHeader(headerName, expandedVal);
+        if (err) {
+          invalidHeaders.push({ headerName, reason: err });
+        } else {
+          resolvedHeaders[headerName] = expandedVal;
+          if (expandedVal.length > 0) {
+            envValues.push(expandedVal);
+          }
+        }
+      }
+    }
+  }
+
+  if (
+    missing.length > 0 ||
+    missingSettings.length > 0 ||
+    invalidSettings.length > 0 ||
+    invalidUrl !== undefined ||
+    invalidHeaders.length > 0
+  ) {
+    return {
+      ok: false,
+      missing,
+      missingSettings,
+      invalidSettings,
+      ...(invalidUrl !== undefined ? { invalidUrl } : {}),
+      ...(invalidHeaders.length > 0 ? { invalidHeaders } : {}),
+    };
+  }
+
+  return {
+    ok: true,
+    args,
+    env: resolvedEnv,
+    ...(resolvedUrl !== undefined ? { url: resolvedUrl } : {}),
+    ...(resolvedHeaders !== undefined ? { headers: resolvedHeaders } : {}),
+    defaulted,
+    envValues,
+  };
 }
 
 /**
- * Compare two profiles' final launch settings (command, expanded args, expanded env).
+ * Compare two profiles' final launch settings (command/args/env or expanded url/headers).
  * Reusable by live reload, runtime configure, and persistent servers; returns only a boolean
  * so resolved environment/secret values are never exposed.
  */
@@ -481,9 +640,19 @@ export function sameLaunchSettings(
   envOrOptsB?: NodeJS.ProcessEnv | ExpandOptions,
 ): boolean {
   if (a.command !== b.command) return false;
+  if ((a.url !== undefined) !== (b.url !== undefined)) return false;
   const expA = expandProfileTemplates(a, envOrOptsA);
   const expB = expandProfileTemplates(b, envOrOptsB ?? envOrOptsA);
   if (!expA.ok || !expB.ok) return false;
+  if (expA.url !== expB.url) return false;
+  const headersA = expA.headers ?? {};
+  const headersB = expB.headers ?? {};
+  const hKeysA = Object.keys(headersA);
+  const hKeysB = Object.keys(headersB);
+  if (hKeysA.length !== hKeysB.length) return false;
+  for (const k of hKeysA) {
+    if (!(k in headersB) || headersA[k] !== headersB[k]) return false;
+  }
   if (expA.args.length !== expB.args.length) return false;
   for (let i = 0; i < expA.args.length; i++) {
     if (expA.args[i] !== expB.args[i]) return false;

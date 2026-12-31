@@ -159,4 +159,140 @@ describe("sameLaunchSettings", () => {
       ),
     ).toBe(false);
   });
+
+  it("compares expanded url and headers for remote profiles and distinguishes local vs remote", () => {
+    const remoteA: Profile = {
+      url: "https://mcp.example.com/${ORG:-acme}?env=${ENV_NAME}",
+      headers: { Authorization: "Bearer ${API_TOKEN}" },
+      agentSelectable: true,
+    };
+    const remoteB: Profile = {
+      url: "https://mcp.example.com/acme?env=prod",
+      headers: { Authorization: "Bearer secret-val" },
+      description: "different description",
+      agentSelectable: false,
+    };
+    const env = { ENV_NAME: "prod", API_TOKEN: "secret-val" };
+    expect(sameLaunchSettings(remoteA, remoteB, env)).toBe(true);
+    expect(
+      sameLaunchSettings(
+        remoteA,
+        { ...remoteB, url: "https://mcp.example.com/other?env=prod" },
+        env,
+      ),
+    ).toBe(false);
+    expect(
+      sameLaunchSettings(
+        remoteA,
+        { ...remoteB, headers: { Authorization: "Bearer other-token" } },
+        env,
+      ),
+    ).toBe(false);
+    expect(sameLaunchSettings(remoteA, base, { ...env, TILT_PORT: "10350" })).toBe(false);
+  });
+});
+
+describe("expandProfileTemplates (remote url and headers)", () => {
+  it("expands ${settings.<key>}, ${VAR}, and ${VAR:-default} in url and header values, but not header names", () => {
+    const profile: Profile = {
+      url: "https://mcp.example.com/${settings.org}/${API_VER:-v1}?region=${REGION}",
+      headers: {
+        Authorization: "Bearer ${settings.token}",
+        "X-Region": "${REGION}",
+        "X-Env": "${ENV_LABEL:-prod}",
+      },
+      agentSelectable: true,
+    };
+
+    const res = expandProfileTemplates(profile, {
+      env: { REGION: "us-east", SENTRY_TOKEN: "tok-super-secret" },
+      settings: {
+        org: { type: "string", secret: false, default: "acme" },
+        token: { type: "string", secret: true, env: "SENTRY_TOKEN" },
+      },
+    });
+
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.url).toBe("https://mcp.example.com/acme/v1?region=us-east");
+    expect(res.headers).toEqual({
+      Authorization: "Bearer tok-super-secret",
+      "X-Region": "us-east",
+      "X-Env": "prod",
+    });
+    expect(res.envValues).toContain("tok-super-secret");
+
+    // Header names are never expanded (and invalid characters like ${...} in a header name are rejected as-is).
+    const badNameRes = expandProfileTemplates(
+      {
+        url: "https://mcp.example.com/mcp",
+        headers: { "X-${NO_EXPAND}": "literal" },
+        agentSelectable: true,
+      },
+      { NO_EXPAND: "BAD" },
+    );
+    expect(badNameRes.ok).toBe(false);
+    if (!badNameRes.ok) {
+      expect(badNameRes.invalidHeaders?.[0]?.headerName).toBe("X-${NO_EXPAND}");
+    }
+  });
+
+  it("allows http:// only for localhost, 127.0.0.1, and [::1], and rejects other http:// hosts", () => {
+    for (const okUrl of [
+      "https://mcp.sentry.dev/mcp",
+      "http://localhost:8080/mcp",
+      "http://127.0.0.1:8080/mcp",
+      "http://[::1]:8080/mcp",
+    ]) {
+      const res = expandProfileTemplates({ url: okUrl, agentSelectable: true }, {});
+      expect(res.ok, okUrl).toBe(true);
+    }
+
+    const badHost = expandProfileTemplates(
+      { url: "http://mcp.example.com/mcp", agentSelectable: true },
+      {},
+    );
+    expect(badHost.ok).toBe(false);
+    if (!badHost.ok) {
+      expect(badHost.invalidUrl).toContain("localhost");
+    }
+
+    const badScheme = expandProfileTemplates(
+      { url: "ftp://mcp.example.com/mcp", agentSelectable: true },
+      {},
+    );
+    expect(badScheme.ok).toBe(false);
+    if (!badScheme.ok) {
+      expect(badScheme.invalidUrl).toContain("ftp:");
+    }
+  });
+
+  it("rejects user:pass@ credentials in URLs", () => {
+    const res = expandProfileTemplates(
+      { url: "https://user:pass@mcp.example.com/mcp", agentSelectable: true },
+      {},
+    );
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.invalidUrl).toContain("user:pass@");
+    }
+  });
+
+  it("rejects invalid header values without ever echoing the expanded header value", () => {
+    const secret = "super-secret-token-xyz";
+    const res = expandProfileTemplates(
+      {
+        url: "https://mcp.example.com/mcp",
+        headers: { Authorization: "Bearer ${TOKEN}" },
+        agentSelectable: true,
+      },
+      { TOKEN: `${secret}\r\nX-Injected: 1` },
+    );
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.invalidHeaders).toHaveLength(1);
+      expect(res.invalidHeaders?.[0]?.headerName).toBe("Authorization");
+      expect(JSON.stringify(res)).not.toContain(secret);
+    }
+  });
 });
