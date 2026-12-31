@@ -9,8 +9,8 @@ simple-mcp is a small local MCP gateway. An agent adds **one** MCP entry. simple
 | Concept | Meaning |
 | --- | --- |
 | **Logical server** | A stable name, such as `chrome`, for one kind of MCP server. The model sees its tools as `chrome.<tool>`. |
-| **Profile** | One way to launch that server: command, arguments and environment. Examples: `headless`, or `my-chrome` (attach to your browser). Exactly one profile is active per server, per session. |
-| **Upstream** | A running MCP server process started from a profile. simple-mcp acts as an MCP *client* to it. |
+| **Profile** | One way to reach that server: either a local process (`command`, `args`, `env`) or a remote Streamable HTTP endpoint (`url`, `headers`). Examples: `headless`, `my-chrome`, or `remote`. Exactly one profile is active per server, per session, and one server can mix local and remote profiles. |
+| **Upstream** | A connected MCP server started from a profile — either a local child process (stdio) or a remote Streamable HTTP connection. simple-mcp acts as an MCP *client* to it. |
 | **Gateway** | The MCP *server* the agent talks to. It exposes 6 tools instead of every upstream tool. |
 | **Session** | One `simple-mcp serve` process. Agents spawn one per conversation, so each agent session has its own active profiles and upstreams. |
 | **Catalog** | An on-disk cache of each profile's tool list, so search works without starting anything. |
@@ -45,15 +45,15 @@ flowchart LR
         RUN[(run/session-*.json<br/>run/*.sock)]
     end
 
-    U1["Upstream: chrome-devtools-mcp<br/>(active profile)"]
-    U2["Upstream: other MCP server"]
+    U1["Upstream: local stdio server<br/>(active profile)"]
+    U2["Upstream: remote Streamable HTTP server<br/>(https://... + headers)"]
     CLI["simple-mcp CLI<br/>setup / install / add / init / list / check / schema / sessions / status / switch / set / env / index"]
 
     M <-- "stdio JSON-RPC<br/>6 gateway tools" --> G
     G --> S1 & S2
     G -. search / describe .-> CAT
     S1 <-- "stdio, started on first call" --> U1
-    S2 <-- stdio --> U2
+    S2 <-- "Streamable HTTP, connected on first call" --> U2
     S1 -. refresh after ready .-> CAT
     CLI <-- "JSON over Unix socket" --> C
     C --> G
@@ -70,22 +70,22 @@ flowchart LR
 | `src/config/config.ts` | Strict Zod schema for `.simple-mcp/config.toml` (`version: 1`, optional repo-only `useGlobal`, servers and profiles), server-by-server lenient loading, and layered global (`~/.simple-mcp/config.toml`) + optional repo discovery (`--config` folder/file, `$SIMPLE_MCP_CONFIG`, or parent-folder search up to the git repo root). Repo servers replace whole global servers with the same name, or a repo can set `useGlobal = false` to skip the global layer ([ADR 005](decisions/005-global-and-repo-config.md)). |
 | `src/config/list.ts` | Offline inspection for `simple-mcp list` (config files in use, per-server source, replaced global servers; never exposes `env` values). |
 | `src/config/env-file.ts` | Parses, loads, and safely updates `0600` `.env` files (`~/.simple-mcp/.env` and gitignored `.simple-mcp/.env`), checks gitignore/tracking status, and computes live-reload keys. |
-| `src/config/templates.ts` | Launch-time single-pass `${settings.<key>}`, `${VAR}`, and `${VAR:-default}` expansion in `args` and `env` (never `command`, never cached), precedence resolution (`override > process.env > repo .env > global .env > default`), and `sameLaunchSettings` comparison without exposing secret values. |
+| `src/config/templates.ts` | Launch-time single-pass `${settings.<key>}`, `${VAR}`, and `${VAR:-default}` expansion in `args`, `env`, `url`, and `headers` (never `command`, never cached), HTTPS/localhost and host-restriction validation for remote URLs, precedence resolution (`override > process.env > repo .env > global .env > default`), and `sameLaunchSettings` comparison without exposing secret values. |
 | `src/config/errors.ts` | Single setup-error format (`Problem`, `Where`, `Fix`, no-retry notice) shared by the gateway, `status`, and `check`. |
 | `src/config/schema.ts` | Generates `schema/v1.json` from the Zod schema for editor validation and `simple-mcp schema`. |
 | `src/config/init.ts` | Creates a commented starter `.simple-mcp/config.toml` (repo or `--global`) without overwriting existing files. |
-| `src/config/check.ts` | Offline validation for `simple-mcp check` across both global and repo configs (syntax, schema, unknown keys, missing env vars, missing commands), naming the file behind each problem. |
-| `src/catalog/catalog.ts` | Per-profile tool cache, keyed by a hash of `{command, args, env}`. Keyword search. Minimal argument validation (required fields, basic types, enums). |
+| `src/config/check.ts` | Offline validation for `simple-mcp check` across both global and repo configs (syntax, schema, unknown keys, missing env vars, remote URL/header rules, missing local commands) without making network requests, naming the file behind each problem. |
+| `src/catalog/catalog.ts` | Per-profile tool cache, keyed by a hash of unexpanded `{command, args, env}` (stdio) or `{url, headers}` (remote) so expanded secrets are never hashed. Keyword search. Minimal argument validation (required fields, basic types, enums). |
 | `src/proxy/gateway.ts` | The 6 gateway tools, generated `instructions`, `server.tool` namespacing, per-server `source` and declared `settings` in `status`, runtime `configure` / `use_profile` overrides, and per-call live reload across both global/repo config and `.env` files (edits, additions, removals, and keeping last valid servers alive with an error prefix if either file becomes unparseable). |
 | `src/proxy/supervisor-core.ts` | The supervisor actor's brain ([ADR 004](decisions/004-actor-supervisor.md)): a pure `step(state, msg) → [state, effects]` that owns every lifecycle rule (lazy start, backoff, switch, live `configChanged`, `configBroken` preserving the active profile, idle stop, close). No I/O. |
 | `src/proxy/supervisor.ts` | The actor's runtime, built on Effect: a mailbox read one message at a time, with effects run as fibers. Validates target profile setup before switching (refusing switches to profiles with unset env vars or missing commands). Each upstream is acquired in its own scope, so closing always terminates its process tree. |
-| `src/proxy/upstream.ts` | Starting an upstream through the SDK's `StdioClientTransport`; process-tree tracking and bounded termination. |
+| `src/proxy/upstream.ts` | Connecting to an upstream through the SDK's `StdioClientTransport` (local profiles, with process-tree tracking and bounded termination) or `StreamableHTTPClientTransport` (remote profiles, with header auth, secret redaction, and session termination on close). |
 | `src/proxy/proxy.ts` | The 0.2 single-server proxy (`serve <server>`), kept for comparison. |
 | `src/runtime/serve.ts` | Wires everything together. Background indexing on first run. Signal handling. |
 | `src/runtime/sessions.ts` | Session records, `sessions` listing, pruning dead sessions and reaping their leftovers. |
 | `src/runtime/control.ts` | Local management channel: one JSON request per connection over a Unix socket. |
 | `src/config/safe-write.ts` | Diff preview formatting, safe atomic file writes (refusing to write if the file changed after preview), user-only (`0700`/`0600`) backups, and automatic rollback if a multi-file write fails. |
-| `src/config/add.ts` | Plans `simple-mcp add <name> -- <command...>` edits to the closest repo config or global config, preserving comments and `${VAR}` templates. |
+| `src/config/add.ts` | Plans `simple-mcp add <name> -- <command...>` and `simple-mcp add <name> --url <url> [--header "Name: value"]` edits to the closest repo config or global config, preserving comments and `${VAR}` templates and refusing literal secrets. |
 | `src/config/install.ts` | Plans `simple-mcp install <harness-name>` user-level entries for `claude-code`, `codex` (including `env_vars` names), and `agy` using a pinned `npx` GitHub release URL (`buildServeEntry`), with existing-server warnings and no secret leakage. |
 | `src/config/setup.ts` | Pure planning logic for `simple-mcp setup`: discovers installed agents and their user/local servers, compares raw definitions before redaction to merge identical active stdio servers (converting `startup_timeout_sec` to `startTimeout` and leaving disabled, tool-limited, `tool_timeout_sec`, remote, conflicting, or unsafe inline-secret servers untouched), redacts secrets into distinct `${VAR}` names, plans surgical removals and pinned `simple-mcp` entries, and applies changes with backups and rollback. |
 | `src/cli/setup.ts` | Interactive prompts, single redacted preview, single confirmation, and non-interactive flags (`--yes`, `--agents`, `--folder-servers`) for `simple-mcp setup`. |
@@ -127,7 +127,7 @@ flowchart TB
     class YC yours
 ```
 
-**Cleanup rule:** simple-mcp only ever signals the process it spawned and that process's descendants, which it tracks when the upstream becomes ready and after each tool call. It never matches processes by name. A browser that an upstream merely *connects to* is not a descendant (its parent is launchd), so it is never touched. Before any signal, each PID is checked against its recorded start time, to guard against PID reuse.
+**Cleanup rule:** for local stdio profiles, simple-mcp only ever signals the process it spawned and that process's descendants, which it tracks when the upstream becomes ready and after each tool call. It never matches processes by name. A browser that an upstream merely *connects to* is not a descendant (its parent is launchd), so it is never touched. Before any signal, each PID is checked against its recorded start time, to guard against PID reuse. Remote HTTP profiles have no child process to track or signal; closing them terminates the HTTP session and closes the transport.
 
 ## Upstream lifecycle
 
@@ -336,11 +336,11 @@ Environment overrides: `SIMPLE_MCP_CONFIG` (config path; default `./simple-mcp.j
 - **Process signals** go only to verified descendants of processes simple-mcp started.
 - **A generic `call_tool` collapses client-side per-tool approvals,** so the gateway is the place to enforce policy (ADR 003).
 
-## Limitations (as of 0.3)
+## Limitations
 
-- Tools only: resources and prompts are not proxied. Upstreams are stdio only; HTTP upstreams are planned.
+- Tools only: resources and prompts are not proxied.
+- Remote upstreams support Streamable HTTP with static/templated headers; OAuth browser login, legacy SSE-only servers, and importing remote servers in `simple-mcp setup` are not supported yet.
 - Argument validation is minimal, not full JSON Schema validation.
 - PID tracking uses POSIX `ps`. On Windows, tree cleanup is a no-op.
 - Session records track PIDs only for the current upstream, so a retiring upstream isn't reaped after a SIGKILL of `serve` mid-switch.
 - `close()` can take up to `startTimeout` when an upstream is stuck starting.
-- Not yet tested in real Claude Code or Codex sessions. See the checklist in [spike-0.3.md](spike-0.3.md).
