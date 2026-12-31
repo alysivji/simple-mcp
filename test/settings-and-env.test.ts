@@ -14,7 +14,12 @@ import { checkLayeredConfig } from "../src/config/check.js";
 import { loadConfigLenient, loadLayeredConfig } from "../src/config/config.js";
 import { parseEnvFile, planEnvFileUpdate, updateEnvFileContent } from "../src/config/env-file.js";
 import { applySetupPlan, planSetup } from "../src/config/setup.js";
-import { expandProfileTemplates, resolveServerSettings } from "../src/config/templates.js";
+import {
+  expandProfileTemplates,
+  parseTemplate,
+  resolveServerSettings,
+} from "../src/config/templates.js";
+import { connectUpstream } from "../src/proxy/upstream.js";
 import { fixtureArgs } from "./fixtures/node-args.js";
 
 const run = promisify(execFile);
@@ -248,6 +253,103 @@ describe("declared settings schema, validation, and precedence", () => {
     expect(checkedIgnored.ok).toBe(true);
     expect(checkedIgnored.warnings).toHaveLength(0);
   });
+
+  it("handles parseTemplate edge cases cleanly without regexes", () => {
+    expect(parseTemplate("plain text")).toEqual([{ kind: "text", value: "plain text" }]);
+    expect(parseTemplate("${A}${B}")).toEqual([
+      { kind: "env", name: "A" },
+      { kind: "env", name: "B" },
+    ]);
+    expect(parseTemplate("${URL:-http://127.0.0.1:9222}")).toEqual([
+      { kind: "env", name: "URL", defaultValue: "http://127.0.0.1:9222" },
+    ]);
+    expect(parseTemplate("${settings.browser-url}")).toEqual([
+      { kind: "setting", key: "browser-url" },
+    ]);
+    // Unclosed, invalid identifier, and empty setting key stay literal text.
+    expect(parseTemplate("before ${UNCLOSED")).toEqual([
+      { kind: "text", value: "before " },
+      { kind: "text", value: "${UNCLOSED" },
+    ]);
+    expect(parseTemplate("${123} ${settings.} ${OK}")).toEqual([
+      { kind: "text", value: "${" },
+      { kind: "text", value: "123} " },
+      { kind: "text", value: "${" },
+      { kind: "text", value: "settings.} " },
+      { kind: "env", name: "OK" },
+    ]);
+  });
+
+  it("reports agent-actionable missing_setting and invalid_setting errors and redacts .env secrets from stderr", async () => {
+    const home = join(dir, "home");
+    const repo = join(dir, "repo");
+    await mkdir(join(home, ".simple-mcp"), { recursive: true });
+    await mkdir(join(repo, ".simple-mcp"), { recursive: true });
+
+    await writeFile(
+      join(repo, ".simple-mcp", ".env"),
+      "BAD_PORT=not-an-int\nMY_SECRET=ultra_secret_98765\n",
+    );
+    await writeFile(
+      join(repo, ".simple-mcp", "config.toml"),
+      [
+        "version = 1",
+        "[servers.app]",
+        'default = "main"',
+        "[servers.app.settings.browser_url]",
+        'description = "Remote browser URL"',
+        'env = "BROWSER_URL"',
+        "[servers.app.settings.port]",
+        'type = "integer"',
+        'env = "BAD_PORT"',
+        "[servers.app.profiles.main]",
+        `command = ${JSON.stringify(process.execPath)}`,
+        'args = ["--url", "${settings.browser_url}", "--port", "${settings.port}"]',
+      ].join("\n"),
+    );
+
+    const checked = await checkLayeredConfig(undefined, { cwd: repo, homeDir: home, env: {} });
+    expect(checked.ok).toBe(false);
+    const missingErr = checked.errors.find((e) => e.code === "missing_setting");
+    expect(missingErr).toBeDefined();
+    expect(missingErr?.agentActionable).toBe(true);
+    expect(missingErr?.fix).toContain('configure(server="app", settings={ "browser_url":');
+    const formattedMissing = checked.formatted.find((f) =>
+      f.includes('needs setting "browser_url"'),
+    );
+    expect(formattedMissing).toContain("configure tool");
+    expect(formattedMissing).not.toContain("Retrying will not help");
+
+    const invalidErr = checked.errors.find((e) => e.code === "invalid_setting");
+    expect(invalidErr).toBeDefined();
+    expect(invalidErr?.problem).toContain("expected an integer");
+
+    // Verify secret values from .env / secret settings are redacted if a failing process prints them to stderr.
+    await expect(
+      connectUpstream(
+        "main",
+        {
+          command: process.execPath,
+          args: ["-e", "console.error('boom ' + process.env.LEAKED); process.exit(2);"],
+          env: { LEAKED: "${settings.secret_key}" },
+          agentSelectable: true,
+        },
+        {
+          serverName: "app",
+          configPath: join(repo, ".simple-mcp", "config.toml"),
+          settings: {
+            secret_key: { type: "string", env: "MY_SECRET", secret: true },
+          },
+          repoEnv: { MY_SECRET: "ultra_secret_98765" },
+          env: {},
+        },
+      ),
+    ).rejects.toSatisfy((err: Error) => {
+      expect(err.message).toContain("[REDACTED]");
+      expect(err.message).not.toContain("ultra_secret_98765");
+      return true;
+    });
+  });
 });
 
 describe("gateway runtime configure, use_profile with settings, .env live reload, and CLI", () => {
@@ -322,6 +424,12 @@ describe("gateway runtime configure, use_profile with settings, .env live reload
         "[servers.fx.settings.mode]",
         'allowed = ["fast", "safe"]',
         'default = "fast"',
+        "[servers.fx.settings.extra_flag]",
+        'description = "Optional extra flag passed to fixture"',
+        'default = "--ok"',
+        "[servers.fx.settings.unused_in_main]",
+        'description = "Setting not referenced by main profile"',
+        'default = "noop"',
         "[servers.fx.settings.api_key]",
         'description = "Secret API key"',
         'env = "FX_API_KEY"',
@@ -331,7 +439,7 @@ describe("gateway runtime configure, use_profile with settings, .env live reload
         "agentSettable = false",
         "[servers.fx.profiles.main]",
         `command = ${JSON.stringify(process.execPath)}`,
-        `args = ${pArgs("${settings.label}:${settings.port}:${settings.mode}")}`,
+        `args = ${JSON.stringify([...fixtureArgs(profileFixture, "${settings.label}:${settings.port}:${settings.mode}"), "${settings.extra_flag}"])}`,
         "[servers.fx.profiles.remote]",
         `command = ${JSON.stringify(process.execPath)}`,
         `args = ${pArgs("remote:${settings.label}")}`,
@@ -454,6 +562,70 @@ describe("gateway runtime configure, use_profile with settings, .env live reload
     expect(swRes.isError).toBe(false);
     const afterSw = await callGateway(client, "call_tool", { name: "fx.whoami" });
     expect(afterSw.text).toBe("remote:one-shot");
+  });
+
+  it("handles stopped-server lazy configure, no-op configure without restart, and rollback on failed configure", async () => {
+    const client = await connectGateway();
+
+    // 1. Configure while stopped: does NOT spawn the upstream
+    const lazyCfg = await callGateway(client, "configure", {
+      server: "fx",
+      settings: { label: "pre-set" },
+    });
+    expect(lazyCfg.isError).toBe(false);
+    expect(JSON.parse(lazyCfg.text)).toMatchObject({ restarted: false });
+    const stBefore = JSON.parse((await callGateway(client, "status")).text);
+    expect(stBefore.servers.fx.state).toBe("stopped");
+
+    // First call_tool lazily starts with the pre-set override
+    expect((await callGateway(client, "call_tool", { name: "fx.whoami" })).text).toBe(
+      "pre-set:3000:fast",
+    );
+    const pid1 = (await callGateway(client, "call_tool", { name: "fx.pid" })).text;
+
+    // 2. Configure a setting not referenced by the active profile: no restart, same PID
+    const noopCfg = await callGateway(client, "configure", {
+      server: "fx",
+      settings: { unused_in_main: "changed" },
+    });
+    expect(noopCfg.isError).toBe(false);
+    expect(JSON.parse(noopCfg.text)).toMatchObject({ restarted: false });
+    const pidAfterNoop = (await callGateway(client, "call_tool", { name: "fx.pid" })).text;
+    expect(pidAfterNoop).toBe(pid1);
+
+    // 3. Configure with a flag (`--fail`) that crashes startup: rejects AND rolls back to old PID & override
+    const failCfg = await callGateway(client, "configure", {
+      server: "fx",
+      settings: { label: "broken", extra_flag: "--fail" },
+    });
+    expect(failCfg.isError).toBe(true);
+
+    const pidAfterFail = (await callGateway(client, "call_tool", { name: "fx.pid" })).text;
+    expect(pidAfterFail).toBe(pid1);
+    expect((await callGateway(client, "call_tool", { name: "fx.whoami" })).text).toBe(
+      "pre-set:3000:fast",
+    );
+  });
+
+  it("supports CLI env set --global, env unset, and warns when repo .env is not gitignored", async () => {
+    // Global set + unset
+    const gSet = await cli("env", "set", "--global", "GLOBAL_KEY=global_val");
+    expect(gSet.stdout).toContain("GLOBAL_KEY");
+    expect(gSet.stdout).not.toContain("global_val");
+    const globalEnvFile = join(home, ".simple-mcp", ".env");
+    expect(await readFile(globalEnvFile, "utf8")).toContain("GLOBAL_KEY=global_val");
+    expect((await stat(globalEnvFile)).mode & 0o777).toBe(0o600);
+
+    await cli("env", "unset", "--global", "GLOBAL_KEY");
+    expect(await readFile(globalEnvFile, "utf8")).not.toContain("GLOBAL_KEY");
+
+    // Repo set warns on stderr when .simple-mcp/.env is not in .gitignore
+    await writeFile(join(repo, ".gitignore"), "");
+    const rSet = await cli("env", "set", "REPO_KEY=repo_val");
+    expect(rSet.stderr).toContain("not in .gitignore");
+
+    await cli("env", "unset", "REPO_KEY");
+    expect(await readFile(join(repo, ".simple-mcp", ".env"), "utf8")).not.toContain("REPO_KEY");
   });
 
   it("saves imported secrets to ~/.simple-mcp/.env (0600) when setup enables saveSecretsToEnv", async () => {
