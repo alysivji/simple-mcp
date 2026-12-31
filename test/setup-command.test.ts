@@ -433,11 +433,7 @@ describe("setup agent edits and idempotency", () => {
     expect(claudeMcp["simple-mcp"]).toMatchObject({
       type: "stdio",
       command: "npx",
-      args: [
-        "-y",
-        "https://github.com/alysivji/simple-mcp/releases/download/v0.1.0/simple-mcp.tgz",
-        "serve",
-      ],
+      args: ["-y", "@simple-mcp/cli@0.1.0", "serve"],
     });
     const proj = (claudeAfter.projects as Record<string, Record<string, unknown>>)[repoDir];
     expect(proj?.allowedTools).toEqual(["Read"]);
@@ -477,7 +473,7 @@ describe("setup agent edits and idempotency", () => {
     expect(upgradePlan.configChanges).toHaveLength(0);
     expect(upgradePlan.agentChanges).toHaveLength(2);
     for (const change of upgradePlan.agentChanges) {
-      expect(change.after).toContain("v0.2.0/simple-mcp.tgz");
+      expect(change.after).toContain("@simple-mcp/cli@0.2.0");
     }
   });
 });

@@ -16,10 +16,11 @@ import { spliceMcpServerEntry } from "./json-edit.js";
 import { hasChanges, type PlannedFileChange } from "./safe-write.js";
 import { extractTemplateVarNames } from "./templates.js";
 
-export const RELEASE_REPO = "alysivji/simple-mcp";
+export const PACKAGE_NAME = "@simple-mcp/cli";
 
-export function releaseTarballUrl(pkgVersion: string = version): string {
-  return `https://github.com/${RELEASE_REPO}/releases/download/v${pkgVersion}/simple-mcp.tgz`;
+/** npm package spec pinned to a version, e.g. `@simple-mcp/cli@0.1.0`. */
+export function packageSpec(pkgVersion: string = version): string {
+  return `${PACKAGE_NAME}@${pkgVersion}`;
 }
 
 export function buildServeEntry(pkgVersion: string = version): {
@@ -28,7 +29,7 @@ export function buildServeEntry(pkgVersion: string = version): {
 } {
   return {
     command: "npx",
-    args: ["-y", releaseTarballUrl(pkgVersion), "serve"],
+    args: ["-y", packageSpec(pkgVersion), "serve"],
   };
 }
 

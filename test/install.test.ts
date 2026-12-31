@@ -6,11 +6,11 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseHeaderArg, planAddServer } from "../src/config/add.js";
-import { buildServeEntry, releaseTarballUrl } from "../src/config/install.js";
+import { buildServeEntry, packageSpec } from "../src/config/install.js";
 import { version } from "../src/version.js";
 
 const expectedServe = buildServeEntry();
-const expectedUrl = releaseTarballUrl(version);
+const expectedSpec = packageSpec(version);
 
 const run = promisify(execFile);
 const bin = fileURLToPath(new URL("../dist/cli/main.js", import.meta.url));
@@ -188,7 +188,7 @@ env = { TOKEN = "\${API_SECRET}" }
     expect(updated).toContain('model = "o3"');
     expect(updated).toContain("[mcp_servers.tilt]");
     expect(updated).toContain('command = "npx"');
-    expect(updated).toContain(`args = ["-y", "${expectedUrl}", "serve"]`);
+    expect(updated).toContain(`args = ["-y", "${expectedSpec}", "serve"]`);
     expect(updated).toContain('env_vars = ["API_SECRET", "CHROME_URL", "EXISTING_VAR"]');
     expect(updated).not.toContain("real-secret-never-shown");
 

@@ -11,7 +11,7 @@ Work through small PRs. This Markdown backlog is the planning source of truth fo
 - [x] Establish an uncomplicated source layout (config, runtime, proxy, CLI, TUI; create directories when needed).
 - [x] Confirm license and npm namespace with the maintainer before publishing; no release is needed for the spike. (MIT confirmed; scope deferred until first publish.)
 
-See [ADR 002](decisions/002-bootstrap-tooling.md) for the tooling choices. License is MIT; package is `@simple-mcp/cli` (npm org `simple-mcp`) (distributed first via GitHub release tarball `simple-mcp.tgz` through `npx`, with npm publishing later).
+See [ADR 002](decisions/002-bootstrap-tooling.md) for the tooling choices. License is MIT; package is `@simple-mcp/cli` on npm (npm org `simple-mcp`); the CLI command is `simple-mcp`.
 
 **Done when:** a clean checkout can install reproducibly, typecheck, build, run tests, and execute a basic CLI command. No production logic or registry integration needed.
 
