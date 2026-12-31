@@ -46,10 +46,15 @@ const KNOWN_SECRET_VALUE_RE =
   /^(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|gho_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|glpat-[A-Za-z0-9_-]{10,}|npm_[A-Za-z0-9]{10,}|(?:[A-Za-z0-9_-]+-)?Bearer\s+\S+|Basic\s+\S+)/i;
 
 const URL_EMBEDDED_CREDENTIALS_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i;
-const LEADING_AUTH_SCHEME_RE = /^[A-Za-z0-9_-]+\s+$/;
-const SCHEME_ONLY_RE = /^[A-Za-z0-9_-]+$/;
+const KNOWN_AUTH_SCHEME_RE =
+  /^(?:Bearer|Basic|Token|ApiKey|Api-Key|Digest|[A-Za-z0-9_-]+-Bearer)$/i;
+const LEADING_SCHEME_WORD_RE = /^([A-Za-z0-9_-]+)\s+$/;
 const COOKIE_TEMPLATE_RE =
   /^\s*[A-Za-z0-9_.-]+\s*=\s*__T__(?:\s*;\s*[A-Za-z0-9_.-]+\s*=\s*__T__)*\s*;?\s*$/;
+
+function isKnownAuthScheme(word: string): boolean {
+  return KNOWN_AUTH_SCHEME_RE.test(word);
+}
 
 function hasTemplateExpression(value: string): boolean {
   return parseTemplate(value).some((t) => t.kind !== "text");
@@ -73,13 +78,11 @@ function isAllowedCredentialHeaderTemplate(headerName: string, tokens: TemplateT
   if (tokens.length === 1 && tokens[0]?.kind !== "text") {
     return true;
   }
-  if (
-    tokens.length === 2 &&
-    tokens[0]?.kind === "text" &&
-    LEADING_AUTH_SCHEME_RE.test(tokens[0].value) &&
-    tokens[1]?.kind !== "text"
-  ) {
-    return true;
+  if (tokens.length === 2 && tokens[0]?.kind === "text" && tokens[1]?.kind !== "text") {
+    const leadingMatch = LEADING_SCHEME_WORD_RE.exec(tokens[0].value);
+    if (leadingMatch?.[1] && isKnownAuthScheme(leadingMatch[1])) {
+      return true;
+    }
   }
   return false;
 }
@@ -183,7 +186,7 @@ function assertNoLiteralSecretsInRemote(
       isSecretHeader &&
       (trimmed === "" ||
         ((lowerName === "authorization" || lowerName === "proxy-authorization") &&
-          SCHEME_ONLY_RE.test(trimmed)))
+          isKnownAuthScheme(trimmed)))
     ) {
       const exampleVal =
         trimmed !== ""
@@ -200,7 +203,9 @@ function assertNoLiteralSecretsInRemote(
     const looksSecret = isSecretHeader || KNOWN_SECRET_VALUE_RE.test(headerValue);
     if (looksSecret && !isAllowedCredentialHeaderTemplate(headerName, tokens)) {
       const schemeMatch = /^([A-Za-z0-9_-]+)\s+\S+/.exec(trimmed);
-      const exampleVal = schemeMatch ? `${schemeMatch[1]} \${${varName}}` : `\${${varName}}`;
+      const scheme = schemeMatch?.[1];
+      const exampleVal =
+        scheme && isKnownAuthScheme(scheme) ? `${scheme} \${${varName}}` : `\${${varName}}`;
       throw new Error(
         `Refusing to write a literal secret for header "${headerName}" into config.toml. Save it first with \`${envSetPrefix} ${varName}=<value>\` and pass \`--header '${headerName}: ${exampleVal}'\` using single quotes so the shell does not expand \`\${${varName}}\`.`,
       );

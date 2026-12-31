@@ -595,4 +595,54 @@ describe("planAddServer (remote servers)", () => {
     expect(errMsg).toContain("--header 'Authorization: Sentry-Bearer ${SENTRY_TOKEN}'");
     expect(errMsg).not.toContain("literal-secret-999");
   });
+
+  it("refuses bare tokens and unknown scheme words without repeating the secret", async () => {
+    const refusedValues = ["lin_api_LITSECRET", "LITSECRET ${T}", "LITSECRET other"];
+    for (const value of refusedValues) {
+      let errMsg = "";
+      try {
+        await planAddServer({
+          name: "linear",
+          url: "https://mcp.example.com/mcp",
+          headers: { Authorization: value },
+          cwd: repo,
+          env: { HOME: home },
+        });
+      } catch (err) {
+        errMsg = err instanceof Error ? err.message : String(err);
+      }
+      expect(errMsg).toContain("Refusing to write a literal secret");
+      expect(errMsg).toContain("--header 'Authorization: ${LINEAR_TOKEN}'");
+      expect(errMsg).not.toContain("LITSECRET");
+    }
+  });
+
+  it("accepts known auth schemes (case-insensitive) and bare templates, and hints on scheme-only", async () => {
+    const accepted = ["Bearer ${T}", "bearer ${T}", "Sentry-Bearer ${T}", "Token ${T}", "${T}"];
+    for (const [idx, value] of accepted.entries()) {
+      const plan = await planAddServer({
+        name: `ok${idx}`,
+        url: "https://mcp.example.com/mcp",
+        headers: { Authorization: value },
+        cwd: repo,
+        env: { HOME: home },
+      });
+      expect(plan.change.after).toContain(`Authorization = "${value}"`);
+    }
+
+    let errMsg = "";
+    try {
+      await planAddServer({
+        name: "sentry",
+        url: "https://mcp.sentry.dev/mcp",
+        headers: { Authorization: "Sentry-Bearer" },
+        cwd: repo,
+        env: { HOME: home },
+      });
+    } catch (err) {
+      errMsg = err instanceof Error ? err.message : String(err);
+    }
+    expect(errMsg).toMatch(/shell probably expanded an unset variable/i);
+    expect(errMsg).toContain("--header 'Authorization: Sentry-Bearer ${SENTRY_TOKEN}'");
+  });
 });
