@@ -234,21 +234,52 @@ function extractPostRequestId(init?: RequestInit): string | number | undefined {
   return undefined;
 }
 
+function getHeaderValue(headers: RequestInit["headers"], name: string): string | undefined {
+  if (!headers) return undefined;
+  const target = name.toLowerCase();
+  if (headers instanceof Headers) {
+    return headers.get(name) ?? undefined;
+  }
+  if (Array.isArray(headers)) {
+    for (const [k, v] of headers) {
+      if (k.toLowerCase() === target) return v;
+    }
+    return undefined;
+  }
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === target && typeof v === "string") return v;
+  }
+  return undefined;
+}
+
 /**
  * Wrap `fetch` so that if a POST response returns `text/event-stream` and the
  * stream breaks or closes before delivering a JSON-RPC result for that request:
  * - When no SSE `id:` priming event was sent, fail the request immediately (the SDK will not resume it).
- * - When an SSE `id:` was sent, mark the request as resuming so it fails if SDK reconnection exhausts retries.
+ * - When an SSE `id:` was sent, mark the request as resuming so it fails if SDK reconnection
+ *   receives 405 Method Not Allowed or exhausts retries.
  * Standalone background GET SSE streams have no POST request ID and are never affected.
  */
 function createSseMonitoringFetch(hooks: {
   onStreamDropped: (requestId: string | number, err: Error) => void;
   onResumableStreamEnded: (requestId: string | number) => void;
+  onResumeUnsupported: () => void;
   onResponseReceived: (requestId: string | number) => void;
 }): FetchLike {
   return async (input, init) => {
+    const method = (init?.method ?? "GET").toUpperCase();
     const requestId = extractPostRequestId(init);
     const response = await fetch(input, init);
+
+    if (
+      method === "GET" &&
+      response.status === 405 &&
+      getHeaderValue(init?.headers, "last-event-id") !== undefined
+    ) {
+      hooks.onResumeUnsupported();
+      return response;
+    }
+
     if (
       requestId === undefined ||
       !response.ok ||
@@ -261,6 +292,8 @@ function createSseMonitoringFetch(hooks: {
     const upstreamReader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
+    let pendingEventId = "";
+    let hasDataLine = false;
     let hasEventId = false;
     let receivedResponse = false;
 
@@ -269,9 +302,18 @@ function createSseMonitoringFetch(hooks: {
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() ?? "";
       for (const line of lines) {
+        if (line === "") {
+          // End of SSE event block: per SSE spec, an event is only dispatched if it had a data: line.
+          if (hasDataLine && pendingEventId.length > 0) {
+            hasEventId = true;
+          }
+          hasDataLine = false;
+          continue;
+        }
         if (line.startsWith("id:")) {
-          if (line.slice(3).trim().length > 0) hasEventId = true;
+          pendingEventId = line.slice(3).trim();
         } else if (line.startsWith("data:")) {
+          hasDataLine = true;
           const payload = line.slice(5).trim();
           if (!payload) continue;
           try {
@@ -757,10 +799,28 @@ export async function connectUpstream(
       });
     };
 
+    const takeDroppedStreamError = (err: unknown): Error | undefined => {
+      if (!(err instanceof Error) || droppedStreamErrors.size === 0) return undefined;
+      for (const [sentinel, droppedErr] of droppedStreamErrors.entries()) {
+        if (err.message.includes(sentinel)) {
+          droppedStreamErrors.delete(sentinel);
+          return droppedErr;
+        }
+      }
+      return undefined;
+    };
+
     const monitoredFetch = createSseMonitoringFetch({
       onStreamDropped: (requestId, err) => failDroppedRequest(requestId, err),
       onResumableStreamEnded: (requestId) => {
         resumingRequests.add(requestId);
+      },
+      onResumeUnsupported: () => {
+        if (resumingRequests.size === 0) return;
+        const err = new Error("SSE stream resumption is not supported by the server (405)");
+        for (const reqId of [...resumingRequests]) {
+          failDroppedRequest(reqId, err);
+        }
       },
       onResponseReceived: (requestId) => {
         resumingRequests.delete(requestId);
@@ -800,23 +860,46 @@ export async function connectUpstream(
       await connectRemote();
     } catch (err) {
       await runWithTimeout(() => client.close(), graceMs);
+      const droppedStreamErr = takeDroppedStreamError(err);
       throw new Error(
-        formatRemoteError(err, {
+        formatRemoteError(droppedStreamErr ?? err, {
           url: expanded.url,
           envValues: expanded.envValues,
           phase: "connect",
           timedOut,
+          ...(droppedStreamErr ? { droppedStream: true } : {}),
           ...(opts?.startTimeoutMs !== undefined ? { timeoutMs: opts.startTimeoutMs } : {}),
         }),
       );
     }
+
+    const remoteUrl = expanded.url;
+    const origListTools = client.listTools.bind(client);
+    client.listTools = async (...args) => {
+      try {
+        return await origListTools(...args);
+      } catch (err) {
+        const droppedStreamErr = takeDroppedStreamError(err);
+        if (droppedStreamErr) {
+          throw new Error(
+            formatRemoteError(droppedStreamErr, {
+              url: remoteUrl,
+              envValues: expanded.envValues,
+              phase: "call",
+              droppedStream: true,
+            }),
+          );
+        }
+        throw err;
+      }
+    };
 
     const upstream: RemoteUpstream = {
       kind: "remote",
       profile: name,
       client,
       transport,
-      url: expanded.url,
+      url: remoteUrl,
       shutdownGraceMs: graceMs,
       defaultedVars: expanded.defaulted,
       envValues: expanded.envValues,
@@ -830,16 +913,7 @@ export async function connectUpstream(
           }
         }
       },
-      takeDroppedStreamError(err: unknown): Error | undefined {
-        if (!(err instanceof Error) || droppedStreamErrors.size === 0) return undefined;
-        for (const [sentinel, droppedErr] of droppedStreamErrors.entries()) {
-          if (err.message.includes(sentinel)) {
-            droppedStreamErrors.delete(sentinel);
-            return droppedErr;
-          }
-        }
-        return undefined;
-      },
+      takeDroppedStreamError,
     };
     return upstream;
   }
