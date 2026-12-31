@@ -346,6 +346,26 @@ export function resolveServerSettings(
 
 const LOCALHOST_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const SECRET_HEADER_NAME_RE =
+  /(?:key|token|secret|pass|pwd|auth|cred|private|cookie|session|jwt|bearer|pat|sig)/i;
+
+function collectSensitiveHeaderValues(
+  headerName: string,
+  expandedVal: string,
+  out: string[],
+): void {
+  if (!SECRET_HEADER_NAME_RE.test(headerName)) return;
+  const trimmed = expandedVal.trim();
+  if (trimmed.length === 0) return;
+  out.push(expandedVal);
+  const spaceIdx = trimmed.indexOf(" ");
+  if (spaceIdx > 0) {
+    const credential = trimmed.slice(spaceIdx + 1).trim();
+    if (credential.length > 0) {
+      out.push(credential);
+    }
+  }
+}
 
 /**
  * Validate an expanded remote profile URL.
@@ -592,9 +612,7 @@ export function expandProfileTemplates(
           invalidHeaders.push({ headerName, reason: err });
         } else {
           resolvedHeaders[headerName] = expandedVal;
-          if (expandedVal.length > 0) {
-            envValues.push(expandedVal);
-          }
+          collectSensitiveHeaderValues(headerName, expandedVal, envValues);
         }
       }
     }

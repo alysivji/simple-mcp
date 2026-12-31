@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { cacheFilePath, profileCacheKey, writeCachedTools } from "../src/catalog/catalog.js";
 import type { Profile } from "../src/config/config.js";
 import { expandProfileTemplates, sameLaunchSettings } from "../src/config/templates.js";
+import { redactEnvValues } from "../src/proxy/upstream.js";
 
 let dir: string;
 const origCacheDir = process.env.SIMPLE_MCP_CACHE_DIR;
@@ -294,5 +295,51 @@ describe("expandProfileTemplates (remote url and headers)", () => {
       expect(res.invalidHeaders?.[0]?.headerName).toBe("Authorization");
       expect(JSON.stringify(res)).not.toContain(secret);
     }
+  });
+
+  it("redacts literal and expanded credential headers (with and without scheme) without redacting non-secret headers", () => {
+    const profile: Profile = {
+      url: "https://mcp.example.com/mcp",
+      headers: {
+        Authorization: "Bearer sk-literal-123",
+        "X-Sentry-Auth": "Sentry-Bearer sntrys-literal-456",
+        "Proxy-Authorization": "Bearer ${ENV_TOK}",
+        "X-Api-Token": "Sentry-Bearer ${settings.secret_tok}",
+        "X-Version": "1",
+      },
+      agentSelectable: true,
+    };
+
+    const res = expandProfileTemplates(profile, {
+      env: { ENV_TOK: "env-tok-789", SECRET_TOK_ENV: "setting-tok-000" },
+      settings: {
+        secret_tok: { type: "string", secret: true, env: "SECRET_TOK_ENV" },
+      },
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+
+    // Literal Bearer and Sentry-Bearer tokens are redacted both with and without scheme.
+    expect(redactEnvValues("failed: Bearer sk-literal-123", res.envValues)).toBe(
+      "failed: [REDACTED]",
+    );
+    expect(redactEnvValues("echoed sk-literal-123", res.envValues)).toBe("echoed [REDACTED]");
+    expect(redactEnvValues("failed: Sentry-Bearer sntrys-literal-456", res.envValues)).toBe(
+      "failed: [REDACTED]",
+    );
+    expect(redactEnvValues("echoed sntrys-literal-456", res.envValues)).toBe("echoed [REDACTED]");
+
+    // Tokens from ${VAR} and secret settings are redacted both with and without scheme.
+    expect(redactEnvValues("failed: Bearer env-tok-789", res.envValues)).toBe("failed: [REDACTED]");
+    expect(redactEnvValues("echoed env-tok-789", res.envValues)).toBe("echoed [REDACTED]");
+    expect(redactEnvValues("failed: Sentry-Bearer setting-tok-000", res.envValues)).toBe(
+      "failed: [REDACTED]",
+    );
+    expect(redactEnvValues("echoed setting-tok-000", res.envValues)).toBe("echoed [REDACTED]");
+
+    // Harmless literal header values like X-Version = "1" are not redacted.
+    expect(redactEnvValues("found 11 issues in 2021", res.envValues)).toBe(
+      "found 11 issues in 2021",
+    );
   });
 });
