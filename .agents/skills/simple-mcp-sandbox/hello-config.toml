@@ -1,0 +1,19 @@
+# Sandbox hello-world config. sandbox.sh fills in @SANDBOX@ and @REGISTRY@.
+version = 1
+
+[servers.hello]
+default = "english"
+description = "Hello-world MCP server from the sandbox registry"
+
+[servers.hello.profiles.english]
+description = "Greets in English"
+command = "npx"
+args = ["-y", "@sandbox/hello-mcp@0.0.0", "english"]
+env = { npm_config_registry = "@REGISTRY@", npm_config_cache = "@SANDBOX@/npm-cache", NPM_CONFIG_USERCONFIG = "@SANDBOX@/.npmrc" }
+
+[servers.hello.profiles.pirate]
+description = "Greets like a pirate"
+agentSelectable = true
+command = "npx"
+args = ["-y", "@sandbox/hello-mcp@0.0.0", "pirate"]
+env = { npm_config_registry = "@REGISTRY@", npm_config_cache = "@SANDBOX@/npm-cache", NPM_CONFIG_USERCONFIG = "@SANDBOX@/.npmrc" }
