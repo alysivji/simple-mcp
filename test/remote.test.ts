@@ -13,9 +13,11 @@ import type { ServerConfig } from "../src/config/config.js";
 import { createServerSupervisor, type ServerSupervisor } from "../src/proxy/supervisor.js";
 import { connectUpstream, terminateUpstream } from "../src/proxy/upstream.js";
 import { type HttpMcpFixture, startHttpMcpFixture } from "./fixtures/http-mcp-server.js";
+import { fixtureArgs } from "./fixtures/node-args.js";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const bin = join(root, "dist/cli/main.js");
+const profileFixture = join(root, "test/fixtures/profile-server.ts");
 
 const fixtures: HttpMcpFixture[] = [];
 const supervisors: ServerSupervisor[] = [];
@@ -390,5 +392,147 @@ describe("remote Streamable HTTP upstreams", () => {
     const initCountAfter = fixture.requests.filter((r) => r.mcpMethod === "initialize").length;
     expect(initCountAfter).toBe(initCountBefore);
     expect(sup.status().state).toBe("ready");
+  });
+
+  it("disconnects an idle remote server after idleTimeout and reconnects on the next call", async () => {
+    const fixture = await startFixture({ profileId: "idle-remote" });
+    const sup = trackSupervisor(
+      createServerSupervisor("rem", {
+        default: "main",
+        idleTimeout: 100,
+        profiles: { main: { url: fixture.url, agentSelectable: true } },
+      }),
+    );
+
+    expect(await textOf(sup, "whoami")).toBe("idle-remote");
+    expect(sup.status().state).toBe("ready");
+
+    // Wait for idle timeout + terminateSession.
+    const deadline = Date.now() + 2_000;
+    while (sup.status().state !== "stopped" && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(sup.status().state).toBe("stopped");
+    expect(fixture.requests.some((r) => r.method === "DELETE")).toBe(true);
+
+    // Next call reconnects cleanly.
+    const initBefore = fixture.requests.filter((r) => r.mcpMethod === "initialize").length;
+    expect(await textOf(sup, "whoami")).toBe("idle-remote");
+    expect(fixture.requests.filter((r) => r.mcpMethod === "initialize").length).toBeGreaterThan(
+      initBefore,
+    );
+    expect(sup.status().state).toBe("ready");
+  });
+
+  it("reconnects on live reload of URL, headers, and settings", async () => {
+    const fixture1 = await startFixture({ profileId: "remote-1" });
+    const fixture2 = await startFixture({ profileId: "remote-2" });
+
+    const baseConfig: ServerConfig = {
+      default: "main",
+      settings: {
+        tag: { type: "string", default: "v1", secret: false },
+      },
+      profiles: {
+        main: {
+          url: fixture1.url,
+          headers: { "X-Tag": "${settings.tag}", "X-Mode": "initial" },
+          agentSelectable: true,
+        },
+      },
+    };
+
+    const sup = trackSupervisor(createServerSupervisor("rem", baseConfig));
+    expect(await textOf(sup, "whoami")).toBe("remote-1");
+    expect(JSON.parse(await textOf(sup, "echo_headers"))["x-tag"]).toBe("v1");
+    expect(JSON.parse(await textOf(sup, "echo_headers"))["x-mode"]).toBe("initial");
+
+    // 1. Live reload headers.
+    const headerReload = await sup.updateConfig({
+      ...baseConfig,
+      profiles: {
+        main: {
+          url: fixture1.url,
+          headers: { "X-Tag": "${settings.tag}", "X-Mode": "updated" },
+          agentSelectable: true,
+        },
+      },
+    });
+    expect(headerReload.restarted).toBe(true);
+    expect(JSON.parse(await textOf(sup, "echo_headers"))["x-mode"]).toBe("updated");
+
+    // 2. Live reload URL to fixture2.
+    const urlReload = await sup.updateConfig({
+      ...baseConfig,
+      profiles: {
+        main: {
+          url: fixture2.url,
+          headers: { "X-Tag": "${settings.tag}", "X-Mode": "updated" },
+          agentSelectable: true,
+        },
+      },
+    });
+    expect(urlReload.restarted).toBe(true);
+    expect(await textOf(sup, "whoami")).toBe("remote-2");
+
+    // 3. Runtime setting change via configure().
+    const cfgRes = await sup.configure({ tag: "v2" }, { fromAgent: true });
+    expect(cfgRes.restarted).toBe(true);
+    expect(JSON.parse(await textOf(sup, "echo_headers"))["x-tag"]).toBe("v2");
+  });
+
+  it("switches between local and remote profiles in both directions and rolls back on failure", async () => {
+    const remoteFixture = await startFixture({ profileId: "remote-p" });
+    const badRemoteFixture = await startFixture({ profileId: "bad-remote" });
+    badRemoteFixture.setFault({ kind: "status", status: 401, body: "Unauthorized" });
+
+    const config: ServerConfig = {
+      default: "local",
+      profiles: {
+        local: {
+          command: process.execPath,
+          args: fixtureArgs(profileFixture, "local-p"),
+          agentSelectable: true,
+        },
+        remote: {
+          url: remoteFixture.url,
+          agentSelectable: true,
+        },
+        badRemote: {
+          url: badRemoteFixture.url,
+          agentSelectable: true,
+        },
+        badLocal: {
+          command: process.execPath,
+          args: fixtureArgs(profileFixture, "bad-local", "--fail"),
+          agentSelectable: true,
+        },
+      },
+    };
+
+    const sup = trackSupervisor(createServerSupervisor("mix", config));
+
+    // Start on local.
+    expect(await textOf(sup, "whoami")).toBe("local-p");
+
+    // Failed switch local -> badRemote leaves local working.
+    await expect(sup.switchProfile("badRemote", { fromAgent: true })).rejects.toThrow(/401/);
+    expect(sup.status().active).toBe("local");
+    expect(await textOf(sup, "whoami")).toBe("local-p");
+
+    // Switch local -> remote.
+    await sup.switchProfile("remote", { fromAgent: true });
+    expect(sup.status().active).toBe("remote");
+    expect(await textOf(sup, "whoami")).toBe("remote-p");
+
+    // Failed switch remote -> badLocal leaves remote working.
+    await expect(sup.switchProfile("badLocal", { fromAgent: true })).rejects.toThrow();
+    expect(sup.status().active).toBe("remote");
+    expect(await textOf(sup, "whoami")).toBe("remote-p");
+
+    // Switch remote -> local.
+    await sup.switchProfile("local", { fromAgent: true });
+    expect(sup.status().active).toBe("local");
+    expect(await textOf(sup, "whoami")).toBe("local-p");
   });
 });
