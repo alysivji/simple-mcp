@@ -125,6 +125,10 @@ export function applyOverridesPatch(
   return next;
 }
 
+function changedSettings(current: Record<string, string>, patch: Record<string, string | null>) {
+  return Object.keys(patch).filter((key) => current[key] !== (patch[key] ?? undefined));
+}
+
 // ---------------------------------------------------------------- messages
 
 export type Msg =
@@ -279,6 +283,7 @@ class Transition {
 
     if (s.current === null) {
       // Nothing running: update lazily without spawning.
+      const changed = changedSettings(s.overrides, req.overridesPatch ?? {});
       s.active = targetProfile;
       s.overrides = nextOverrides;
       this.clearFailure();
@@ -290,20 +295,21 @@ class Transition {
       return this.resolve(
         req.id,
         hasOverridePatch
-          ? { from, to: targetProfile, restarted: false, overrides: { ...nextOverrides } }
+          ? { from, to: targetProfile, restarted: false, changedSettings: changed }
           : { from, to: targetProfile },
       );
     }
 
     // Running, same profile, and final launch settings didn't change: commit without restarting.
     if (targetProfile === from && req.launchChanged === false) {
+      const changed = changedSettings(s.overrides, req.overridesPatch ?? {});
       s.overrides = nextOverrides;
       this.log(`updated settings for ${this.config.serverName} (no restart needed)`);
       return this.resolve(req.id, {
         from,
         to: targetProfile,
         restarted: false,
-        overrides: { ...nextOverrides },
+        changedSettings: changed,
       });
     }
 
@@ -457,6 +463,7 @@ class Transition {
 
     if (s.switching?.gen === gen) {
       const sw = s.switching;
+      const changed = changedSettings(s.overrides, sw.overridesPatch ?? {});
       s.switching = null;
       const previous = s.current;
       s.active = sw.targetProfile;
@@ -477,7 +484,7 @@ class Transition {
               from: sw.from,
               to: sw.targetProfile,
               restarted: true,
-              overrides: { ...sw.nextOverrides },
+              changedSettings: changed,
             }
           : { from: sw.from, to: sw.targetProfile },
       );
