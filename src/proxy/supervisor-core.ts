@@ -155,7 +155,7 @@ export type Msg =
   | { type: "started"; gen: number }
   | { type: "startFailed"; gen: number; error: string }
   | { type: "exited"; gen: number; reason: string }
-  | { type: "callDone"; gen: number; id: string; ok: boolean }
+  | { type: "callDone"; gen: number; id: string; ok: boolean; connectionLost?: string }
   | { type: "idleTimeout"; gen: number }
   | { type: "terminated"; gen: number };
 
@@ -224,7 +224,7 @@ class Transition {
       case "exited":
         return this.exited(msg.gen, msg.reason);
       case "callDone":
-        return this.callDone(msg.gen, msg.id, msg.ok);
+        return this.callDone(msg.gen, msg.id, msg.ok, msg.connectionLost);
       case "idleTimeout":
         return this.idleTimeout(msg.gen);
       case "terminated":
@@ -536,7 +536,7 @@ class Transition {
     this.terminate(gen);
   }
 
-  private callDone(gen: number, id: string, ok: boolean) {
+  private callDone(gen: number, id: string, ok: boolean, connectionLost?: string) {
     const s = this.s;
     const up = s.upstreams[gen];
     if (!up) return;
@@ -544,6 +544,16 @@ class Transition {
     if (i === -1) return; // already rejected, e.g. by a crash
     up.inFlight.splice(i, 1);
     if (ok) this.clearFailure();
+
+    if (connectionLost !== undefined && up.status === "serving" && !s.closed) {
+      if (s.current === gen) {
+        s.current = null;
+        this.fx.push({ type: "clearIdleTimer" });
+        this.recordFailure(connectionLost);
+      }
+      this.terminate(gen);
+      return;
+    }
 
     if (up.inFlight.length > 0) return;
     if (up.status === "retiring") this.terminate(gen);

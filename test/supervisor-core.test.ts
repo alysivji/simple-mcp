@@ -617,4 +617,44 @@ describe("supervisor core", () => {
       expect(a.state.overrides).toEqual({ port: "4000" });
     });
   });
+
+  describe("remote connectionLost on callDone", () => {
+    it("marks the upstream down without retrying the failed call and reconnects on the next call", () => {
+      const a = actor();
+      // Start and become ready on gen 1.
+      expect(main(a.send({ type: "call", id: "c1" }))).toEqual([
+        { type: "spawn", gen: 1, profile: "a" },
+      ]);
+      expect(main(a.send({ type: "started", gen: 1 }))).toEqual([
+        { type: "forward", id: "c1", gen: 1 },
+      ]);
+      expect(serverState(a.state)).toBe("ready");
+
+      // Call fails with connectionLost (e.g. dropped HTTP connection or 404 expired session).
+      const fx = a.send({
+        type: "callDone",
+        gen: 1,
+        id: "c1",
+        ok: false,
+        connectionLost: "session expired (404)",
+      });
+      expect(main(fx)).toEqual([{ type: "terminate", gen: 1 }]);
+      expect(a.state.current).toBeNull();
+      expect(serverState(a.state)).toBe("failed");
+
+      // Termination finishes.
+      a.send({ type: "terminated", gen: 1 });
+
+      // Next call after backoff spawns gen 2 (c1 was never retried).
+      a.advance(1000);
+      expect(main(a.send({ type: "call", id: "c2" }))).toEqual([
+        { type: "spawn", gen: 2, profile: "a" },
+      ]);
+      expect(main(a.send({ type: "started", gen: 2 }))).toEqual([
+        { type: "forward", id: "c2", gen: 2 },
+      ]);
+      expect(a.state.current).toBe(2);
+      expect(serverState(a.state)).toBe("ready");
+    });
+  });
 });

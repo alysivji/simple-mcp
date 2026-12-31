@@ -190,4 +190,205 @@ describe("remote Streamable HTTP upstreams", () => {
     expect(res.isError).toBe(false);
     expect(res.text).toBe("15");
   });
+
+  it("turns 401 into a clear error mentioning headers and OAuth, and recovers once healthy", async () => {
+    const fixture = await startFixture({ profileId: "auth-ok" });
+    fixture.setFault({ kind: "status", status: 401, body: "Unauthorized" });
+
+    let now = 10_000;
+    const sup = trackSupervisor(
+      createServerSupervisor(
+        "rem",
+        {
+          default: "main",
+          profiles: { main: { url: fixture.url, agentSelectable: true } },
+        },
+        { now: () => now },
+      ),
+    );
+
+    let errMsg = "";
+    try {
+      await sup.callTool("whoami", {});
+    } catch (err) {
+      errMsg = err instanceof Error ? err.message : String(err);
+    }
+    expect(errMsg).toContain("401");
+    expect(errMsg.toLowerCase()).toContain("header");
+    expect(errMsg.toLowerCase()).toContain("oauth");
+    expect(errMsg.toLowerCase()).toContain("not supported yet");
+
+    // Fixture becomes healthy; after backoff, the next call succeeds.
+    fixture.setFault(null);
+    now += 1_000;
+    expect(await textOf(sup, "whoami")).toBe("auth-ok");
+  });
+
+  it("turns 403 into a clear error and recovers once healthy", async () => {
+    const fixture = await startFixture({ profileId: "perm-ok" });
+    fixture.setFault({ kind: "status", status: 403, body: "Forbidden" });
+
+    let now = 10_000;
+    const sup = trackSupervisor(
+      createServerSupervisor(
+        "rem",
+        {
+          default: "main",
+          profiles: { main: { url: fixture.url, agentSelectable: true } },
+        },
+        { now: () => now },
+      ),
+    );
+
+    await expect(sup.callTool("whoami", {})).rejects.toThrow(/403/);
+
+    fixture.setFault(null);
+    now += 1_000;
+    expect(await textOf(sup, "whoami")).toBe("perm-ok");
+  });
+
+  it("enforces startTimeout when the remote server hangs and recovers once healthy", async () => {
+    const fixture = await startFixture({ profileId: "timeout-ok" });
+    fixture.setFault({ kind: "hang" });
+
+    let now = 10_000;
+    const sup = trackSupervisor(
+      createServerSupervisor(
+        "rem",
+        {
+          default: "main",
+          startTimeout: 150,
+          profiles: { main: { url: fixture.url, agentSelectable: true } },
+        },
+        { now: () => now },
+      ),
+    );
+
+    await expect(sup.callTool("whoami", {})).rejects.toThrow(/timed out/i);
+
+    fixture.setFault(null);
+    now += 1_000;
+    expect(await textOf(sup, "whoami")).toBe("timeout-ok");
+  });
+
+  it("turns a refused connection into a clear error and recovers when switched to a healthy server", async () => {
+    const deadFixture = await startFixture({ profileId: "dead" });
+    const deadUrl = deadFixture.url;
+    await deadFixture.close();
+
+    const healthyFixture = await startFixture({ profileId: "alive" });
+    let now = 10_000;
+    const sup = trackSupervisor(
+      createServerSupervisor(
+        "rem",
+        {
+          default: "dead",
+          profiles: {
+            dead: { url: deadUrl, agentSelectable: true },
+            alive: { url: healthyFixture.url, agentSelectable: true },
+          },
+        },
+        { now: () => now },
+      ),
+    );
+
+    await expect(sup.callTool("whoami", {})).rejects.toThrow(/refused/i);
+
+    await sup.switchProfile("alive");
+    now += 1_000;
+    expect(await textOf(sup, "whoami")).toBe("alive");
+  });
+
+  it("marks upstream down on dropped connection without retrying the tool call, then reconnects on next call", async () => {
+    const fixture = await startFixture({ profileId: "drop-ok" });
+    let now = 10_000;
+    const sup = trackSupervisor(
+      createServerSupervisor(
+        "rem",
+        {
+          default: "main",
+          profiles: { main: { url: fixture.url, agentSelectable: true } },
+        },
+        { now: () => now },
+      ),
+    );
+
+    expect(await textOf(sup, "whoami")).toBe("drop-ok");
+    fixture.clearRequests();
+
+    // Drop the next tools/call connection.
+    fixture.setFault({
+      kind: "drop",
+      match: (r) => r.mcpMethod === "tools/call",
+      once: true,
+    });
+
+    await expect(sup.callTool("whoami", {})).rejects.toThrow(/dropped/i);
+
+    // Crucial: the tool call was sent ONLY ONCE (never automatically retried).
+    const toolCalls = fixture.requests.filter((r) => r.mcpMethod === "tools/call");
+    expect(toolCalls).toHaveLength(1);
+    expect(sup.status().state).toBe("failed");
+
+    // Next call after backoff reconnects and succeeds.
+    now += 1_000;
+    expect(await textOf(sup, "whoami")).toBe("drop-ok");
+    expect(sup.status().state).toBe("ready");
+  });
+
+  it("marks upstream down on 404 expired session and reconnects on the next call", async () => {
+    const fixture = await startFixture({ profileId: "session-ok" });
+    let now = 10_000;
+    const sup = trackSupervisor(
+      createServerSupervisor(
+        "rem",
+        {
+          default: "main",
+          profiles: { main: { url: fixture.url, agentSelectable: true } },
+        },
+        { now: () => now },
+      ),
+    );
+
+    expect(await textOf(sup, "whoami")).toBe("session-ok");
+
+    // Expire all sessions on the server so the next request returns 404.
+    await fixture.expireSessions();
+
+    await expect(sup.callTool("whoami", {})).rejects.toThrow(/404/);
+    expect(sup.status().state).toBe("failed");
+
+    // Next call after backoff establishes a new session and succeeds.
+    now += 1_000;
+    expect(await textOf(sup, "whoami")).toBe("session-ok");
+    expect(sup.status().state).toBe("ready");
+  });
+
+  it("does not mark a working server as down when a background GET SSE stream fails", async () => {
+    const fixture = await startFixture({ profileId: "sse-resilient" });
+    // Fail all GET requests (standalone SSE stream) with 500.
+    fixture.setFault({
+      kind: "status",
+      status: 500,
+      body: "SSE unavailable",
+      match: (r) => r.method === "GET",
+    });
+
+    const sup = trackSupervisor(
+      createServerSupervisor("rem", {
+        default: "main",
+        profiles: { main: { url: fixture.url, agentSelectable: true } },
+      }),
+    );
+
+    expect(await textOf(sup, "whoami")).toBe("sse-resilient");
+    expect(sup.status().state).toBe("ready");
+
+    // Subsequent call still works on the same session without reconnecting.
+    const initCountBefore = fixture.requests.filter((r) => r.mcpMethod === "initialize").length;
+    expect(await textOf(sup, "add", { a: 1, b: 2 })).toBe("3");
+    const initCountAfter = fixture.requests.filter((r) => r.mcpMethod === "initialize").length;
+    expect(initCountAfter).toBe(initCountBefore);
+    expect(sup.status().state).toBe("ready");
+  });
 });

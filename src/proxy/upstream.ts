@@ -1,11 +1,15 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import {
   getDefaultEnvironment,
   StdioClientTransport,
 } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {
+  StreamableHTTPClientTransport,
+  StreamableHTTPError,
+} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { isSettingAgentSettable, type Profile, type SettingDefinition } from "../config/config.js";
 import {
   commandNotFoundError,
@@ -84,6 +88,95 @@ export function redactEnvValues(text: string, envValues: string[]): string {
     out = out.split(val).join("[REDACTED]");
   }
   return out;
+}
+
+/** Redact sensitive values first, then shorten overly long error text. */
+export function redactAndTruncate(text: string, envValues: string[], maxLen = 300): string {
+  const redacted = redactEnvValues(text, envValues);
+  if (redacted.length <= maxLen) return redacted;
+  return `${redacted.slice(0, maxLen)}...`;
+}
+
+const CONNECTION_LOST_CODES = new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "EPIPE",
+  "ETIMEDOUT",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CLOSED",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "ERR_SOCKET_CLOSED",
+]);
+
+function getErrnoCode(err: unknown): string | undefined {
+  if (!err || typeof err !== "object") return undefined;
+  const rec = err as { code?: unknown; cause?: { code?: unknown } };
+  if (typeof rec.code === "string") return rec.code;
+  if (rec.cause && typeof rec.cause.code === "string") return rec.cause.code;
+  return undefined;
+}
+
+function getHttpStatus(err: unknown): number | undefined {
+  if (err instanceof UnauthorizedError) return 401;
+  if (err instanceof StreamableHTTPError && typeof err.code === "number") return err.code;
+  return undefined;
+}
+
+/** True when a remote call error indicates the HTTP session or connection is dead. */
+export function isRemoteConnectionLostError(err: unknown): boolean {
+  const status = getHttpStatus(err);
+  if (status === 404 || status === 401) return true;
+  const code = getErrnoCode(err);
+  if (code && CONNECTION_LOST_CODES.has(code)) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /fetch failed|ECONNRESET|ECONNREFUSED|other side closed|socket hang up|terminated/i.test(
+    msg,
+  );
+}
+
+/** Turn remote HTTP/network errors into clear, redacted messages. */
+export function formatRemoteError(
+  err: unknown,
+  opts: {
+    url: string;
+    envValues: string[];
+    phase: "connect" | "call";
+    timedOut?: boolean;
+    timeoutMs?: number;
+  },
+): string {
+  const rawMsg = err instanceof Error ? err.message : String(err);
+  const safeDetail = redactAndTruncate(rawMsg, opts.envValues);
+  const safeUrl = redactEnvValues(opts.url, opts.envValues);
+
+  if (opts.timedOut) {
+    return `Timed out connecting to remote server "${safeUrl}" after ${opts.timeoutMs ?? 0}ms. Check that the server is reachable or increase startTimeout.`;
+  }
+
+  const status = getHttpStatus(err);
+  if (status === 401) {
+    return `Remote server "${safeUrl}" returned 401 Unauthorized. Check the profile's headers (for example, Authorization). OAuth login is not supported yet.`;
+  }
+  if (status === 403) {
+    return `Remote server "${safeUrl}" returned 403 Forbidden. Check that the credentials in the profile's headers have permission to access this server.`;
+  }
+  if (status === 404) {
+    if (opts.phase === "call") {
+      return `Remote server "${safeUrl}" returned 404 (session expired or not found). The connection has been reset; retry the call to reconnect.`;
+    }
+    return `Remote server "${safeUrl}" returned 404 Not Found. Check the profile's URL.`;
+  }
+
+  const code = getErrnoCode(err);
+  if (code === "ECONNREFUSED" || /ECONNREFUSED/i.test(safeDetail)) {
+    return `Connection refused by remote server "${safeUrl}". Check that the server is running and the URL is correct.`;
+  }
+
+  if (isRemoteConnectionLostError(err)) {
+    return `Connection to remote server "${safeUrl}" was dropped (${safeDetail}). The call was not retried; retry the call to reconnect.`;
+  }
+
+  return `Remote server "${safeUrl}" error: ${safeDetail}`;
 }
 
 function tailLines(text: string, maxLines = 20): string {
@@ -499,6 +592,7 @@ export async function connectUpstream(
     );
     const client = new Client({ name: "simple-mcp", version });
 
+    let timedOut = false;
     const connectRemote = async () => {
       if (opts?.startTimeoutMs !== undefined && opts.startTimeoutMs > 0) {
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -507,6 +601,7 @@ export async function connectUpstream(
             client.connect(transport),
             new Promise<never>((_, reject) => {
               timer = setTimeout(() => {
+                timedOut = true;
                 reject(new Error(`Connection timed out after ${opts.startTimeoutMs}ms`));
               }, opts.startTimeoutMs);
               timer.unref();
@@ -524,8 +619,15 @@ export async function connectUpstream(
       await connectRemote();
     } catch (err) {
       await runWithTimeout(() => client.close(), graceMs);
-      const rawMsg = err instanceof Error ? err.message : String(err);
-      throw new Error(redactEnvValues(rawMsg, expanded.envValues));
+      throw new Error(
+        formatRemoteError(err, {
+          url: expanded.url,
+          envValues: expanded.envValues,
+          phase: "connect",
+          timedOut,
+          ...(opts?.startTimeoutMs !== undefined ? { timeoutMs: opts.startTimeoutMs } : {}),
+        }),
+      );
     }
 
     const upstream: RemoteUpstream = {

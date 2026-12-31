@@ -42,6 +42,8 @@ import {
 import {
   connectUpstream,
   DEFAULT_SHUTDOWN_GRACE_MS,
+  formatRemoteError,
+  isRemoteConnectionLostError,
   redactEnvValues,
   refreshTrackedProcesses,
   type TrackedProcess,
@@ -361,13 +363,24 @@ export function createServerSupervisor(
         settle(id, { value: finalResult });
         send({ type: "callDone", gen, id, ok: true });
       } catch (err) {
-        const msg = redactEnvValues(
-          err instanceof Error ? err.message : String(err),
-          upstream.envValues,
-        );
+        const isRemote = upstream.kind === "remote";
+        const msg = isRemote
+          ? formatRemoteError(err, {
+              url: upstream.url,
+              envValues: upstream.envValues,
+              phase: "call",
+            })
+          : redactEnvValues(err instanceof Error ? err.message : String(err), upstream.envValues);
         const context = formatToolErrorContext(serverName, upstream);
+        const connectionLost = isRemote && isRemoteConnectionLostError(err) ? msg : undefined;
         settle(id, { error: new Error(`${msg}\n${context}`) });
-        send({ type: "callDone", gen, id, ok: false });
+        send({
+          type: "callDone",
+          gen,
+          id,
+          ok: false,
+          ...(connectionLost !== undefined ? { connectionLost } : {}),
+        });
       } finally {
         upstream.inFlight--;
       }
