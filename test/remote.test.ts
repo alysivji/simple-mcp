@@ -930,4 +930,131 @@ describe("remote Streamable HTTP upstreams", () => {
     expect(err500).not.toContain(encodedSecret);
     expect(err500).toContain("[REDACTED]");
   });
+
+  it("fails promptly when a resumable SSE stream gets 405 on GET resumption, while keeping standalone GET 405 harmless", async () => {
+    const fixture = await startFixture({ profileId: "resume-405" });
+    let now = 10_000;
+    const sup = trackSupervisor(
+      createServerSupervisor(
+        "rem",
+        {
+          default: "main",
+          profiles: { main: { url: fixture.url, agentSelectable: true } },
+        },
+        { now: () => now },
+      ),
+    );
+
+    // Standalone GET returning 405 must be harmless.
+    fixture.setFault({
+      kind: "status",
+      status: 405,
+      body: "Method Not Allowed",
+      match: (r) => r.method === "GET",
+    });
+    expect(await textOf(sup, "whoami")).toBe("resume-405");
+    expect(sup.status().state).toBe("ready");
+
+    // Now tools/call returns a resumable SSE stream (id: 1, retry: 10) and ends without a result,
+    // and the follow-up GET with Last-Event-ID gets 405.
+    fixture.clearRequests();
+    fixture.setFault({
+      kind: "custom",
+      match: (r) => r.mcpMethod === "tools/call" || r.method === "GET",
+      handler: (_req, res, recorded) => {
+        if (recorded.method === "GET") {
+          res.writeHead(405, { "content-type": "text/plain" });
+          res.end("Method Not Allowed");
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write("id: 1\nretry: 10\ndata:\n\n");
+        res.end();
+      },
+    });
+
+    const start = Date.now();
+    await expect(sup.callTool("whoami", {})).rejects.toThrow(/dropped.*not retried/i);
+    expect(Date.now() - start).toBeLessThan(2_000);
+    expect(fixture.requests.filter((r) => r.mcpMethod === "tools/call")).toHaveLength(1);
+    expect(sup.status().state).toBe("failed");
+
+    // Reconnects once healthy.
+    fixture.setFault(null);
+    now += 1_000;
+    expect(await textOf(sup, "whoami")).toBe("resume-405");
+  });
+
+  it("does not redact harmless URL query values like ?v=1 in tool errors", async () => {
+    const fixture = await startFixture({ profileId: "harmless-query" });
+    const sup = trackSupervisor(
+      createServerSupervisor("rem", {
+        default: "main",
+        profiles: {
+          main: {
+            url: `${fixture.url}?v=1`,
+            agentSelectable: true,
+          },
+        },
+      }),
+    );
+
+    const res = (await sup.callTool("echo_error", {
+      message: "found 11 issues in 2021",
+    })) as { isError?: boolean; content: { type: string; text: string }[] };
+    expect(res.isError).toBe(true);
+    expect(res.content[0]?.text).toContain("found 11 issues in 2021");
+    expect(res.content[0]?.text).not.toContain("[REDACTED]");
+  });
+
+  it("never exposes the internal dropped-stream marker during initialize or tools/list", async () => {
+    const fixture = await startFixture({ profileId: "marker-test" });
+
+    // Broken SSE stream during initialize.
+    fixture.setFault({
+      kind: "custom",
+      match: (r) => r.mcpMethod === "initialize",
+      once: true,
+      handler: (_req, res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(": keepalive\n\n");
+        res.end();
+      },
+    });
+
+    let initErr = "";
+    try {
+      await connectUpstream("main", { url: fixture.url, agentSelectable: true });
+    } catch (err) {
+      initErr = err instanceof Error ? err.message : String(err);
+    }
+    expect(initErr).toMatch(/was dropped/i);
+    expect(initErr).not.toContain("__simple_mcp_stream_dropped_");
+
+    // Broken SSE stream during tools/list.
+    const up = await connectUpstream("main", { url: fixture.url, agentSelectable: true });
+    try {
+      fixture.setFault({
+        kind: "custom",
+        match: (r) => r.mcpMethod === "tools/list",
+        once: true,
+        handler: (_req, res) => {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write(": keepalive\n\n");
+          res.end();
+        },
+      });
+
+      let listErr = "";
+      try {
+        await up.client.listTools();
+      } catch (err) {
+        listErr = err instanceof Error ? err.message : String(err);
+      }
+      expect(listErr).toMatch(/was dropped/i);
+      expect(listErr).not.toContain("__simple_mcp_stream_dropped_");
+    } finally {
+      await terminateUpstream(up);
+    }
+  });
 });
