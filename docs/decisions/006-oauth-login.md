@@ -319,3 +319,20 @@ sequenceDiagram
     Agent->>Serve: call_tool("sentry.list_issues") (during 5m cooldown)
     Serve-->>Agent: Error: Previous login timed out; run "simple-mcp login sentry"
 ```
+
+## Follow-up PRs and test plan
+
+Each PR is small, independently mergeable, and tested against a local fake OAuth + MCP server with no real browser or external network calls.
+
+1. **PR 1: OAuth storage, lockfile, and redaction (`src/auth/store.ts`, `src/auth/lock.ts`)**
+   - `0700`/`0600` file store under `~/.simple-mcp/auth/`, URL normalization, optional `authAccount` config field + schema regeneration, atomic writes, logout deletion, and secret redaction for tokens/codes/verifiers/client secrets.
+   - *Tests:* unit tests for `0600` permissions, atomic writes, logout cleanup, stale-lock recovery (dead PID and expired TTL), concurrent lock contention, and redaction checks.
+2. **PR 2: Localhost callback server, browser launcher, and `OAuthClientProvider` (`src/auth/callback.ts`, `src/auth/provider.ts`)**
+   - `127.0.0.1`-only `node:http` callback server with `timingSafeEqual` `state` validation, 2-minute timeout, denied-consent handling, headless detection, and `OAuthClientProvider` wired to SDK `1.32.3` (`auth()`, `finishAuth()`).
+   - *Tests:* local fake OAuth server fixture covering DCR, PKCE `S256`, happy-path callback, wrong `state` (400), denied consent, abandoned timeout, and concurrent refresh with rotating refresh tokens across two provider instances.
+3. **PR 3: Gateway and supervisor integration (`src/proxy/upstream.ts`, `src/proxy/supervisor-core.ts`, `src/proxy/gateway.ts`)**
+   - Pass `OAuthClientProvider` to `StreamableHTTPClientTransport` when no `Authorization` header is set; prompt return on `UnauthorizedError`; repo-config no-auto-browser gate; 5-minute cooldown; background indexing never opens a browser; `search_tools` and `status` surface "needs login".
+   - *Tests:* supervisor-core message-sequence tests, gateway integration tests against the fake OAuth MCP server (automatic login on global server, blocked auto-browser on repo server, cooldown on abandoned login, background indexing skips login, no token leakage in errors/logs/cache/sessions).
+4. **PR 4: CLI commands and docs (`simple-mcp login`, `simple-mcp logout`, `add`, `check`, `status`)**
+   - Implement `simple-mcp login <server>` (including `--port` and `--manual` paste-back for SSH/headless), `simple-mcp logout <server>`, automatic login from `simple-mcp add` in a terminal, offline login status in `simple-mcp check`, and updates to README, architecture doc, example config, and `simple-mcp-config` skill.
+   - *Tests:* CLI tests against the fake OAuth server (interactive, `--manual`, logout, `check` offline status) plus a recorded opt-in manual smoke test against a real OAuth MCP server.
