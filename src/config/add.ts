@@ -9,11 +9,18 @@ import {
 import { formatSafeParseError } from "./errors.js";
 import { STARTER_CONFIG } from "./init.js";
 import type { PlannedFileChange } from "./safe-write.js";
+import {
+  parseTemplate,
+  validateExpandedHeader,
+  validateExpandedRemoteUrl,
+} from "./templates.js";
 
 export interface AddServerOptions {
   name: string;
-  command: string;
-  args: string[];
+  command?: string;
+  args?: string[];
+  url?: string;
+  headers?: Record<string, string>;
   global?: boolean;
   config?: string;
   profile?: string;
@@ -31,15 +38,118 @@ export interface PlannedAddResult {
   change: PlannedFileChange;
 }
 
+const SECRET_NAME_RE =
+  /(?:key|token|secret|pass|pwd|auth|cred|private|cookie|session|jwt|bearer|pat|sig)/i;
+
+const KNOWN_SECRET_VALUE_RE =
+  /^(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|gho_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|glpat-[A-Za-z0-9_-]{10,}|npm_[A-Za-z0-9]{10,}|(?:[A-Za-z0-9_-]+-)?Bearer\s+\S+|Basic\s+\S+)/i;
+
+function hasTemplateExpression(value: string): boolean {
+  return parseTemplate(value).some((t) => t.kind !== "text");
+}
+
+function toEnvVarName(raw: string): string {
+  const cleaned = raw
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  if (!cleaned) return "SECRET";
+  return /^[0-9]/.test(cleaned) ? `_${cleaned}` : cleaned;
+}
+
 function formatTomlKey(key: string): string {
   return /^[A-Za-z0-9_-]+$/.test(key) ? key : JSON.stringify(key);
+}
+
+/**
+ * Parse a CLI `--header "Name: value"` argument into a header name and value.
+ * Never echoes the header value in error messages.
+ */
+export function parseHeaderArg(raw: string): { name: string; value: string } {
+  const colonIdx = raw.indexOf(":");
+  if (colonIdx === -1) {
+    throw new Error('Invalid --header format. Expected "Name: value".');
+  }
+  const name = raw.slice(0, colonIdx).trim();
+  const value = raw.slice(colonIdx + 1).trim();
+  if (!name) {
+    throw new Error('Invalid --header: header name cannot be empty. Expected "Name: value".');
+  }
+  const err = validateExpandedHeader(name, value);
+  if (err) {
+    throw new Error(`Invalid --header "${name}": ${err}.`);
+  }
+  return { name, value };
+}
+
+function assertNoLiteralSecretsInRemote(
+  serverName: string,
+  url: string,
+  headers: Record<string, string>,
+): void {
+  const prefix = toEnvVarName(serverName);
+
+  // Check URL query parameters for literal secrets.
+  const queryStart = url.indexOf("?");
+  if (queryStart >= 0) {
+    const hashIdx = url.indexOf("#", queryStart);
+    const queryStr = hashIdx >= 0 ? url.slice(queryStart + 1, hashIdx) : url.slice(queryStart + 1);
+    for (const pair of queryStr.split("&")) {
+      if (!pair) continue;
+      const eqIdx = pair.indexOf("=");
+      if (eqIdx <= 0) continue;
+      const rawKey = pair.slice(0, eqIdx);
+      const rawVal = pair.slice(eqIdx + 1);
+      let key = rawKey;
+      let val = rawVal;
+      try {
+        key = decodeURIComponent(rawKey);
+      } catch {
+        // Keep raw key if not valid percent-encoding.
+      }
+      try {
+        val = decodeURIComponent(rawVal);
+      } catch {
+        // Keep raw value if not valid percent-encoding.
+      }
+      if (!val || hasTemplateExpression(val)) continue;
+      if (SECRET_NAME_RE.test(key) || KNOWN_SECRET_VALUE_RE.test(val)) {
+        const varName = `${prefix}_${toEnvVarName(key)}`;
+        throw new Error(
+          `Refusing to write a literal secret for URL query parameter "${key}" into config.toml. Save it first with \`simple-mcp env set ${varName}=<value>\` and use \`\${${varName}}\` in the URL instead.`,
+        );
+      }
+    }
+  }
+
+  // Check header values for literal secrets.
+  for (const [headerName, headerValue] of Object.entries(headers)) {
+    const headerErr = validateExpandedHeader(headerName, headerValue);
+    if (headerErr) {
+      throw new Error(`Invalid header "${headerName}": ${headerErr}.`);
+    }
+    if (!headerValue || hasTemplateExpression(headerValue)) continue;
+    if (SECRET_NAME_RE.test(headerName) || KNOWN_SECRET_VALUE_RE.test(headerValue)) {
+      const varName =
+        headerName.toLowerCase() === "authorization"
+          ? `${prefix}_TOKEN`
+          : `${prefix}_${toEnvVarName(headerName)}`;
+      const schemeMatch = /^([A-Za-z0-9_-]+)\s+\S+/.exec(headerValue);
+      const exampleVal = schemeMatch ? `${schemeMatch[1]} \${${varName}}` : `\${${varName}}`;
+      throw new Error(
+        `Refusing to write a literal secret for header "${headerName}" into config.toml. Save it first with \`simple-mcp env set ${varName}=<value>\` and pass \`--header "${headerName}: ${exampleVal}"\` instead.`,
+      );
+    }
+  }
 }
 
 function renderServerBlock(options: {
   name: string;
   profile: string;
-  command: string;
-  args: string[];
+  command?: string;
+  args?: string[];
+  url?: string;
+  headers?: Record<string, string>;
   description?: string;
 }): string {
   const serverKey = formatTomlKey(options.name);
@@ -53,9 +163,18 @@ function renderServerBlock(options: {
   }
   lines.push("");
   lines.push(`[servers.${serverKey}.profiles.${profileKey}]`);
-  lines.push(`command = ${JSON.stringify(options.command)}`);
-  if (options.args.length > 0) {
-    lines.push(`args = [${options.args.map((a) => JSON.stringify(a)).join(", ")}]`);
+  if (options.url !== undefined) {
+    lines.push(`url = ${JSON.stringify(options.url)}`);
+    const headerEntries = Object.entries(options.headers ?? {});
+    if (headerEntries.length > 0) {
+      const pairs = headerEntries.map(([k, v]) => `${formatTomlKey(k)} = ${JSON.stringify(v)}`);
+      lines.push(`headers = { ${pairs.join(", ")} }`);
+    }
+  } else {
+    lines.push(`command = ${JSON.stringify(options.command ?? "")}`);
+    if (options.args && options.args.length > 0) {
+      lines.push(`args = [${options.args.map((a) => JSON.stringify(a)).join(", ")}]`);
+    }
   }
   return `${lines.join("\n")}\n`;
 }
@@ -90,9 +209,28 @@ export async function planAddServer(options: AddServerOptions): Promise<PlannedA
   if (!name) {
     throw new Error("Server name is required.");
   }
-  const command = options.command.trim();
-  if (!command) {
-    throw new Error("Server command is required after `--`.");
+  const command = options.command?.trim() ?? "";
+  const url = options.url?.trim() ?? "";
+  const headers = options.headers ?? {};
+  const hasHeaders = Object.keys(headers).length > 0;
+
+  if (command && url) {
+    throw new Error("Specify either --url or -- <command...>, not both.");
+  }
+  if (!command && !url) {
+    throw new Error("Specify either --url <url> or -- <command...>.");
+  }
+  if (!url && hasHeaders) {
+    throw new Error("--header can only be used with --url.");
+  }
+  if (url) {
+    if (!hasTemplateExpression(url)) {
+      const urlErr = validateExpandedRemoteUrl(url);
+      if (urlErr) {
+        throw new Error(`Invalid --url: ${urlErr}.`);
+      }
+    }
+    assertNoLiteralSecretsInRemote(name, url, headers);
   }
   const profile = options.profile?.trim() || "default";
   const resolveOpts: ResolveConfigOptions = {
@@ -162,8 +300,7 @@ export async function planAddServer(options: AddServerOptions): Promise<PlannedA
   const block = renderServerBlock({
     name,
     profile,
-    command,
-    args: options.args,
+    ...(url ? { url, ...(hasHeaders ? { headers } : {}) } : { command, args: options.args ?? [] }),
     ...(options.description ? { description: options.description } : {}),
   });
 
