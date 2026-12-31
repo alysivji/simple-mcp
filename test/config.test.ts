@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { profileCacheKey } from "../src/catalog/catalog.js";
 import {
   discoverConfigPath,
   globalConfigPath,
@@ -872,5 +873,48 @@ url = "https://\${settings.host}/mcp"
     ).toBe(true);
     expect(loaded.serverErrors.goodPathAndQuery).toBeUndefined();
     expect(loaded.serverErrors.goodNonAgentSettableHost).toBeUndefined();
+  });
+
+  it("hashes unexpanded url and headers in profileCacheKey without changing stdio keys", () => {
+    // Pinned stdio keys (must not change from pre-remote-profile hashing).
+    expect(
+      profileCacheKey({
+        command: "npx",
+        args: ["-y", "chrome-devtools-mcp"],
+        env: { FOO: "bar" },
+        agentSelectable: true,
+      }),
+    ).toBe("d9eba8db5f03b402");
+    expect(
+      profileCacheKey({
+        command: "node",
+        agentSelectable: true,
+      }),
+    ).toBe("b763807fea251cfa");
+
+    const keyA = profileCacheKey({
+      url: "https://mcp.sentry.dev/mcp",
+      headers: { Authorization: "Bearer ${TOKEN}", "X-Org": "${ORG}" },
+      agentSelectable: true,
+    });
+    const keyASameReordered = profileCacheKey({
+      url: "https://mcp.sentry.dev/mcp",
+      headers: { "X-Org": "${ORG}", Authorization: "Bearer ${TOKEN}" },
+      agentSelectable: true,
+    });
+    const keyB = profileCacheKey({
+      url: "https://mcp.github.com/mcp",
+      headers: { Authorization: "Bearer ${TOKEN}", "X-Org": "${ORG}" },
+      agentSelectable: true,
+    });
+    const keyDifferentHeaders = profileCacheKey({
+      url: "https://mcp.sentry.dev/mcp",
+      headers: { Authorization: "Sentry-Bearer ${TOKEN}", "X-Org": "${ORG}" },
+      agentSelectable: true,
+    });
+
+    expect(keyA).toBe(keyASameReordered);
+    expect(keyA).not.toBe(keyB);
+    expect(keyA).not.toBe(keyDifferentHeaders);
   });
 });

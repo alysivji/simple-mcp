@@ -19,14 +19,24 @@ export type SearchResult = {
   usage?: string;
 };
 
-/** Deterministic hash of a profile's launch definition. */
+/** Deterministic hash of a profile's launch definition (unexpanded). */
 export function profileCacheKey(profile: Profile): string {
+  if (profile.url !== undefined) {
+    const sortedHeaders = profile.headers
+      ? Object.fromEntries(Object.entries(profile.headers).sort(([a], [b]) => a.localeCompare(b)))
+      : undefined;
+    const payload = JSON.stringify({
+      url: profile.url,
+      headers: sortedHeaders,
+    });
+    return createHash("sha256").update(payload).digest("hex").slice(0, 16);
+  }
   const sortedEnv = profile.env
     ? Object.fromEntries(Object.entries(profile.env).sort(([a], [b]) => a.localeCompare(b)))
     : undefined;
   const payload = JSON.stringify({
     command: profile.command,
-    args: profile.args,
+    args: profile.args ?? [],
     env: sortedEnv,
   });
   return createHash("sha256").update(payload).digest("hex").slice(0, 16);
