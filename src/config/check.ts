@@ -14,7 +14,9 @@ import {
   commandNotFoundError,
   findTomlLine,
   formatSetupError,
+  invalidHeaderError,
   invalidSettingError,
+  invalidUrlError,
   missingEnvVarError,
   missingSettingError,
   type SetupError,
@@ -159,6 +161,39 @@ export function checkProfileSetup(opts: {
           ...(inv.definition.env ? { envVar: inv.definition.env } : {}),
           secret: inv.definition.secret,
           agentSettable: isSettingAgentSettable(inv.definition),
+        }),
+      );
+    }
+    if (expanded.invalidUrl) {
+      const line = findTomlLine(opts.rawText, {
+        server: opts.server,
+        profile: opts.profileName,
+        field: "url",
+      });
+      errors.push(
+        invalidUrlError({
+          configPath: opts.configPath,
+          server: opts.server,
+          profile: opts.profileName,
+          reason: expanded.invalidUrl,
+          ...(line !== undefined ? { line } : {}),
+        }),
+      );
+    }
+    for (const invHeader of expanded.invalidHeaders ?? []) {
+      const line = findTomlLine(opts.rawText, {
+        server: opts.server,
+        profile: opts.profileName,
+        field: "headers",
+      });
+      errors.push(
+        invalidHeaderError({
+          configPath: opts.configPath,
+          server: opts.server,
+          profile: opts.profileName,
+          headerName: invHeader.headerName,
+          reason: invHeader.reason,
+          ...(line !== undefined ? { line } : {}),
         }),
       );
     }

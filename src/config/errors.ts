@@ -185,6 +185,47 @@ export function invalidSettingError(opts: {
   };
 }
 
+export function invalidUrlError(opts: {
+  configPath: string;
+  server: string;
+  profile: string;
+  reason: string;
+  line?: number;
+}): SetupError {
+  return {
+    code: "config_invalid",
+    subject: `"${opts.server}"`,
+    problem: `profile "${opts.profile}" has an invalid URL: ${opts.reason}.`,
+    configPath: opts.configPath,
+    ...(opts.line !== undefined ? { line: opts.line } : {}),
+    server: opts.server,
+    profile: opts.profile,
+    field: "url",
+    fix: `update the "url" for profile "${opts.profile}" in ${opts.configPath}.`,
+  };
+}
+
+export function invalidHeaderError(opts: {
+  configPath: string;
+  server: string;
+  profile: string;
+  headerName: string;
+  reason: string;
+  line?: number;
+}): SetupError {
+  return {
+    code: "config_invalid",
+    subject: `"${opts.server}"`,
+    problem: `profile "${opts.profile}" has an invalid header "${opts.headerName}": ${opts.reason}.`,
+    configPath: opts.configPath,
+    ...(opts.line !== undefined ? { line: opts.line } : {}),
+    server: opts.server,
+    profile: opts.profile,
+    field: "headers",
+    fix: `fix header "${opts.headerName}" for profile "${opts.profile}" in ${opts.configPath} (or the environment variable/setting it references).`,
+  };
+}
+
 export function commandNotFoundError(opts: {
   configPath: string;
   server: string;
