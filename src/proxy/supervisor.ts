@@ -42,6 +42,9 @@ import {
 import {
   connectUpstream,
   DEFAULT_SHUTDOWN_GRACE_MS,
+  formatRemoteError,
+  isRemoteConnectionLostError,
+  isRemoteSessionExpiredError,
   redactEnvValues,
   refreshTrackedProcesses,
   type TrackedProcess,
@@ -200,7 +203,7 @@ export function createServerSupervisor(
   function notifyTracked() {
     if (!opts?.onTrackedProcessesChange) return;
     const up = state.current === null ? undefined : live.get(state.current)?.upstream;
-    if (!up || up.closed) {
+    if (!up || up.closed || up.kind !== "local") {
       opts.onTrackedProcessesChange(null);
       return;
     }
@@ -313,6 +316,9 @@ export function createServerSupervisor(
       let lastError: string | undefined;
       upstream.client.onerror = (err) => {
         lastError = err.message || String(err);
+        if (upstream.kind === "remote") {
+          upstream.handleClientError(err);
+        }
       };
       upstream.client.onclose = () => {
         // The core ignores exits it caused (terminating/retiring upstreams).
@@ -356,18 +362,35 @@ export function createServerSupervisor(
             timeout: CALL_TIMEOUT_MS,
           },
         );
-        if (!upstream.closed) await refreshTrackedProcesses(upstream);
+        if (!upstream.closed && upstream.kind === "local") await refreshTrackedProcesses(upstream);
         const finalResult = annotateToolError(serverName, upstream, result);
         settle(id, { value: finalResult });
         send({ type: "callDone", gen, id, ok: true });
       } catch (err) {
-        const msg = redactEnvValues(
-          err instanceof Error ? err.message : String(err),
-          upstream.envValues,
-        );
+        const isRemote = upstream.kind === "remote";
+        const droppedStreamErr = isRemote ? upstream.takeDroppedStreamError(err) : undefined;
+        const msg = isRemote
+          ? formatRemoteError(droppedStreamErr ?? err, {
+              url: upstream.url,
+              envValues: upstream.envValues,
+              phase: "call",
+              ...(droppedStreamErr ? { droppedStream: true } : {}),
+            })
+          : redactEnvValues(err instanceof Error ? err.message : String(err), upstream.envValues);
         const context = formatToolErrorContext(serverName, upstream);
+        const isLost =
+          isRemote && (droppedStreamErr !== undefined || isRemoteConnectionLostError(err));
+        const connectionLost = isLost ? msg : undefined;
+        const noBackoff = isRemote && isRemoteSessionExpiredError(err);
         settle(id, { error: new Error(`${msg}\n${context}`) });
-        send({ type: "callDone", gen, id, ok: false });
+        send({
+          type: "callDone",
+          gen,
+          id,
+          ok: false,
+          ...(connectionLost !== undefined ? { connectionLost } : {}),
+          ...(noBackoff ? { noBackoff: true } : {}),
+        });
       } finally {
         upstream.inFlight--;
       }

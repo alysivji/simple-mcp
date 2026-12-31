@@ -1,16 +1,26 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
+import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import {
   getDefaultEnvironment,
   StdioClientTransport,
 } from "@modelcontextprotocol/sdk/client/stdio.js";
+import {
+  StreamableHTTPClientTransport,
+  StreamableHTTPError,
+} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
+import { McpError } from "@modelcontextprotocol/sdk/types.js";
 import { isSettingAgentSettable, type Profile, type SettingDefinition } from "../config/config.js";
 import {
   commandNotFoundError,
   findTomlLine,
   formatSetupError,
+  invalidHeaderError,
   invalidSettingError,
+  invalidUrlError,
   launchExitError,
   launchTimeoutError,
   missingEnvVarError,
@@ -31,19 +41,35 @@ export type TrackedProcess = {
   startTime: string;
 };
 
-export type Upstream = {
+type UpstreamBase = {
   profile: string;
   client: Client;
-  transport: StdioClientTransport;
-  pid: number | null;
   shutdownGraceMs: number;
-  trackedProcesses: Map<number, string>;
   defaultedVars: DefaultedVar[];
   envValues: string[];
   inFlight: number;
   retired: boolean;
   closed: boolean;
 };
+
+export type LocalUpstream = UpstreamBase & {
+  kind: "local";
+  transport: StdioClientTransport;
+  pid: number | null;
+  trackedProcesses: Map<number, string>;
+};
+
+export type RemoteUpstream = UpstreamBase & {
+  kind: "remote";
+  transport: StreamableHTTPClientTransport;
+  url: string;
+  /** Called by the supervisor when client.onerror fires, to fail resumable SSE calls that exhausted retries. */
+  handleClientError: (err: Error) => void;
+  /** If `err` is our internal sentinel for a dropped SSE response stream, return the underlying Error. */
+  takeDroppedStreamError: (err: unknown) => Error | undefined;
+};
+
+export type Upstream = LocalUpstream | RemoteUpstream;
 
 export type ConnectOptions = {
   startTimeoutMs?: number;
@@ -69,6 +95,245 @@ export function redactEnvValues(text: string, envValues: string[]): string {
     out = out.split(val).join("[REDACTED]");
   }
   return out;
+}
+
+/** Redact sensitive values first, then shorten overly long error text. */
+export function redactAndTruncate(text: string, envValues: string[], maxLen = 300): string {
+  const redacted = redactEnvValues(text, envValues);
+  if (redacted.length <= maxLen) return redacted;
+  return `${redacted.slice(0, maxLen)}...`;
+}
+
+const CONNECTION_LOST_CODES = new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "EPIPE",
+  "ETIMEDOUT",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CLOSED",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "ERR_SOCKET_CLOSED",
+]);
+
+function getErrnoCode(err: unknown): string | undefined {
+  let cur: unknown = err;
+  const seen = new Set<unknown>();
+  while (cur && typeof cur === "object" && !seen.has(cur)) {
+    seen.add(cur);
+    const rec = cur as { code?: unknown; cause?: unknown };
+    if (typeof rec.code === "string") return rec.code;
+    cur = rec.cause;
+  }
+  return undefined;
+}
+
+function getHttpStatus(err: unknown): number | undefined {
+  if (err instanceof UnauthorizedError) return 401;
+  if (err instanceof StreamableHTTPError && typeof err.code === "number") return err.code;
+  return undefined;
+}
+
+/** Return origin + pathname only (never query or fragment), redacted. */
+export function safeUrlForError(rawUrl: string, envValues: string[]): string {
+  try {
+    const parsed = new URL(rawUrl);
+    return redactEnvValues(`${parsed.origin}${parsed.pathname}`, envValues);
+  } catch {
+    const stripped = rawUrl.split(/[?#]/)[0] ?? rawUrl;
+    return redactEnvValues(stripped, envValues);
+  }
+}
+
+/** True when a remote call failed with HTTP 404 (expired session). */
+export function isRemoteSessionExpiredError(err: unknown): boolean {
+  return getHttpStatus(err) === 404;
+}
+
+/**
+ * True when a remote call error indicates the HTTP session or connection is dead.
+ * Decided by error type, HTTP status, and error code (including nested cause),
+ * never by arbitrary text in a JSON-RPC error message returned by the server.
+ */
+export function isRemoteConnectionLostError(err: unknown): boolean {
+  if (err instanceof McpError) return false;
+  const status = getHttpStatus(err);
+  if (status === 404 || status === 401) return true;
+  const code = getErrnoCode(err);
+  if (code && CONNECTION_LOST_CODES.has(code)) return true;
+  if (err instanceof TypeError) return true;
+  return false;
+}
+
+/** Turn remote HTTP/network errors into clear, redacted messages. */
+export function formatRemoteError(
+  err: unknown,
+  opts: {
+    url: string;
+    envValues: string[];
+    phase: "connect" | "call";
+    timedOut?: boolean;
+    timeoutMs?: number;
+    droppedStream?: boolean;
+  },
+): string {
+  const rawMsg = err instanceof Error ? err.message : String(err);
+  const safeDetail = redactAndTruncate(rawMsg, opts.envValues);
+  const safeUrl = safeUrlForError(opts.url, opts.envValues);
+
+  if (opts.timedOut) {
+    return `Timed out connecting to remote server "${safeUrl}" after ${opts.timeoutMs ?? 0}ms. Check that the server is reachable or increase startTimeout.`;
+  }
+
+  if (opts.droppedStream) {
+    return `Connection to remote server "${safeUrl}" was dropped (${safeDetail}). The call was not retried; retry the call to reconnect.`;
+  }
+
+  const status = getHttpStatus(err);
+  if (status === 401) {
+    return `Remote server "${safeUrl}" returned 401 Unauthorized. Check the profile's headers (for example, Authorization). OAuth login is not supported yet.`;
+  }
+  if (status === 403) {
+    return `Remote server "${safeUrl}" returned 403 Forbidden. Check that the credentials in the profile's headers have permission to access this server.`;
+  }
+  if (status === 404) {
+    if (opts.phase === "call") {
+      return `Remote server "${safeUrl}" returned 404 (session expired or not found). The connection has been reset; retry the call to reconnect.`;
+    }
+    return `Remote server "${safeUrl}" returned 404 Not Found. Check the profile's URL.`;
+  }
+
+  const code = getErrnoCode(err);
+  if (code === "ECONNREFUSED") {
+    return `Connection refused by remote server "${safeUrl}". Check that the server is running and the URL is correct.`;
+  }
+
+  if (isRemoteConnectionLostError(err)) {
+    return `Connection to remote server "${safeUrl}" was dropped (${safeDetail}). The call was not retried; retry the call to reconnect.`;
+  }
+
+  return `Remote server "${safeUrl}" error: ${safeDetail}`;
+}
+
+function extractPostRequestId(init?: RequestInit): string | number | undefined {
+  if (!init || (init.method ?? "GET").toUpperCase() !== "POST") return undefined;
+  if (typeof init.body !== "string") return undefined;
+  try {
+    const parsed = JSON.parse(init.body) as Record<string, unknown>;
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      typeof parsed.method === "string" &&
+      (typeof parsed.id === "string" || typeof parsed.id === "number")
+    ) {
+      return parsed.id;
+    }
+  } catch {
+    // Not JSON
+  }
+  return undefined;
+}
+
+/**
+ * Wrap `fetch` so that if a POST response returns `text/event-stream` and the
+ * stream breaks or closes before delivering a JSON-RPC result for that request:
+ * - When no SSE `id:` priming event was sent, fail the request immediately (the SDK will not resume it).
+ * - When an SSE `id:` was sent, mark the request as resuming so it fails if SDK reconnection exhausts retries.
+ * Standalone background GET SSE streams have no POST request ID and are never affected.
+ */
+function createSseMonitoringFetch(hooks: {
+  onStreamDropped: (requestId: string | number, err: Error) => void;
+  onResumableStreamEnded: (requestId: string | number) => void;
+  onResponseReceived: (requestId: string | number) => void;
+}): FetchLike {
+  return async (input, init) => {
+    const requestId = extractPostRequestId(init);
+    const response = await fetch(input, init);
+    if (
+      requestId === undefined ||
+      !response.ok ||
+      !response.body ||
+      !response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")
+    ) {
+      return response;
+    }
+
+    const upstreamReader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let hasEventId = false;
+    let receivedResponse = false;
+
+    const inspectText = (text: string) => {
+      buffer += text;
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (line.startsWith("id:")) {
+          if (line.slice(3).trim().length > 0) hasEventId = true;
+        } else if (line.startsWith("data:")) {
+          const payload = line.slice(5).trim();
+          if (!payload) continue;
+          try {
+            const msg = JSON.parse(payload) as Record<string, unknown>;
+            if (
+              msg &&
+              typeof msg === "object" &&
+              msg.id === requestId &&
+              ("result" in msg || "error" in msg)
+            ) {
+              receivedResponse = true;
+              hooks.onResponseReceived(requestId);
+            }
+          } catch {
+            // Partial or non-JSON data line
+          }
+        }
+      }
+    };
+
+    const notifyIncomplete = (err?: unknown) => {
+      if (receivedResponse) return;
+      if (hasEventId) {
+        hooks.onResumableStreamEnded(requestId);
+      } else {
+        const dropErr =
+          err instanceof Error
+            ? err
+            : new Error("SSE response stream ended before returning a result");
+        hooks.onStreamDropped(requestId, dropErr);
+      }
+    };
+
+    const monitoredBody = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          const { value, done } = await upstreamReader.read();
+          if (done) {
+            inspectText(decoder.decode());
+            if (buffer.length > 0) inspectText("\n");
+            controller.close();
+            notifyIncomplete();
+            return;
+          }
+          inspectText(decoder.decode(value, { stream: true }));
+          controller.enqueue(value);
+        } catch (err) {
+          controller.error(err);
+          notifyIncomplete(err);
+        }
+      },
+      cancel(reason) {
+        return upstreamReader.cancel(reason);
+      },
+    });
+
+    return new Response(monitoredBody, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  };
 }
 
 function tailLines(text: string, maxLines = 20): string {
@@ -221,6 +486,7 @@ export async function reapTrackedProcesses(
 
 /** Snapshot root PID and (in tree mode) its current descendants into upstream.trackedProcesses. */
 export async function refreshTrackedProcesses(upstream: Upstream): Promise<TrackedProcess[]> {
+  if (upstream.kind !== "local") return [];
   const pid = upstream.pid ?? upstream.transport.pid;
   if (pid && !upstream.trackedProcesses.has(pid)) {
     const startTime = await getProcessStartTime(pid);
@@ -309,19 +575,44 @@ export async function terminateProcessTree(
   await reapTrackedProcesses(allTracked, graceMs);
 }
 
+async function runWithTimeout(fn: () => Promise<void>, timeoutMs: number): Promise<void> {
+  if (timeoutMs <= 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      fn().catch(() => {}),
+      new Promise<void>((r) => {
+        timer = setTimeout(r, timeoutMs);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function terminateUpstream(upstream: Upstream, graceMs?: number): Promise<void> {
   if (upstream.closed) return;
   upstream.closed = true;
+  const effectiveGraceMs = graceMs ?? upstream.shutdownGraceMs;
+  if (upstream.kind === "remote") {
+    const deadline = Date.now() + effectiveGraceMs;
+    await runWithTimeout(() => upstream.transport.terminateSession(), effectiveGraceMs);
+    const remaining = Math.max(0, deadline - Date.now());
+    if (remaining > 0) {
+      await runWithTimeout(() => upstream.client.close(), remaining);
+    } else {
+      void upstream.client.close().catch(() => {});
+    }
+    return;
+  }
   const pid = upstream.pid ?? upstream.transport.pid;
   const trackedProcesses: TrackedProcess[] = [...upstream.trackedProcesses.entries()].map(
     ([p, startTime]) => ({ pid: p, startTime }),
   );
-  await terminateProcessTree(
-    pid,
-    () => upstream.client.close(),
-    graceMs ?? upstream.shutdownGraceMs,
-    { trackedProcesses },
-  );
+  await terminateProcessTree(pid, () => upstream.client.close(), effectiveGraceMs, {
+    trackedProcesses,
+  });
 }
 
 export async function connectUpstream(
@@ -329,12 +620,6 @@ export async function connectUpstream(
   profile: Profile,
   opts?: ConnectOptions,
 ): Promise<Upstream> {
-  if (profile.url !== undefined || profile.command === undefined) {
-    throw new Error(
-      `Profile "${name}" uses a remote URL, and remote servers cannot be connected yet.`,
-    );
-  }
-  const command = profile.command;
   const expanded = expandProfileTemplates(profile, {
     env: opts?.env ?? process.env,
     ...(opts?.repoEnv ? { repoEnv: opts.repoEnv } : {}),
@@ -407,12 +692,162 @@ export async function connectUpstream(
           ),
         );
       }
+      if (expanded.invalidUrl) {
+        const line = findTomlLine(opts.rawText, {
+          server: opts.serverName,
+          profile: name,
+          field: "url",
+        });
+        throw new Error(
+          formatSetupError(
+            invalidUrlError({
+              configPath: opts.configPath,
+              server: opts.serverName,
+              profile: name,
+              reason: expanded.invalidUrl,
+              ...(line !== undefined ? { line } : {}),
+            }),
+          ),
+        );
+      }
+      const firstInvalidHeader = expanded.invalidHeaders?.[0];
+      if (firstInvalidHeader) {
+        const line = findTomlLine(opts.rawText, {
+          server: opts.serverName,
+          profile: name,
+          field: "headers",
+        });
+        throw new Error(
+          formatSetupError(
+            invalidHeaderError({
+              configPath: opts.configPath,
+              server: opts.serverName,
+              profile: name,
+              headerName: firstInvalidHeader.headerName,
+              reason: firstInvalidHeader.reason,
+              ...(line !== undefined ? { line } : {}),
+            }),
+          ),
+        );
+      }
     }
     throw new MissingTemplateVariablesError(expanded.missing, undefined, {
       missingSettings: expanded.missingSettings,
       invalidSettings: expanded.invalidSettings,
+      ...(expanded.invalidUrl !== undefined ? { invalidUrl: expanded.invalidUrl } : {}),
+      ...(expanded.invalidHeaders ? { invalidHeaders: expanded.invalidHeaders } : {}),
     });
   }
+
+  const graceMs = profile.shutdownGraceMs ?? opts?.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
+
+  if (profile.url !== undefined && expanded.url !== undefined) {
+    const headers = expanded.headers;
+    const resumingRequests = new Set<string | number>();
+    const droppedStreamErrors = new Map<string, Error>();
+
+    const failDroppedRequest = (requestId: string | number, err: Error) => {
+      resumingRequests.delete(requestId);
+      const sentinel = `__simple_mcp_stream_dropped_${randomUUID()}__`;
+      droppedStreamErrors.set(sentinel, err);
+      transport.onmessage?.({
+        jsonrpc: "2.0",
+        id: requestId,
+        error: { code: -32000, message: sentinel },
+      });
+    };
+
+    const monitoredFetch = createSseMonitoringFetch({
+      onStreamDropped: (requestId, err) => failDroppedRequest(requestId, err),
+      onResumableStreamEnded: (requestId) => {
+        resumingRequests.add(requestId);
+      },
+      onResponseReceived: (requestId) => {
+        resumingRequests.delete(requestId);
+      },
+    });
+
+    const transport = new StreamableHTTPClientTransport(new URL(expanded.url), {
+      fetch: monitoredFetch,
+      ...(headers && Object.keys(headers).length > 0 ? { requestInit: { headers } } : {}),
+    });
+    const client = new Client({ name: "simple-mcp", version });
+
+    let timedOut = false;
+    const connectRemote = async () => {
+      if (opts?.startTimeoutMs !== undefined && opts.startTimeoutMs > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            client.connect(transport),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => {
+                timedOut = true;
+                reject(new Error(`Connection timed out after ${opts.startTimeoutMs}ms`));
+              }, opts.startTimeoutMs);
+              timer.unref();
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      } else {
+        await client.connect(transport);
+      }
+    };
+
+    try {
+      await connectRemote();
+    } catch (err) {
+      await runWithTimeout(() => client.close(), graceMs);
+      throw new Error(
+        formatRemoteError(err, {
+          url: expanded.url,
+          envValues: expanded.envValues,
+          phase: "connect",
+          timedOut,
+          ...(opts?.startTimeoutMs !== undefined ? { timeoutMs: opts.startTimeoutMs } : {}),
+        }),
+      );
+    }
+
+    const upstream: RemoteUpstream = {
+      kind: "remote",
+      profile: name,
+      client,
+      transport,
+      url: expanded.url,
+      shutdownGraceMs: graceMs,
+      defaultedVars: expanded.defaulted,
+      envValues: expanded.envValues,
+      inFlight: 0,
+      retired: false,
+      closed: false,
+      handleClientError(err: Error) {
+        if (resumingRequests.size > 0 && err.message.includes("Maximum reconnection attempts")) {
+          for (const reqId of [...resumingRequests]) {
+            failDroppedRequest(reqId, err);
+          }
+        }
+      },
+      takeDroppedStreamError(err: unknown): Error | undefined {
+        if (!(err instanceof Error) || droppedStreamErrors.size === 0) return undefined;
+        for (const [sentinel, droppedErr] of droppedStreamErrors.entries()) {
+          if (err.message.includes(sentinel)) {
+            droppedStreamErrors.delete(sentinel);
+            return droppedErr;
+          }
+        }
+        return undefined;
+      },
+    };
+    return upstream;
+  }
+
+  if (profile.command === undefined) {
+    throw new Error(`Profile "${name}" must specify either "command" or "url".`);
+  }
+  const command = profile.command;
   const transport = new StdioClientTransport({
     command,
     args: expanded.args,
@@ -433,7 +868,6 @@ export async function connectUpstream(
   }
 
   const client = new Client({ name: "simple-mcp", version });
-  const graceMs = profile.shutdownGraceMs ?? opts?.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
 
   const formatLaunchFailure = async (err: unknown, timedOut: boolean): Promise<Error> => {
     // Allow any final stderr chunk from a dying child to flush.
@@ -527,7 +961,8 @@ export async function connectUpstream(
     }
   }
 
-  const upstream: Upstream = {
+  const upstream: LocalUpstream = {
+    kind: "local",
     profile: name,
     client,
     transport,
