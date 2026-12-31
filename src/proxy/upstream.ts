@@ -329,6 +329,12 @@ export async function connectUpstream(
   profile: Profile,
   opts?: ConnectOptions,
 ): Promise<Upstream> {
+  if (profile.url !== undefined || profile.command === undefined) {
+    throw new Error(
+      `Profile "${name}" uses a remote URL, and remote servers cannot be connected yet.`,
+    );
+  }
+  const command = profile.command;
   const expanded = expandProfileTemplates(profile, {
     env: opts?.env ?? process.env,
     ...(opts?.repoEnv ? { repoEnv: opts.repoEnv } : {}),
@@ -407,12 +413,6 @@ export async function connectUpstream(
       invalidSettings: expanded.invalidSettings,
     });
   }
-  if (profile.command === undefined) {
-    throw new Error(
-      `Profile "${name}" uses a remote URL, and remote servers cannot be connected yet.`,
-    );
-  }
-  const command = profile.command;
   const transport = new StdioClientTransport({
     command,
     args: expanded.args,

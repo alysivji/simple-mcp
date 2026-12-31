@@ -78,11 +78,7 @@
                   "default": "string",
                   "description": "Expected value type: string, integer, or boolean (default string).",
                   "type": "string",
-                  "enum": [
-                    "string",
-                    "integer",
-                    "boolean"
-                  ]
+                  "enum": ["string", "integer", "boolean"]
                 },
                 "allowed": {
                   "description": "Optional allowlist of valid values for this setting.",
@@ -179,20 +175,14 @@
             "description": "Named profiles available for this server."
           }
         },
-        "required": [
-          "default",
-          "profiles"
-        ],
+        "required": ["default", "profiles"],
         "additionalProperties": false,
         "description": "Logical MCP server with one or more switchable profiles."
       },
       "description": "Map of logical server names to their configurations."
     }
   },
-  "required": [
-    "version",
-    "servers"
-  ],
+  "required": ["version", "servers"],
   "additionalProperties": false,
   "description": "Root configuration for .simple-mcp/config.toml."
 }
