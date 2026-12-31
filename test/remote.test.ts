@@ -639,19 +639,18 @@ describe("remote Streamable HTTP upstreams", () => {
     // Check all files in cacheDir and runtimeDir (session files).
     const readAllFiles = async (rootDir: string): Promise<string[]> => {
       const out: string[] = [];
-      let entries: Awaited<ReturnType<typeof readdir>>;
       try {
-        entries = await readdir(rootDir, { withFileTypes: true });
+        const entries = await readdir(rootDir, { withFileTypes: true });
+        for (const entry of entries) {
+          const full = join(rootDir, entry.name);
+          if (entry.isDirectory()) {
+            out.push(...(await readAllFiles(full)));
+          } else if (entry.isFile()) {
+            out.push(await readFile(full, "utf8"));
+          }
+        }
       } catch {
         return out;
-      }
-      for (const entry of entries) {
-        const full = join(rootDir, entry.name);
-        if (entry.isDirectory()) {
-          out.push(...(await readAllFiles(full)));
-        } else if (entry.isFile()) {
-          out.push(await readFile(full, "utf8"));
-        }
       }
       return out;
     };

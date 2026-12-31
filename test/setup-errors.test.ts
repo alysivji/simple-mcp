@@ -494,14 +494,4 @@ headers = { Authorization = "Bearer \${BAD_HEADER_TOK}" }
       fetchSpy.mockRestore();
     }
   });
-
-  it("connectUpstream returns a clear error for remote url profiles", async () => {
-    await expect(
-      connectUpstream("remote", {
-        url: "https://mcp.sentry.dev/mcp",
-        headers: { Authorization: "Bearer secret-tok" },
-        agentSelectable: true,
-      }),
-    ).rejects.toThrow(/remote servers cannot be connected yet/);
-  });
 });
