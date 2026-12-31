@@ -68,3 +68,34 @@ args = [
   "${settings.browser_url}",
   "--no-usage-statistics",
 ]
+
+# DeepWiki: public remote MCP server over Streamable HTTP (no auth required).
+[servers.deepwiki]
+default = "remote"
+description = "Public repository documentation search (DeepWiki)"
+
+[servers.deepwiki.profiles.remote]
+description = "Hosted DeepWiki MCP server"
+url = "https://mcp.deepwiki.com/mcp"
+
+# GitHub: mix a hosted remote profile (header auth) and a local stdio profile on one server.
+# Save the token with: simple-mcp env set GITHUB_PERSONAL_ACCESS_TOKEN=<token> --global
+[servers.github]
+default = "remote"
+description = "GitHub repositories, issues, and pull requests"
+
+[servers.github.settings.token]
+description = "GitHub personal access token"
+env = "GITHUB_PERSONAL_ACCESS_TOKEN"
+secret = true
+
+[servers.github.profiles.remote]
+description = "Hosted GitHub MCP server"
+url = "https://api.githubcopilot.com/mcp/"
+headers = { Authorization = "Bearer ${settings.token}" }
+
+[servers.github.profiles.local]
+description = "Local stdio GitHub MCP server"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${settings.token}" }
