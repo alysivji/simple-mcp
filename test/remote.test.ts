@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -534,5 +534,173 @@ describe("remote Streamable HTTP upstreams", () => {
     await sup.switchProfile("local", { fromAgent: true });
     expect(sup.status().active).toBe("local");
     expect(await textOf(sup, "whoami")).toBe("local-p");
+  });
+
+  it("never leaks a known token in errors, stderr, status, cache files, or session files even when echoed back", async () => {
+    const TOKEN = "tok_super_secret_987654321";
+    const fixture = await startFixture({ profileId: "secret-test" });
+
+    // 1. Server echoes the Authorization header in a 500 error body (including a long body).
+    const padding = "x".repeat(400);
+    fixture.setFault({
+      kind: "status",
+      status: 500,
+      body: (req) => `echoed: ${req.headers.authorization ?? ""} ${padding}`,
+      match: (r) => r.mcpMethod === "tools/call" && r.toolName === "whoami",
+      once: true,
+    });
+
+    const dir = await mkdtemp(join(tmpdir(), "smcp-remote-secret-"));
+    tempDirs.push(dir);
+    await mkdir(join(dir, ".simple-mcp"), { recursive: true });
+    const configPath = join(dir, ".simple-mcp", "config.toml");
+    const runtimeDir = join(dir, "run");
+    const cacheDir = join(dir, "cache");
+
+    const config = {
+      version: 1,
+      servers: {
+        rem: {
+          default: "main",
+          settings: {
+            token: { env: "REMOTE_API_TOKEN", secret: true },
+          },
+          profiles: {
+            main: {
+              url: fixture.url,
+              headers: {
+                Authorization: "Bearer ${settings.token}",
+              },
+            },
+          },
+        },
+      },
+    };
+    await writeFile(configPath, stringifyToml(config), "utf8");
+
+    const env = {
+      ...getDefaultEnvironment(),
+      SIMPLE_MCP_RUNTIME_DIR: runtimeDir,
+      SIMPLE_MCP_CACHE_DIR: cacheDir,
+      REMOTE_API_TOKEN: TOKEN,
+    };
+
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [bin, "serve", "--config", configPath],
+      env,
+      stderr: "pipe",
+    });
+    let stderrOutput = "";
+    transport.stderr?.on("data", (chunk: Buffer | string) => {
+      stderrOutput += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    });
+
+    const client = new Client({ name: "secret-gw-test", version: "1.0.0" });
+    await client.connect(transport);
+    clients.push(client);
+
+    const callGw = async (name: string, args: Record<string, unknown> = {}) => {
+      const res = (await client.callTool({ name, arguments: args })) as {
+        isError?: boolean;
+        content: { type: string; text: string }[];
+      };
+      return { isError: Boolean(res.isError), text: res.content[0]?.text ?? "" };
+    };
+
+    // Wait for background indexing to write cache file.
+    let search = await callGw("search_tools", { query: "whoami" });
+    const deadline = Date.now() + 5_000;
+    while (!search.text.includes("rem.whoami") && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+      search = await callGw("search_tools", { query: "whoami" });
+    }
+
+    // Trigger HTTP 500 error that echoes the token back.
+    const httpErrRes = await callGw("call_tool", { name: "rem.whoami", arguments: {} });
+    expect(httpErrRes.isError).toBe(true);
+    expect(httpErrRes.text).not.toContain(TOKEN);
+
+    // Trigger MCP tool error that echoes the Authorization header back.
+    const toolErrRes = await callGw("call_tool", {
+      name: "rem.echo_error",
+      arguments: { header: "authorization", message: "failed" },
+    });
+    expect(toolErrRes.isError).toBe(true);
+    expect(toolErrRes.text).not.toContain(TOKEN);
+
+    // Check status output.
+    const statusRes = await callGw("status");
+    expect(statusRes.text).not.toContain(TOKEN);
+
+    // Check stderr.
+    expect(stderrOutput).not.toContain(TOKEN);
+
+    // Check all files in cacheDir and runtimeDir (session files).
+    const readAllFiles = async (rootDir: string): Promise<string[]> => {
+      const out: string[] = [];
+      let entries: Awaited<ReturnType<typeof readdir>>;
+      try {
+        entries = await readdir(rootDir, { withFileTypes: true });
+      } catch {
+        return out;
+      }
+      for (const entry of entries) {
+        const full = join(rootDir, entry.name);
+        if (entry.isDirectory()) {
+          out.push(...(await readAllFiles(full)));
+        } else if (entry.isFile()) {
+          out.push(await readFile(full, "utf8"));
+        }
+      }
+      return out;
+    };
+
+    const cacheContents = await readAllFiles(cacheDir);
+    expect(cacheContents.length).toBeGreaterThan(0);
+    for (const content of cacheContents) {
+      expect(content).not.toContain(TOKEN);
+    }
+
+    const sessionContents = await readAllFiles(runtimeDir);
+    expect(sessionContents.length).toBeGreaterThan(0);
+    for (const content of sessionContents) {
+      expect(content).not.toContain(TOKEN);
+    }
+  });
+
+  it("redacts each cookie value individually from a literal Cookie header", async () => {
+    const fixture = await startFixture({ profileId: "cookie-test" });
+    fixture.setFault({
+      kind: "status",
+      status: 500,
+      body: "rejected cookie sid=abc123 and theme=dark",
+      match: (r) => r.mcpMethod === "tools/call",
+    });
+
+    const sup = trackSupervisor(
+      createServerSupervisor("rem", {
+        default: "main",
+        profiles: {
+          main: {
+            url: fixture.url,
+            headers: {
+              Cookie: "sid=abc123; theme=dark",
+            },
+            agentSelectable: true,
+          },
+        },
+      }),
+    );
+
+    let errMsg = "";
+    try {
+      await sup.callTool("whoami", {});
+    } catch (err) {
+      errMsg = err instanceof Error ? err.message : String(err);
+    }
+    expect(errMsg).not.toContain("abc123");
+    expect(errMsg).not.toContain("dark");
+    expect(errMsg).toContain("[REDACTED]");
   });
 });

@@ -358,6 +358,18 @@ function collectSensitiveHeaderValues(
   const trimmed = expandedVal.trim();
   if (trimmed.length === 0) return;
   out.push(expandedVal);
+  if (/cookie/i.test(headerName)) {
+    for (const pair of trimmed.split(";")) {
+      const eqIdx = pair.indexOf("=");
+      if (eqIdx > 0) {
+        const cookieVal = pair.slice(eqIdx + 1).trim();
+        if (cookieVal.length > 0) {
+          out.push(cookieVal);
+        }
+      }
+    }
+    return;
+  }
   const spaceIdx = trimmed.indexOf(" ");
   if (spaceIdx > 0) {
     const credential = trimmed.slice(spaceIdx + 1).trim();
