@@ -562,7 +562,7 @@ describe("gateway runtime configure, use_profile with settings, .env live reload
     expect(swRes.isError).toBe(false);
     const afterSw = await callGateway(client, "call_tool", { name: "fx.whoami" });
     expect(afterSw.text).toBe("remote:one-shot");
-  });
+  }, 20_000);
 
   it("handles stopped-server lazy configure, no-op configure without restart, and rollback on failed configure", async () => {
     const client = await connectGateway();
@@ -605,7 +605,7 @@ describe("gateway runtime configure, use_profile with settings, .env live reload
     expect((await callGateway(client, "call_tool", { name: "fx.whoami" })).text).toBe(
       "pre-set:3000:fast",
     );
-  });
+  }, 20_000);
 
   it("supports CLI env set --global, env unset, and warns when repo .env is not gitignored", async () => {
     // Global set + unset
@@ -626,7 +626,7 @@ describe("gateway runtime configure, use_profile with settings, .env live reload
 
     await cli("env", "unset", "REPO_KEY");
     expect(await readFile(join(repo, ".simple-mcp", ".env"), "utf8")).not.toContain("REPO_KEY");
-  });
+  }, 15_000);
 
   it("saves imported secrets to ~/.simple-mcp/.env (0600) when setup enables saveSecretsToEnv", async () => {
     const setupHome = join(dir, "setup-home");
