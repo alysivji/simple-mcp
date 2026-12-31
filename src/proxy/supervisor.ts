@@ -44,6 +44,7 @@ import {
   DEFAULT_SHUTDOWN_GRACE_MS,
   formatRemoteError,
   isRemoteConnectionLostError,
+  isRemoteSessionExpiredError,
   redactEnvValues,
   refreshTrackedProcesses,
   type TrackedProcess,
@@ -315,6 +316,9 @@ export function createServerSupervisor(
       let lastError: string | undefined;
       upstream.client.onerror = (err) => {
         lastError = err.message || String(err);
+        if (upstream.kind === "remote") {
+          upstream.handleClientError(err);
+        }
       };
       upstream.client.onclose = () => {
         // The core ignores exits it caused (terminating/retiring upstreams).
@@ -364,15 +368,20 @@ export function createServerSupervisor(
         send({ type: "callDone", gen, id, ok: true });
       } catch (err) {
         const isRemote = upstream.kind === "remote";
+        const droppedStreamErr = isRemote ? upstream.takeDroppedStreamError(err) : undefined;
         const msg = isRemote
-          ? formatRemoteError(err, {
+          ? formatRemoteError(droppedStreamErr ?? err, {
               url: upstream.url,
               envValues: upstream.envValues,
               phase: "call",
+              ...(droppedStreamErr ? { droppedStream: true } : {}),
             })
           : redactEnvValues(err instanceof Error ? err.message : String(err), upstream.envValues);
         const context = formatToolErrorContext(serverName, upstream);
-        const connectionLost = isRemote && isRemoteConnectionLostError(err) ? msg : undefined;
+        const isLost =
+          isRemote && (droppedStreamErr !== undefined || isRemoteConnectionLostError(err));
+        const connectionLost = isLost ? msg : undefined;
+        const noBackoff = isRemote && isRemoteSessionExpiredError(err);
         settle(id, { error: new Error(`${msg}\n${context}`) });
         send({
           type: "callDone",
@@ -380,6 +389,7 @@ export function createServerSupervisor(
           id,
           ok: false,
           ...(connectionLost !== undefined ? { connectionLost } : {}),
+          ...(noBackoff ? { noBackoff: true } : {}),
         });
       } finally {
         upstream.inFlight--;

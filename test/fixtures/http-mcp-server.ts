@@ -37,6 +37,16 @@ export type FaultRule =
       kind: "drop";
       match?: (req: RecordedRequest) => boolean;
       once?: boolean;
+    }
+  | {
+      kind: "custom";
+      handler: (
+        req: IncomingMessage,
+        res: ServerResponse,
+        recorded: RecordedRequest,
+      ) => void | Promise<void>;
+      match?: (req: RecordedRequest) => boolean;
+      once?: boolean;
     };
 
 export type HttpMcpFixtureOptions = {
@@ -178,6 +188,10 @@ export async function startHttpMcpFixture(opts?: HttpMcpFixtureOptions): Promise
       }
       if (fault.kind === "drop") {
         req.socket.destroy();
+        return;
+      }
+      if (fault.kind === "custom") {
+        await fault.handler(req, res, recorded);
         return;
       }
       const responseBody =

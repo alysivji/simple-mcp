@@ -155,7 +155,14 @@ export type Msg =
   | { type: "started"; gen: number }
   | { type: "startFailed"; gen: number; error: string }
   | { type: "exited"; gen: number; reason: string }
-  | { type: "callDone"; gen: number; id: string; ok: boolean; connectionLost?: string }
+  | {
+      type: "callDone";
+      gen: number;
+      id: string;
+      ok: boolean;
+      connectionLost?: string;
+      noBackoff?: boolean;
+    }
   | { type: "idleTimeout"; gen: number }
   | { type: "terminated"; gen: number };
 
@@ -224,7 +231,7 @@ class Transition {
       case "exited":
         return this.exited(msg.gen, msg.reason);
       case "callDone":
-        return this.callDone(msg.gen, msg.id, msg.ok, msg.connectionLost);
+        return this.callDone(msg.gen, msg.id, msg.ok, msg.connectionLost, msg.noBackoff);
       case "idleTimeout":
         return this.idleTimeout(msg.gen);
       case "terminated":
@@ -536,7 +543,13 @@ class Transition {
     this.terminate(gen);
   }
 
-  private callDone(gen: number, id: string, ok: boolean, connectionLost?: string) {
+  private callDone(
+    gen: number,
+    id: string,
+    ok: boolean,
+    connectionLost?: string,
+    noBackoff?: boolean,
+  ) {
     const s = this.s;
     const up = s.upstreams[gen];
     if (!up) return;
@@ -549,9 +562,15 @@ class Transition {
       if (s.current === gen) {
         s.current = null;
         this.fx.push({ type: "clearIdleTimer" });
-        this.recordFailure(connectionLost);
+        if (noBackoff) {
+          s.failureReason = connectionLost;
+          s.retryAt = null;
+          this.log(`server ${this.config.serverName} session lost: ${connectionLost}`);
+        } else {
+          this.recordFailure(connectionLost);
+        }
       }
-      this.terminate(gen);
+      this.retire(gen);
       return;
     }
 

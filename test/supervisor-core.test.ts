@@ -656,5 +656,54 @@ describe("supervisor core", () => {
       expect(a.state.current).toBe(2);
       expect(serverState(a.state)).toBe("ready");
     });
+
+    it("retires the upstream and lets other in-flight calls finish before terminating (problem 2)", () => {
+      const a = actor();
+      a.send({ type: "call", id: "c1" });
+      a.send({ type: "started", gen: 1 });
+      // Second call starts while c1 is still in flight.
+      expect(main(a.send({ type: "call", id: "c2" }))).toEqual([
+        { type: "forward", id: "c2", gen: 1 },
+      ]);
+
+      // c2 fails with connectionLost -> gen 1 becomes retiring (NOT terminated yet), current is null.
+      expect(
+        main(a.send({ type: "callDone", gen: 1, id: "c2", ok: false, connectionLost: "dropped" })),
+      ).toEqual([]);
+      expect(a.state.current).toBeNull();
+      expect(a.state.upstreams[1]?.status).toBe("retiring");
+
+      // c1 finishes -> now gen 1 terminates.
+      expect(main(a.send({ type: "callDone", gen: 1, id: "c1", ok: true }))).toEqual([
+        { type: "terminate", gen: 1 },
+      ]);
+      expect(a.state.upstreams[1]?.status).toBe("terminating");
+    });
+
+    it("reconnects immediately without backoff after an expired session (problem 4)", () => {
+      const a = actor();
+      a.send({ type: "call", id: "c1" });
+      a.send({ type: "started", gen: 1 });
+
+      // c1 fails with 404 expired session (noBackoff: true).
+      expect(
+        main(
+          a.send({
+            type: "callDone",
+            gen: 1,
+            id: "c1",
+            ok: false,
+            connectionLost: "session expired (404)",
+            noBackoff: true,
+          }),
+        ),
+      ).toEqual([{ type: "terminate", gen: 1 }]);
+      a.send({ type: "terminated", gen: 1 });
+
+      // Immediate retry at the exact same timestamp (no advance!) spawns gen 2 immediately.
+      expect(main(a.send({ type: "call", id: "c2" }))).toEqual([
+        { type: "spawn", gen: 2, profile: "a" },
+      ]);
+    });
   });
 });

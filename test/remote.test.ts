@@ -702,4 +702,232 @@ describe("remote Streamable HTTP upstreams", () => {
     expect(errMsg).not.toContain("dark");
     expect(errMsg).toContain("[REDACTED]");
   });
+
+  it("fails promptly without retrying when an SSE response stream destroys the socket or ends without a result (problem 1)", async () => {
+    const fixture = await startFixture({ profileId: "sse-drop-ok" });
+    let now = 10_000;
+    const sup = trackSupervisor(
+      createServerSupervisor(
+        "rem",
+        {
+          default: "main",
+          profiles: { main: { url: fixture.url, agentSelectable: true } },
+        },
+        { now: () => now },
+      ),
+    );
+
+    expect(await textOf(sup, "whoami")).toBe("sse-drop-ok");
+
+    // 1a. Server answers 200 text/event-stream, sends a comment, then destroys the socket.
+    fixture.clearRequests();
+    fixture.setFault({
+      kind: "custom",
+      match: (r) => r.mcpMethod === "tools/call",
+      once: true,
+      handler: (req, res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(": keepalive\n\n");
+        setTimeout(() => req.socket.destroy(), 20);
+      },
+    });
+
+    const startA = Date.now();
+    await expect(sup.callTool("whoami", {})).rejects.toThrow(/dropped.*not retried/i);
+    expect(Date.now() - startA).toBeLessThan(2_000);
+    expect(fixture.requests.filter((r) => r.mcpMethod === "tools/call")).toHaveLength(1);
+    expect(sup.status().state).toBe("failed");
+
+    // Reconnects on next call after backoff.
+    now += 1_000;
+    expect(await textOf(sup, "whoami")).toBe("sse-drop-ok");
+
+    // 1b. Server answers 200 text/event-stream, sends a comment, then ends the stream cleanly.
+    fixture.clearRequests();
+    fixture.setFault({
+      kind: "custom",
+      match: (r) => r.mcpMethod === "tools/call",
+      once: true,
+      handler: (_req, res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(": keepalive\n\n");
+        res.end();
+      },
+    });
+
+    const startB = Date.now();
+    await expect(sup.callTool("whoami", {})).rejects.toThrow(/dropped.*not retried/i);
+    expect(Date.now() - startB).toBeLessThan(2_000);
+    expect(fixture.requests.filter((r) => r.mcpMethod === "tools/call")).toHaveLength(1);
+    expect(sup.status().state).toBe("failed");
+
+    // Reconnects on next call after backoff.
+    now += 1_000;
+    expect(await textOf(sup, "whoami")).toBe("sse-drop-ok");
+  });
+
+  it("lets other in-flight calls finish when one parallel call drops its socket (problem 2)", async () => {
+    const fixture = await startFixture({ profileId: "parallel-ok" });
+    let now = 10_000;
+    const sup = trackSupervisor(
+      createServerSupervisor(
+        "rem",
+        {
+          default: "main",
+          profiles: { main: { url: fixture.url, agentSelectable: true } },
+        },
+        { now: () => now },
+      ),
+    );
+
+    expect(await textOf(sup, "whoami")).toBe("parallel-ok");
+
+    // Drop only the parallel `whoami` call, while `slow` is in flight.
+    fixture.setFault({
+      kind: "drop",
+      match: (r) => r.mcpMethod === "tools/call" && r.toolName === "whoami",
+      once: true,
+    });
+
+    const slowPromise = textOf(sup, "slow", { ms: 200 });
+    await new Promise((r) => setTimeout(r, 30));
+    const droppedPromise = sup.callTool("whoami", {});
+
+    await expect(droppedPromise).rejects.toThrow(/dropped/i);
+    // The slow call must still succeed!
+    expect(await slowPromise).toBe("parallel-ok");
+
+    // Next call after backoff reconnects cleanly.
+    now += 1_000;
+    expect(await textOf(sup, "whoami")).toBe("parallel-ok");
+  });
+
+  it("does not mistake a server JSON-RPC error containing 'terminated' or 'fetch failed' for a lost connection (problem 3)", async () => {
+    const fixture = await startFixture({ profileId: "rpc-err-ok" });
+    const sup = trackSupervisor(
+      createServerSupervisor("rem", {
+        default: "main",
+        profiles: { main: { url: fixture.url, agentSelectable: true } },
+      }),
+    );
+
+    expect(await textOf(sup, "whoami")).toBe("rpc-err-ok");
+    const initCountBefore = fixture.requests.filter((r) => r.mcpMethod === "initialize").length;
+
+    fixture.setFault({
+      kind: "custom",
+      match: (r) => r.mcpMethod === "tools/call",
+      once: true,
+      handler: (_req, res, recorded) => {
+        const body = recorded.body as { id?: string | number };
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            error: { code: -32000, message: "job terminated: upstream fetch failed" },
+          }),
+        );
+      },
+    });
+
+    let errMsg = "";
+    try {
+      await sup.callTool("whoami", {});
+    } catch (err) {
+      errMsg = err instanceof Error ? err.message : String(err);
+    }
+    expect(errMsg).toContain("job terminated: upstream fetch failed");
+    expect(errMsg).not.toContain("was dropped");
+    expect(sup.status().state).toBe("ready");
+
+    // Next call reuses the same session without reconnecting.
+    expect(await textOf(sup, "whoami")).toBe("rpc-err-ok");
+    expect(fixture.requests.filter((r) => r.mcpMethod === "initialize").length).toBe(
+      initCountBefore,
+    );
+  });
+
+  it("reconnects immediately without backoff on retry after a 404 expired session (problem 4)", async () => {
+    const fixture = await startFixture({ profileId: "instant-retry" });
+    // Fixed clock: if backoff were applied, an immediate retry would fail with "retry in 1s".
+    const fixedNow = 10_000;
+    const sup = trackSupervisor(
+      createServerSupervisor(
+        "rem",
+        {
+          default: "main",
+          profiles: { main: { url: fixture.url, agentSelectable: true } },
+        },
+        { now: () => fixedNow },
+      ),
+    );
+
+    expect(await textOf(sup, "whoami")).toBe("instant-retry");
+    await fixture.expireSessions();
+
+    await expect(sup.callTool("whoami", {})).rejects.toThrow(/404/);
+    // Immediate retry at the exact same timestamp succeeds!
+    expect(await textOf(sup, "whoami")).toBe("instant-retry");
+  });
+
+  it("strips query/fragment from error URLs and redacts literal query values raw and URL-encoded (problem 5)", async () => {
+    const fixture = await startFixture({ profileId: "query-secret" });
+    const rawSecret = "LITERAL/SECRET+KEY";
+    const encodedSecret = encodeURIComponent(rawSecret);
+
+    // 403 error must not include query string in the URL.
+    fixture.setFault({ kind: "status", status: 403, body: "Forbidden" });
+    const sup1 = trackSupervisor(
+      createServerSupervisor("rem", {
+        default: "main",
+        profiles: {
+          main: {
+            url: `${fixture.url}?api_key=${encodedSecret}#frag`,
+            agentSelectable: true,
+          },
+        },
+      }),
+    );
+
+    let err403 = "";
+    try {
+      await sup1.callTool("whoami", {});
+    } catch (err) {
+      err403 = err instanceof Error ? err.message : String(err);
+    }
+    expect(err403).toContain("403");
+    expect(err403).not.toContain("api_key");
+    expect(err403).not.toContain(rawSecret);
+    expect(err403).not.toContain(encodedSecret);
+    expect(err403).not.toContain("#frag");
+
+    // 500 error echoing both raw and URL-encoded query values must redact both.
+    fixture.setFault({
+      kind: "status",
+      status: 500,
+      body: `bad key raw=${rawSecret} enc=${encodedSecret}`,
+    });
+    const sup2 = trackSupervisor(
+      createServerSupervisor("rem2", {
+        default: "main",
+        profiles: {
+          main: {
+            url: `${fixture.url}?api_key=${encodedSecret}`,
+            agentSelectable: true,
+          },
+        },
+      }),
+    );
+
+    let err500 = "";
+    try {
+      await sup2.callTool("whoami", {});
+    } catch (err) {
+      err500 = err instanceof Error ? err.message : String(err);
+    }
+    expect(err500).not.toContain(rawSecret);
+    expect(err500).not.toContain(encodedSecret);
+    expect(err500).toContain("[REDACTED]");
+  });
 });

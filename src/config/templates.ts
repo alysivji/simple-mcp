@@ -349,6 +349,31 @@ const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const SECRET_HEADER_NAME_RE =
   /(?:key|token|secret|pass|pwd|auth|cred|private|cookie|session|jwt|bearer|pat|sig)/i;
 
+function collectSensitiveUrlQueryValues(expandedUrl: string, out: string[]): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(expandedUrl);
+  } catch {
+    return;
+  }
+  for (const [, val] of parsed.searchParams.entries()) {
+    if (val.length > 0) {
+      out.push(val);
+      const encoded = encodeURIComponent(val);
+      if (encoded !== val) out.push(encoded);
+    }
+  }
+  if (parsed.search.length > 1) {
+    for (const part of parsed.search.slice(1).split("&")) {
+      const eqIdx = part.indexOf("=");
+      if (eqIdx > 0) {
+        const rawVal = part.slice(eqIdx + 1);
+        if (rawVal.length > 0) out.push(rawVal);
+      }
+    }
+  }
+}
+
 function collectSensitiveHeaderValues(
   headerName: string,
   expandedVal: string,
@@ -596,6 +621,9 @@ export function expandProfileTemplates(
     const missingAfter = missing.length + missingSettings.length + invalidSettings.length;
     if (missingAfter === missingBefore) {
       invalidUrl = validateExpandedRemoteUrl(resolvedUrl) ?? undefined;
+      if (invalidUrl === undefined) {
+        collectSensitiveUrlQueryValues(resolvedUrl, envValues);
+      }
     }
   }
 
