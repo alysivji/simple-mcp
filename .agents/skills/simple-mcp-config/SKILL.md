@@ -1,11 +1,11 @@
 ---
 name: simple-mcp-config
-description: Set up, edit, or repair a repository's .simple-mcp/config.toml using simple-mcp init, schema, and check. Use when adding an MCP server, creating profiles, or fixing a SIMPLE-MCP SETUP ERROR.
+description: Set up, edit, or repair .simple-mcp/config.toml, declared settings, local .env files, and runtime overrides using simple-mcp. Use when adding an MCP server, declaring settings/secrets, creating profiles, or fixing a SIMPLE-MCP SETUP ERROR.
 ---
 
 # Configuring and repairing `.simple-mcp/config.toml`
 
-Use this skill whenever a user asks to configure MCP servers for a repository, add or change profiles, or fix a `SIMPLE-MCP SETUP ERROR`.
+Use this skill whenever a user asks to configure MCP servers for a repository, declare settings or secrets, manage `.simple-mcp/.env` / `~/.simple-mcp/.env`, override settings at runtime, or fix a `SIMPLE-MCP SETUP ERROR`.
 
 ## Workflow
 
@@ -34,7 +34,25 @@ Use this skill whenever a user asks to configure MCP servers for a repository, a
    - Use `secret = true` for tokens/passwords (blocks agent access and always redacts).
    - `${VAR}` and `${VAR:-default}` also work in profile `args` and `env` and resolve from `process.env`, repo `.simple-mcp/.env`, and global `~/.simple-mcp/.env`. Templates are not expanded in `command`.
 
-4. **Validate without starting any server:**
+4. **Declare settings and secrets cleanly:**
+   ```toml
+   [servers.tilt.settings.port]
+   description = "Port Tilt is listening on"
+   type = "integer"       # string (default), integer, or boolean; optional `allowed = [...]`
+   env = "TILT_PORT"
+   default = "10350"
+
+   [servers.github.settings.token]
+   description = "GitHub personal access token"
+   env = "GITHUB_PERSONAL_ACCESS_TOKEN"
+   secret = true          # implies agentSettable = false; always redacted
+   ```
+   - Reference declared settings in profile `args` and `env` with `${settings.<key>}`.
+   - Precedence: **runtime override > process env > repo `.simple-mcp/.env` > global `~/.simple-mcp/.env` > config `default`**.
+   - For persistent local secrets/overrides, tell the user to run `simple-mcp env set KEY=VALUE --global` (`~/.simple-mcp/.env`, mode `0600`) or `simple-mcp env set KEY=VALUE` (repo `.simple-mcp/.env` — make sure `.simple-mcp/.env` is in `.gitignore`).
+   - For session-only non-secret overrides, call `configure(server, settings)` (or pass `settings` to `use_profile`), or the user can run `simple-mcp set <server> key=value [--unset keys]`.
+
+5. **Validate without starting any server:**
    ```sh
    simple-mcp check
    ```
@@ -56,6 +74,9 @@ Once the user agrees (or when the user asked you to repair the config), use the 
 - **Missing setting (`missing_setting`):**
   - If the setting is agent-settable and you know the value, call `configure(server, settings)` (or `use_profile(server, profile, settings)`). Otherwise ask the user for it.
   - If the setting is a secret (`secret = true`), never ask the user to pass it in a tool call — tell them to run `simple-mcp env set <VAR>=<value> [--global]` (or export it in their shell).
+- **Invalid setting (`invalid_setting`):**
+  - If the setting is agent-settable, call `configure(server, settings)` with a valid value matching its `type` (`string`, `integer`, `boolean`) and `allowed` list.
+  - Otherwise tell the user to update the env var in `.simple-mcp/.env`, `~/.simple-mcp/.env`, or their shell.
 - **Missing environment variable (`missing_env_var`):**
   - If a safe local default makes sense (for example a local port), declare a setting with `default` or use `${VAR:-default}`.
   - Otherwise, do **not** hardcode secrets in `.simple-mcp/config.toml`. Tell the user:
