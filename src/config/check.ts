@@ -1,17 +1,22 @@
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import {
+  isSettingAgentSettable,
   type LoadConfigOptions,
   loadConfigLenient,
   loadLayeredConfig,
   type Profile,
   type ResolveConfigOptions,
+  type SettingDefinition,
 } from "./config.js";
+import { checkRepoEnvGitignore, loadEnvFile, repoEnvPath } from "./env-file.js";
 import {
   commandNotFoundError,
   findTomlLine,
   formatSetupError,
+  invalidSettingError,
   missingEnvVarError,
+  missingSettingError,
   type SetupError,
 } from "./errors.js";
 import { expandProfileTemplates } from "./templates.js";
@@ -52,15 +57,20 @@ export function commandExistsOnPath(
 }
 
 /**
- * Check a single profile for static setup problems (missing command on PATH or unset required env vars).
+ * Check a single profile for static setup problems (missing command on PATH, unset required env vars,
+ * or missing/invalid declared settings).
  */
 export function checkProfileSetup(opts: {
   configPath: string;
   server: string;
   profileName: string;
   profile: Profile;
+  settings?: Record<string, SettingDefinition>;
+  overrides?: Record<string, string>;
   rawText?: string;
   env?: NodeJS.ProcessEnv;
+  repoEnv?: Record<string, string>;
+  globalEnv?: Record<string, string>;
 }): SetupError[] {
   const env = opts.env ?? process.env;
   const errors: SetupError[] = [];
@@ -82,11 +92,17 @@ export function checkProfileSetup(opts: {
     );
   }
 
-  const expanded = expandProfileTemplates(opts.profile, env);
+  const expanded = expandProfileTemplates(opts.profile, {
+    env,
+    ...(opts.repoEnv ? { repoEnv: opts.repoEnv } : {}),
+    ...(opts.globalEnv ? { globalEnv: opts.globalEnv } : {}),
+    ...(opts.settings ? { settings: opts.settings } : {}),
+    ...(opts.overrides ? { overrides: opts.overrides } : {}),
+  });
   if (!expanded.ok) {
     const seen = new Set<string>();
     for (const m of expanded.missing) {
-      const key = `${m.field}:${m.variable}`;
+      const key = `var:${m.field}:${m.variable}`;
       if (seen.has(key)) continue;
       seen.add(key);
       const line = findTomlLine(opts.rawText, {
@@ -105,6 +121,47 @@ export function checkProfileSetup(opts: {
         }),
       );
     }
+    for (const ms of expanded.missingSettings) {
+      const key = `setting:${ms.field}:${ms.setting}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const line = findTomlLine(opts.rawText, {
+        server: opts.server,
+        profile: opts.profileName,
+        field: ms.field,
+      });
+      errors.push(
+        missingSettingError({
+          configPath: opts.configPath,
+          server: opts.server,
+          profile: opts.profileName,
+          field: ms.field,
+          setting: ms.setting,
+          ...(ms.definition.description ? { description: ms.definition.description } : {}),
+          ...(ms.definition.env ? { envVar: ms.definition.env } : {}),
+          secret: ms.definition.secret,
+          agentSettable: isSettingAgentSettable(ms.definition),
+          ...(line !== undefined ? { line } : {}),
+        }),
+      );
+    }
+    for (const inv of expanded.invalidSettings) {
+      const key = `invalid:${inv.setting}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      errors.push(
+        invalidSettingError({
+          configPath: opts.configPath,
+          server: opts.server,
+          profile: opts.profileName,
+          setting: inv.setting,
+          reason: inv.reason,
+          ...(inv.definition.env ? { envVar: inv.definition.env } : {}),
+          secret: inv.definition.secret,
+          agentSettable: isSettingAgentSettable(inv.definition),
+        }),
+      );
+    }
   }
 
   return errors;
@@ -112,7 +169,7 @@ export function checkProfileSetup(opts: {
 
 /**
  * Validate a config file and report every problem at once without starting any server:
- * file/syntax/schema issues, unknown keys, unset required env vars, and missing commands.
+ * file/syntax/schema issues, unknown keys, unset required env vars/settings, and missing commands.
  */
 export async function checkConfig(
   configPath: string,
@@ -120,7 +177,13 @@ export async function checkConfig(
   opts?: LoadConfigOptions,
 ): Promise<CheckResult> {
   const loaded = await loadConfigLenient(configPath, opts);
-  const errors: SetupError[] = [...loaded.fileErrors, ...Object.values(loaded.serverErrors).flat()];
+  const siblingEnvPath = repoEnvPath(configPath);
+  const siblingEnv = siblingEnvPath ? await loadEnvFile(siblingEnvPath) : undefined;
+  const errors: SetupError[] = [
+    ...loaded.fileErrors,
+    ...(siblingEnv?.errors ?? []),
+    ...Object.values(loaded.serverErrors).flat(),
+  ];
 
   for (const [serverName, srv] of Object.entries(loaded.config.servers)) {
     for (const [profileName, profile] of Object.entries(srv.profiles)) {
@@ -130,8 +193,10 @@ export async function checkConfig(
           server: serverName,
           profileName,
           profile,
+          ...(srv.settings ? { settings: srv.settings } : {}),
           ...(loaded.rawText !== undefined ? { rawText: loaded.rawText } : {}),
           env,
+          ...(siblingEnv?.found ? { repoEnv: siblingEnv.values } : {}),
         }),
       );
     }
@@ -148,8 +213,11 @@ export async function checkConfig(
 export type LayeredCheckResult = CheckResult & {
   globalConfig: { path: string; exists: boolean };
   repoConfig?: { path: string; exists: boolean };
+  globalEnv: { path: string; exists: boolean };
+  repoEnv?: { path: string; exists: boolean };
   useGlobal: boolean;
   useGlobalSource?: string;
+  warnings: string[];
 };
 
 /**
@@ -162,7 +230,23 @@ export async function checkLayeredConfig(
 ): Promise<LayeredCheckResult> {
   const env = opts?.env ?? process.env;
   const loaded = await loadLayeredConfig(explicit, opts);
+  const envFiles = loaded.envFiles;
+
   const errors: SetupError[] = [...loaded.fileErrors, ...Object.values(loaded.serverErrors).flat()];
+  const warnings: string[] = [];
+
+  if (envFiles.repoFound && envFiles.repoPath) {
+    const gitStatus = await checkRepoEnvGitignore(envFiles.repoPath);
+    if (gitStatus.inGitRepo && gitStatus.tracked) {
+      warnings.push(
+        `${envFiles.repoPath} is tracked by git. Remove it from git (\`git rm --cached ${envFiles.repoPath}\`) and add \`.simple-mcp/.env\` to \`.gitignore\` so secrets are never committed.`,
+      );
+    } else if (gitStatus.inGitRepo && !gitStatus.ignored) {
+      warnings.push(
+        `${envFiles.repoPath} is not in .gitignore. Add \`.simple-mcp/.env\` to \`.gitignore\` so secrets are not accidentally committed.`,
+      );
+    }
+  }
 
   for (const [serverName, srv] of Object.entries(loaded.config.servers)) {
     const source = loaded.serverSources[serverName];
@@ -181,8 +265,11 @@ export async function checkLayeredConfig(
           server: serverName,
           profileName,
           profile,
+          ...(srv.settings ? { settings: srv.settings } : {}),
           ...(rawText !== undefined ? { rawText } : {}),
           env,
+          repoEnv: envFiles.repoValues,
+          globalEnv: envFiles.globalValues,
         }),
       );
     }
@@ -193,8 +280,13 @@ export async function checkLayeredConfig(
     configPath: loaded.configPath,
     globalConfig: { path: loaded.globalPath, exists: loaded.globalFound },
     ...(loaded.repoPath ? { repoConfig: { path: loaded.repoPath, exists: loaded.repoFound } } : {}),
+    globalEnv: { path: envFiles.globalPath, exists: envFiles.globalFound },
+    ...(envFiles.repoPath
+      ? { repoEnv: { path: envFiles.repoPath, exists: envFiles.repoFound } }
+      : {}),
     useGlobal: loaded.useGlobal,
     ...(loaded.useGlobalSource ? { useGlobalSource: loaded.useGlobalSource } : {}),
+    warnings,
     errors,
     formatted: errors.map(formatSetupError),
   };
@@ -202,19 +294,25 @@ export async function checkLayeredConfig(
 
 /** Format a `LayeredCheckResult` for readable terminal output. */
 export function formatCheckResult(result: LayeredCheckResult): string {
+  const warningBlock =
+    result.warnings.length > 0
+      ? `${result.warnings.map((w) => `Warning: ${w}`).join("\n")}\n\n`
+      : "";
   if (!result.ok) {
-    return result.formatted.join("\n\n");
+    return `${warningBlock}${result.formatted.join("\n\n")}`;
   }
   const checked: string[] = [];
   if (result.useGlobal && result.globalConfig.exists) {
     checked.push(`global: ${result.globalConfig.path}`);
   }
   if (result.repoConfig?.exists) checked.push(`repo: ${result.repoConfig.path}`);
+  if (result.globalEnv.exists) checked.push(`global env: ${result.globalEnv.path}`);
+  if (result.repoEnv?.exists) checked.push(`repo env: ${result.repoEnv.path}`);
   const suffix = !result.useGlobal
     ? ` (global servers turned off by useGlobal = false in ${result.useGlobalSource ?? result.repoConfig?.path ?? "repo config"})`
     : "";
   if (checked.length === 0) {
-    return `OK: no config files found (global or repo)${suffix}`;
+    return `${warningBlock}OK: no config files found (global or repo)${suffix}`;
   }
-  return `OK (${checked.join(", ")})${suffix}`;
+  return `${warningBlock}OK (${checked.join(", ")})${suffix}`;
 }

@@ -84,6 +84,11 @@ export const main = defineCommand({
           description:
             "Placement for folder-specific servers: global, repo, or skip (default: skip with --yes)",
         },
+        "save-secrets": {
+          type: "boolean",
+          description:
+            "Save imported secret values to ~/.simple-mcp/.env (mode 0600) so servers keep working without shell exports",
+        },
         yes: {
           type: "boolean",
           alias: "y",
@@ -97,6 +102,7 @@ export const main = defineCommand({
           const code = await runSetupCli({
             ...(args.agents ? { agents: args.agents } : {}),
             ...(args["folder-servers"] ? { folderServers: args["folder-servers"] } : {}),
+            ...(args["save-secrets"] !== undefined ? { saveSecrets: args["save-secrets"] } : {}),
             yes: args.yes,
           });
           if (code !== 0) {
@@ -341,7 +347,10 @@ export const main = defineCommand({
         if (allErrors.length > 0) {
           throw new Error(formatSetupErrors(allErrors));
         }
-        const summary = await indexConfig(loaded.config, args.server);
+        const summary = await indexConfig(loaded.config, args.server, {
+          repoEnv: loaded.envFiles.repoValues,
+          globalEnv: loaded.envFiles.globalValues,
+        });
         console.log(JSON.stringify(summary));
       },
     }),
@@ -394,6 +403,198 @@ export const main = defineCommand({
           { op: "switch", server: args.server, profile: args.profile },
           args.session,
         );
+      },
+    }),
+    set: defineCommand({
+      meta: {
+        description:
+          "Override declared settings on a running session's server (`simple-mcp set <server> key=value ...`)",
+      },
+      args: {
+        ...serverArg,
+        unset: {
+          type: "string",
+          description: "Comma-separated setting names to reset back to their env/default value",
+        },
+        ...sessionArg,
+      },
+      async run({ args, rawArgs }) {
+        const settings: Record<string, string | null> = {};
+        if (args.unset) {
+          for (const key of args.unset
+            .split(",")
+            .map((k) => k.trim())
+            .filter(Boolean)) {
+            settings[key] = null;
+          }
+        }
+        // Collect `key=value` positional assignments from rawArgs (after the server name).
+        let seenServer = false;
+        for (let i = 0; i < rawArgs.length; i++) {
+          const tok = rawArgs[i] ?? "";
+          if (tok === "--session" || tok === "--unset") {
+            i++;
+            continue;
+          }
+          if (tok.startsWith("--session=") || tok.startsWith("--unset=")) continue;
+          if (tok.startsWith("-")) continue;
+          if (!seenServer) {
+            seenServer = true;
+            continue;
+          }
+          const eq = tok.indexOf("=");
+          if (eq <= 0) {
+            console.error(
+              `Invalid assignment "${tok}". Expected key=value (or use --unset key to clear).`,
+            );
+            process.exitCode = 1;
+            return;
+          }
+          settings[tok.slice(0, eq)] = tok.slice(eq + 1);
+        }
+        if (Object.keys(settings).length === 0) {
+          console.error(
+            "Provide at least one key=value assignment or --unset <key>. Usage: simple-mcp set <server> key=value [--unset key]",
+          );
+          process.exitCode = 1;
+          return;
+        }
+        await control(
+          args.server,
+          { op: "configure", server: args.server, settings },
+          args.session,
+        );
+      },
+    }),
+    env: defineCommand({
+      meta: {
+        description:
+          "Manage persistent local .env files (~/.simple-mcp/.env or .simple-mcp/.env, mode 0600)",
+      },
+      subCommands: {
+        set: defineCommand({
+          meta: {
+            description: "Set one or more KEY=VALUE entries in .simple-mcp/.env (or --global)",
+          },
+          args: {
+            ...configArg,
+            global: {
+              type: "boolean",
+              description: "Write to ~/.simple-mcp/.env instead of repo .simple-mcp/.env",
+              default: false,
+            },
+          },
+          async run({ args, rawArgs }) {
+            const { resolveConfigPath } = await import("../config/config.js");
+            const { checkRepoEnvGitignore, globalEnvPath, planEnvFileUpdate, repoEnvPath } =
+              await import("../config/env-file.js");
+            const { applyPlannedChange } = await import("../config/safe-write.js");
+
+            const updates: Record<string, string> = {};
+            for (let i = 0; i < rawArgs.length; i++) {
+              const tok = rawArgs[i] ?? "";
+              if (tok === "--config") {
+                i++;
+                continue;
+              }
+              if (tok === "--global" || tok.startsWith("--config=")) continue;
+              if (tok.startsWith("-")) continue;
+              const eq = tok.indexOf("=");
+              if (eq <= 0) {
+                console.error(
+                  `Invalid assignment "${tok}". Usage: simple-mcp env set KEY=VALUE [--global]`,
+                );
+                process.exitCode = 1;
+                return;
+              }
+              updates[tok.slice(0, eq)] = tok.slice(eq + 1);
+            }
+            const keys = Object.keys(updates);
+            if (keys.length === 0) {
+              console.error("Usage: simple-mcp env set KEY=VALUE [...] [--global]");
+              process.exitCode = 1;
+              return;
+            }
+
+            try {
+              const targetPath = args.global
+                ? globalEnvPath()
+                : (repoEnvPath(resolveConfigPath(args.config)) ?? globalEnvPath());
+              const change = await planEnvFileUpdate(targetPath, updates);
+              await applyPlannedChange(change);
+              console.log(`Updated ${keys.join(", ")} in ${targetPath} (mode 0600).`);
+              if (!args.global) {
+                const gitStatus = await checkRepoEnvGitignore(targetPath);
+                if (gitStatus.inGitRepo && gitStatus.tracked) {
+                  console.error(
+                    `Warning: ${targetPath} is tracked by git! Run \`git rm --cached ${targetPath}\` and add \`.simple-mcp/.env\` to \`.gitignore\`.`,
+                  );
+                } else if (gitStatus.inGitRepo && !gitStatus.ignored) {
+                  console.error(
+                    `Warning: ${targetPath} is not in .gitignore. Add \`.simple-mcp/.env\` to \`.gitignore\` so secrets are not accidentally committed.`,
+                  );
+                }
+              }
+            } catch (err) {
+              console.error(err instanceof Error ? err.message : String(err));
+              process.exitCode = 1;
+            }
+          },
+        }),
+        unset: defineCommand({
+          meta: {
+            description: "Remove one or more keys from .simple-mcp/.env (or --global)",
+          },
+          args: {
+            ...configArg,
+            global: {
+              type: "boolean",
+              description: "Edit ~/.simple-mcp/.env instead of repo .simple-mcp/.env",
+              default: false,
+            },
+          },
+          async run({ args, rawArgs }) {
+            const { resolveConfigPath } = await import("../config/config.js");
+            const { globalEnvPath, planEnvFileUpdate, repoEnvPath } = await import(
+              "../config/env-file.js"
+            );
+            const { applyPlannedChange, hasChanges } = await import("../config/safe-write.js");
+
+            const updates: Record<string, null> = {};
+            for (let i = 0; i < rawArgs.length; i++) {
+              const tok = rawArgs[i] ?? "";
+              if (tok === "--config") {
+                i++;
+                continue;
+              }
+              if (tok === "--global" || tok.startsWith("--config=")) continue;
+              if (tok.startsWith("-")) continue;
+              updates[tok] = null;
+            }
+            const keys = Object.keys(updates);
+            if (keys.length === 0) {
+              console.error("Usage: simple-mcp env unset KEY [...] [--global]");
+              process.exitCode = 1;
+              return;
+            }
+
+            try {
+              const targetPath = args.global
+                ? globalEnvPath()
+                : (repoEnvPath(resolveConfigPath(args.config)) ?? globalEnvPath());
+              const change = await planEnvFileUpdate(targetPath, updates);
+              if (change.before === null || !hasChanges(change)) {
+                console.log(`No matching keys found in ${targetPath}.`);
+                return;
+              }
+              await applyPlannedChange(change);
+              console.log(`Removed ${keys.join(", ")} from ${targetPath}.`);
+            } catch (err) {
+              console.error(err instanceof Error ? err.message : String(err));
+              process.exitCode = 1;
+            }
+          },
+        }),
       },
     }),
   },

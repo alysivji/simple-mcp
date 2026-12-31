@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { version } from "../version.js";
 import { ConfigSchema, globalConfigPath } from "./config.js";
+import { globalEnvPath, planEnvFileUpdate } from "./env-file.js";
 import { formatSafeParseError } from "./errors.js";
 import { STARTER_CONFIG } from "./init.js";
 import {
@@ -530,6 +531,8 @@ export interface ConvertedServer {
   startTimeout?: number;
   /** Env var names newly created by redacting secret values (user must set these). */
   createdEnvVars: string[];
+  /** Secret values extracted during conversion (kept in memory only; never rendered in previews). */
+  extractedSecrets: Record<string, string>;
   /** All `${VAR}` names referenced by this server (created or pre-existing). */
   referencedEnvVars: string[];
 }
@@ -557,6 +560,8 @@ export interface ConversionResult {
   unimported: UnimportedServer[];
   /** New `${VAR}` variables created by redaction that the user needs to set. */
   createdEnvVars: string[];
+  /** Extracted secret values kept in memory only (never rendered in previews). */
+  extractedSecrets: Record<string, string>;
   /** All `${VAR}` variables referenced across imported servers. */
   referencedEnvVars: string[];
   /** Planned changes to global and repo `.simple-mcp/config.toml` files. */
@@ -649,6 +654,7 @@ export function convertDiscoveredServer(
   options: ConvertOptions = {},
 ): ConvertedServer {
   const created = new Set<string>();
+  const extractedSecrets: Record<string, string> = {};
   const referenced = new Set<string>();
   const usedVars = options.reservedVarNames ?? new Set<string>();
   const disambiguateEnvKeys = options.disambiguateEnvKeys ?? new Set<string>();
@@ -683,6 +689,7 @@ export function convertDiscoveredServer(
             : baseName;
         const varName = allocateVarName(preferred, usedVars);
         created.add(varName);
+        extractedSecrets[varName] = val;
         referenced.add(varName);
         convertedArgs.push(`${flag}=${key}=\${${varName}}`);
       }
@@ -705,6 +712,7 @@ export function convertDiscoveredServer(
               : baseName;
           const varName = allocateVarName(preferred, usedVars);
           created.add(varName);
+          extractedSecrets[varName] = val;
           referenced.add(varName);
           convertedArgs.push(`${key}=\${${varName}}`);
         }
@@ -721,6 +729,7 @@ export function convertDiscoveredServer(
         const flagPart = toEnvVarName(flag.replace(/^-+/, ""));
         const varName = allocateVarName(`${serverPrefix}_${flagPart}`, usedVars);
         created.add(varName);
+        extractedSecrets[varName] = val;
         referenced.add(varName);
         convertedArgs.push(`${flag}=\${${varName}}`);
         continue;
@@ -740,6 +749,7 @@ export function convertDiscoveredServer(
       const flagPart = toEnvVarName(arg.replace(/^-+/, ""));
       const varName = allocateVarName(`${serverPrefix}_${flagPart}`, usedVars);
       created.add(varName);
+      extractedSecrets[varName] = nextVal;
       referenced.add(varName);
       convertedArgs.push(arg, `\${${varName}}`);
       i++;
@@ -750,6 +760,7 @@ export function convertDiscoveredServer(
     if (looksLikeSecretArgValue(arg)) {
       const varName = allocateVarName(`${serverPrefix}_SECRET`, usedVars);
       created.add(varName);
+      extractedSecrets[varName] = arg;
       referenced.add(varName);
       convertedArgs.push(`\${${varName}}`);
       continue;
@@ -778,6 +789,7 @@ export function convertDiscoveredServer(
         : baseName;
     const varName = allocateVarName(preferred, usedVars);
     created.add(varName);
+    extractedSecrets[varName] = v;
     referenced.add(varName);
     convertedEnv[k] = `\${${varName}}`;
   }
@@ -797,6 +809,7 @@ export function convertDiscoveredServer(
     env: convertedEnv,
     ...(server.startTimeout !== undefined ? { startTimeout: server.startTimeout } : {}),
     createdEnvVars: [...created].sort(),
+    extractedSecrets,
     referencedEnvVars: [...referenced].sort(),
   };
 }
@@ -905,6 +918,7 @@ function readExistingProfile(
       env,
       ...(startTimeout !== undefined ? { startTimeout } : {}),
       createdEnvVars: [],
+      extractedSecrets: {},
       referencedEnvVars: [],
     },
   };
@@ -1079,6 +1093,7 @@ export async function planServerConversions(options: {
 
   const imports: PlannedServerImport[] = [];
   const createdEnvVars = new Set<string>();
+  const extractedSecrets: Record<string, string> = {};
   const referencedEnvVars = new Set<string>();
 
   for (const group of nonConflictingGroups) {
@@ -1125,6 +1140,9 @@ export async function planServerConversions(options: {
     }
 
     for (const v of converted.createdEnvVars) createdEnvVars.add(v);
+    for (const [k, v] of Object.entries(converted.extractedSecrets)) {
+      if (!(k in extractedSecrets)) extractedSecrets[k] = v;
+    }
     for (const v of converted.referencedEnvVars) referencedEnvVars.add(v);
 
     imports.push({
@@ -1185,6 +1203,7 @@ export async function planServerConversions(options: {
     imports,
     unimported,
     createdEnvVars: [...createdEnvVars].sort(),
+    extractedSecrets,
     referencedEnvVars: [...referencedEnvVars].sort(),
     configChanges,
   };
@@ -1197,6 +1216,8 @@ export interface SetupPlanOptions {
   selectedAgents?: readonly HarnessName[];
   /** Placement choices for folder-specific servers, keyed by `folderServerKey(dir, name)`. */
   folderPlacements?: Readonly<Record<string, FolderPlacement>>;
+  /** Save extracted secret values into `~/.simple-mcp/.env` (mode 0600) so imported servers keep working. */
+  saveSecretsToEnv?: boolean;
   /** Override package version for pinned npx URL (used in tests). */
   pkgVersion?: string;
 }
@@ -1208,7 +1229,11 @@ export interface SetupPlan {
   imports: PlannedServerImport[];
   unimported: UnimportedServer[];
   createdEnvVars: string[];
+  /** Extracted secret values kept in memory only (never included in previews). */
+  extractedSecrets: Record<string, string>;
   referencedEnvVars: string[];
+  /** Optional update to `~/.simple-mcp/.env` (mode 0600) when `saveSecretsToEnv` is enabled. */
+  envChange?: PlannedFileChange;
   /** Changes to global and repo `.simple-mcp/config.toml` files (write first). */
   configChanges: PlannedFileChange[];
   /** Changes to agent config files (write second). */
@@ -1572,6 +1597,15 @@ export async function planSetup(options: SetupPlanOptions = {}): Promise<SetupPl
     }
   }
 
+  let envChange: PlannedFileChange | undefined;
+  if (options.saveSecretsToEnv && Object.keys(conversion.extractedSecrets).length > 0) {
+    const targetEnvPath = globalEnvPath({ homeDir: discovery.homeDir });
+    const planned = await planEnvFileUpdate(targetEnvPath, conversion.extractedSecrets);
+    if (hasChanges(planned)) {
+      envChange = planned;
+    }
+  }
+
   return {
     homeDir: discovery.homeDir,
     discoveredAgents: discovery.agents,
@@ -1579,7 +1613,9 @@ export async function planSetup(options: SetupPlanOptions = {}): Promise<SetupPl
     imports: conversion.imports,
     unimported: conversion.unimported,
     createdEnvVars: conversion.createdEnvVars,
+    extractedSecrets: conversion.extractedSecrets,
     referencedEnvVars: conversion.referencedEnvVars,
+    ...(envChange ? { envChange } : {}),
     configChanges,
     agentChanges,
     warnings,
@@ -1587,8 +1623,9 @@ export async function planSetup(options: SetupPlanOptions = {}): Promise<SetupPl
 }
 
 /**
- * Apply a planned setup: writes user-only backups first, then simple-mcp configs,
- * then agent configs, rolling back all changes if any write fails.
+ * Apply a planned setup: writes user-only backups first, then simple-mcp configs
+ * (and optional `~/.simple-mcp/.env`), then agent configs, rolling back all changes
+ * if any write fails.
  */
 export async function applySetupPlan(
   plan: SetupPlan,
@@ -1599,7 +1636,11 @@ export async function applySetupPlan(
 ): Promise<ApplyWithBackupResult> {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const backupDir = options.backupDir ?? join(plan.homeDir, ".simple-mcp", "backups", stamp);
-  const ordered = [...plan.configChanges, ...plan.agentChanges];
+  const ordered = [
+    ...plan.configChanges,
+    ...(plan.envChange ? [plan.envChange] : []),
+    ...plan.agentChanges,
+  ];
   return applyPlannedChangesWithBackup(ordered, {
     backupDir,
     ...(options.beforeWrite ? { beforeWrite: options.beforeWrite } : {}),

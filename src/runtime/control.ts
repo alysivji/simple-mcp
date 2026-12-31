@@ -12,6 +12,12 @@ export const RequestSchema = z.discriminatedUnion("op", [
     op: z.literal("switch"),
     server: z.string().min(1).optional(),
     profile: z.string().min(1),
+    settings: z.record(z.string(), z.string().nullable()).optional(),
+  }),
+  z.object({
+    op: z.literal("configure"),
+    server: z.string().min(1),
+    settings: z.record(z.string(), z.string().nullable()),
   }),
 ]);
 export type ControlRequest = z.infer<typeof RequestSchema>;

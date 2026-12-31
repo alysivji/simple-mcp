@@ -14,6 +14,7 @@ import { confirmAction } from "./confirm.js";
 export interface RunSetupCliOptions {
   agents?: string;
   folderServers?: string;
+  saveSecrets?: boolean;
   yes?: boolean;
   isTTY?: boolean;
   input?: NodeJS.ReadableStream;
@@ -66,14 +67,20 @@ export function formatSetupPreview(plan: SetupPlan): string {
     lines.push("");
   }
 
-  const allChanges = [...plan.configChanges, ...plan.agentChanges];
+  const allChanges = [
+    ...plan.configChanges,
+    ...(plan.envChange ? [plan.envChange] : []),
+    ...plan.agentChanges,
+  ];
   for (const change of allChanges) {
     lines.push(formatChangePreview(change));
     lines.push("");
   }
 
-  if (plan.createdEnvVars.length > 0) {
-    lines.push("Environment variables to set in your shell (secret values were not copied):");
+  if (plan.createdEnvVars.length > 0 && !plan.envChange) {
+    lines.push(
+      "Environment variables to set (secret values were not copied; set in ~/.simple-mcp/.env or your shell):",
+    );
     for (const v of plan.createdEnvVars) {
       lines.push(`  - ${v}`);
     }
@@ -173,13 +180,46 @@ export async function runSetupCli(options: RunSetupCliOptions = {}): Promise<num
     }
   }
 
-  // 3. Plan everything
-  const plan = await planSetup({
+  // 3. Plan everything (first without saving secrets, so we know if any were extracted)
+  let saveSecretsToEnv = options.saveSecrets ?? false;
+  let plan = await planSetup({
     ...(options.homeDir ? { homeDir: options.homeDir } : {}),
     ...(options.env ? { env: options.env } : {}),
     selectedAgents,
     folderPlacements,
+    saveSecretsToEnv,
   });
+
+  if (
+    options.saveSecrets === undefined &&
+    !options.yes &&
+    isTTY &&
+    Object.keys(plan.extractedSecrets).length > 0
+  ) {
+    const count = Object.keys(plan.extractedSecrets).length;
+    const rl = createInterface({ input, output });
+    try {
+      const answer = (
+        await rl.question(
+          `Save ${count} imported secret(s) to ~/.simple-mcp/.env (mode 0600) so servers keep working without shell exports? [Y/n] `,
+        )
+      )
+        .trim()
+        .toLowerCase();
+      if (answer === "" || answer === "y" || answer === "yes") {
+        saveSecretsToEnv = true;
+        plan = await planSetup({
+          ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+          ...(options.env ? { env: options.env } : {}),
+          selectedAgents,
+          folderPlacements,
+          saveSecretsToEnv: true,
+        });
+      }
+    } finally {
+      rl.close();
+    }
+  }
 
   // 4. Show one redacted preview
   const previewText = formatSetupPreview(plan);
@@ -188,7 +228,8 @@ export async function runSetupCli(options: RunSetupCliOptions = {}): Promise<num
     writeOut("");
   }
 
-  const totalChanges = plan.configChanges.length + plan.agentChanges.length;
+  const totalChanges =
+    plan.configChanges.length + (plan.envChange ? 1 : 0) + plan.agentChanges.length;
   if (totalChanges === 0) {
     writeOut("Everything is already up to date. No changes needed.");
     return 0;
@@ -207,14 +248,18 @@ export async function runSetupCli(options: RunSetupCliOptions = {}): Promise<num
     return 1;
   }
 
-  // 6. Write backups, simple-mcp configs, then agent configs
+  // 6. Write backups, simple-mcp configs, optional .env, then agent configs
   const applied = await applySetupPlan(plan);
   writeOut(`Configured: ${plan.selectedAgents.join(", ")}.`);
   if (applied.backupDir) {
     writeOut(`Backups saved to: ${applied.backupDir}`);
   }
-  if (plan.createdEnvVars.length > 0) {
-    writeOut(`Set these environment variables in your shell: ${plan.createdEnvVars.join(", ")}`);
+  if (plan.envChange) {
+    writeOut(`Saved imported secrets to ${plan.envChange.path} (mode 0600).`);
+  } else if (plan.createdEnvVars.length > 0) {
+    writeOut(
+      `Set these variables via \`simple-mcp env set VAR=<value> --global\` or in your shell: ${plan.createdEnvVars.join(", ")}`,
+    );
   }
   return 0;
 }

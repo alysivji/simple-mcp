@@ -15,10 +15,22 @@
 import { Effect, Exit, type Fiber, Queue, Scope } from "effect";
 import { writeCachedTools } from "../catalog/catalog.js";
 import { checkProfileSetup } from "../config/check.js";
-import type { Profile, ServerConfig } from "../config/config.js";
-import { formatSetupErrors } from "../config/errors.js";
-import { sameLaunchSettings } from "../config/templates.js";
 import {
+  isSettingAgentSettable,
+  type Profile,
+  type ServerConfig,
+  type SettingType,
+  validateSettingValue,
+} from "../config/config.js";
+import type { EnvValueSource } from "../config/env-file.js";
+import { formatSetupErrors } from "../config/errors.js";
+import {
+  type ExpandOptions,
+  resolveServerSettings,
+  sameLaunchSettings,
+} from "../config/templates.js";
+import {
+  applyOverridesPatch,
   type ConfigChangeResult,
   type CoreConfig,
   type Effect as CoreEffect,
@@ -39,6 +51,18 @@ import {
 
 export type ServerState = "stopped" | "starting" | "ready" | "stopping" | "failed";
 
+export type SettingStatus = {
+  description?: string;
+  type: SettingType;
+  allowed?: string[];
+  env?: string;
+  secret: boolean;
+  agentSettable: boolean;
+  source: EnvValueSource;
+  value?: string;
+  error?: string;
+};
+
 export type ServerStatus = {
   server: string;
   active: string;
@@ -47,6 +71,12 @@ export type ServerStatus = {
   restarts: number;
   summary: string;
   profiles: Record<string, { description?: string; agentSelectable: boolean }>;
+  settings?: Record<string, SettingStatus>;
+};
+
+export type EnvLayers = {
+  repoEnv?: Record<string, string>;
+  globalEnv?: Record<string, string>;
 };
 
 export type SupervisorOptions = {
@@ -54,6 +84,8 @@ export type SupervisorOptions = {
   shutdownGraceMs?: number;
   configPath?: string;
   rawText?: string;
+  repoEnv?: Record<string, string>;
+  globalEnv?: Record<string, string>;
   onTrackedProcessesChange?: (tracked: { processes: TrackedProcess[] } | null) => void;
 };
 
@@ -100,7 +132,7 @@ function annotateToolError(
 
 type Reply = { resolve: (value: unknown) => void; reject: (err: Error) => void };
 type CallRequest = { tool: string; args: Record<string, unknown>; signal?: AbortSignal };
-type PendingConfigUpdate = { config: ServerConfig; rawText?: string };
+type PendingConfigUpdate = { config: ServerConfig; rawText?: string; envLayers?: EnvLayers };
 type Live = { upstream: Upstream; scope: Scope.Closeable };
 
 function toCoreConfig(serverName: string, config: ServerConfig): CoreConfig {
@@ -113,6 +145,7 @@ function toCoreConfig(serverName: string, config: ServerConfig): CoreConfig {
         { agentSelectable: p.agentSelectable },
       ]),
     ),
+    ...(config.settings ? { settingKeys: Object.keys(config.settings) } : {}),
     ...(config.idleTimeout ? { idleTimeoutMs: config.idleTimeout } : {}),
   };
 }
@@ -125,6 +158,8 @@ export function createServerSupervisor(
   const now = opts?.now ?? Date.now;
   let currentConfig = initialConfig;
   let currentRawText = opts?.rawText;
+  let currentRepoEnv = opts?.repoEnv;
+  let currentGlobalEnv = opts?.globalEnv;
   let core = toCoreConfig(serverName, initialConfig);
 
   // Owned by the actor loop. `status()` only reads the latest snapshot.
@@ -182,16 +217,66 @@ export function createServerSupervisor(
     return profile;
   }
 
+  function buildExpandOptions(
+    cfg: ServerConfig,
+    overrides: Record<string, string>,
+    envLayers?: EnvLayers,
+  ): ExpandOptions {
+    const repoEnv = envLayers ? envLayers.repoEnv : currentRepoEnv;
+    const globalEnv = envLayers ? envLayers.globalEnv : currentGlobalEnv;
+    return {
+      env: process.env,
+      ...(repoEnv ? { repoEnv } : {}),
+      ...(globalEnv ? { globalEnv } : {}),
+      ...(cfg.settings ? { settings: cfg.settings } : {}),
+      ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
+    };
+  }
+
+  function validateSettingsPatch(
+    patch: Record<string, string | null>,
+    fromAgent: boolean,
+  ): string | null {
+    const declared = currentConfig.settings ?? {};
+    const knownKeys = Object.keys(declared);
+    for (const [key, value] of Object.entries(patch)) {
+      const def = declared[key];
+      if (!def) {
+        const knownMsg =
+          knownKeys.length > 0
+            ? `Declared settings for "${serverName}": ${knownKeys.join(", ")}.`
+            : `Server "${serverName}" has no declared settings.`;
+        return `Unknown setting "${key}" on server "${serverName}". ${knownMsg}`;
+      }
+      if (fromAgent && !isSettingAgentSettable(def)) {
+        return def.secret
+          ? `Setting "${key}" on server "${serverName}" is a secret and cannot be set by an agent. Ask the user to set it via "simple-mcp env set ${def.env ?? key}=<value>" or in their shell.`
+          : `Setting "${key}" on server "${serverName}" is not agent-settable. Ask the user to set it via "simple-mcp set ${serverName} ${key}=<value>".`;
+      }
+      if (value !== null) {
+        const err = validateSettingValue(def, value);
+        if (err) {
+          return `Invalid value for setting "${key}" on server "${serverName}": ${err}.`;
+        }
+      }
+    }
+    return null;
+  }
+
   // ---------------------------------------------------------------- effects
 
   /** Spawn an upstream into its own scope. Release = terminate its process tree. */
-  const spawn = (gen: number, profileName: string) =>
+  const spawn = (gen: number, profileName: string, spawnOverrides?: Record<string, string>) =>
     Effect.gen(function* () {
       const profile = getProfile(profileName);
       const defaultShutdownGraceMs =
         currentConfig.shutdownGraceMs ?? opts?.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
       const startTimeoutMs = currentConfig.startTimeout ?? DEFAULT_START_TIMEOUT_MS;
       const rawText = currentRawText;
+      const repoEnv = currentRepoEnv;
+      const globalEnv = currentGlobalEnv;
+      const settings = currentConfig.settings;
+      const overrides = spawnOverrides ?? state.overrides;
       const scope = yield* Scope.fork(root);
       const acquired = yield* Effect.acquireRelease(
         Effect.promise(() =>
@@ -201,6 +286,10 @@ export function createServerSupervisor(
             serverName,
             ...(opts?.configPath ? { configPath: opts.configPath } : {}),
             ...(rawText ? { rawText } : {}),
+            ...(repoEnv ? { repoEnv } : {}),
+            ...(globalEnv ? { globalEnv } : {}),
+            ...(settings ? { settings } : {}),
+            ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
           }).then(
             (upstream) => ({ ok: true as const, upstream }),
             (err: unknown) => ({
@@ -288,7 +377,7 @@ export function createServerSupervisor(
   function run(e: CoreEffect): Effect.Effect<unknown> {
     switch (e.type) {
       case "spawn":
-        return Effect.forkIn(spawn(e.gen, e.profile), root);
+        return Effect.forkIn(spawn(e.gen, e.profile, e.overrides), root);
       case "terminate":
         return Effect.forkIn(terminate(e.gen), root);
       case "forward":
@@ -319,18 +408,37 @@ export function createServerSupervisor(
     while (true) {
       let msg = yield* Queue.take(mailbox);
       if (msg.type === "switch") {
-        const target = currentConfig.profiles[msg.profile];
-        if (target && !(msg.fromAgent && !target.agentSelectable)) {
+        if (msg.overridesPatch) {
+          const patchErr = validateSettingsPatch(msg.overridesPatch, msg.fromAgent ?? false);
+          if (patchErr) {
+            settle(msg.id, { error: new Error(patchErr) });
+            continue;
+          }
+        }
+        const targetName = msg.profile ?? state.active;
+        const target = currentConfig.profiles[targetName];
+        if (target && !(msg.profile !== undefined && msg.fromAgent && !target.agentSelectable)) {
+          const nextOverrides = applyOverridesPatch(state.overrides, msg.overridesPatch);
           const setupErrors = checkProfileSetup({
             configPath: opts?.configPath ?? "<config>",
             server: serverName,
-            profileName: msg.profile,
+            profileName: targetName,
             profile: target,
+            ...(currentConfig.settings ? { settings: currentConfig.settings } : {}),
+            ...(Object.keys(nextOverrides).length > 0 ? { overrides: nextOverrides } : {}),
+            ...(currentRepoEnv ? { repoEnv: currentRepoEnv } : {}),
+            ...(currentGlobalEnv ? { globalEnv: currentGlobalEnv } : {}),
             ...(currentRawText !== undefined ? { rawText: currentRawText } : {}),
           });
           if (setupErrors.length > 0) {
             settle(msg.id, { error: new Error(formatSetupErrors(setupErrors)) });
             continue;
+          }
+          if (msg.overridesPatch !== undefined && targetName === state.active) {
+            const prevOpts = buildExpandOptions(currentConfig, state.overrides);
+            const nextOpts = buildExpandOptions(currentConfig, nextOverrides);
+            const launchChanged = !sameLaunchSettings(target, target, prevOpts, nextOpts);
+            msg = { ...msg, launchChanged };
           }
         }
       }
@@ -338,15 +446,31 @@ export function createServerSupervisor(
         const pending = pendingConfigs.get(msg.id);
         pendingConfigs.delete(msg.id);
         if (pending) {
+          const nextOverrides = { ...state.overrides };
+          if (pending.config.settings) {
+            for (const key of Object.keys(nextOverrides)) {
+              if (!(key in pending.config.settings)) delete nextOverrides[key];
+            }
+          } else {
+            for (const key of Object.keys(nextOverrides)) {
+              delete nextOverrides[key];
+            }
+          }
+          const prevOpts = buildExpandOptions(currentConfig, state.overrides);
+          const nextOpts = buildExpandOptions(pending.config, nextOverrides, pending.envLayers);
           const changedProfiles: string[] = [];
           for (const [name, nextProfile] of Object.entries(pending.config.profiles)) {
             const prevProfile = currentConfig.profiles[name];
-            if (!prevProfile || !sameLaunchSettings(prevProfile, nextProfile)) {
+            if (!prevProfile || !sameLaunchSettings(prevProfile, nextProfile, prevOpts, nextOpts)) {
               changedProfiles.push(name);
             }
           }
           currentConfig = pending.config;
           currentRawText = pending.rawText;
+          if (pending.envLayers) {
+            currentRepoEnv = pending.envLayers.repoEnv;
+            currentGlobalEnv = pending.envLayers.globalEnv;
+          }
           core = toCoreConfig(serverName, pending.config);
           msg = { type: "configChanged", id: msg.id, config: core, changedProfiles };
         }
@@ -369,18 +493,49 @@ export function createServerSupervisor(
     });
   }
 
-  function switchProfile(profileName: string, o?: { fromAgent?: boolean }) {
-    return request<{ from: string; to: string }>((id) => ({
+  function switchProfile(
+    profileName: string,
+    o?: { fromAgent?: boolean; settings?: Record<string, string | null> },
+  ) {
+    return request<{
+      from: string;
+      to: string;
+      restarted?: boolean;
+      overrides?: Record<string, string>;
+    }>((id) => ({
       type: "switch",
       id,
       profile: profileName,
       fromAgent: o?.fromAgent ?? false,
+      ...(o?.settings !== undefined ? { overridesPatch: o.settings } : {}),
     }));
   }
 
-  function updateConfig(newConfig: ServerConfig, rawText?: string): Promise<ConfigChangeResult> {
+  function configure(settingsPatch: Record<string, string | null>, o?: { fromAgent?: boolean }) {
+    return request<{
+      from: string;
+      to: string;
+      restarted: boolean;
+      overrides: Record<string, string>;
+    }>((id) => ({
+      type: "switch",
+      id,
+      fromAgent: o?.fromAgent ?? false,
+      overridesPatch: settingsPatch,
+    }));
+  }
+
+  function updateConfig(
+    newConfig: ServerConfig,
+    rawText?: string,
+    envLayers?: EnvLayers,
+  ): Promise<ConfigChangeResult> {
     return request<ConfigChangeResult>((id) => {
-      pendingConfigs.set(id, { config: newConfig, ...(rawText !== undefined ? { rawText } : {}) });
+      pendingConfigs.set(id, {
+        config: newConfig,
+        ...(rawText !== undefined ? { rawText } : {}),
+        ...(envLayers !== undefined ? { envLayers } : {}),
+      });
       return { type: "configChanged", id, config: core, changedProfiles: [] };
     });
   }
@@ -401,6 +556,29 @@ export function createServerSupervisor(
         agentSelectable: p.agentSelectable,
       };
     }
+    let settingsStatus: Record<string, SettingStatus> | undefined;
+    if (currentConfig.settings && Object.keys(currentConfig.settings).length > 0) {
+      const resolved = resolveServerSettings(currentConfig.settings, {
+        env: process.env,
+        ...(currentRepoEnv ? { repoEnv: currentRepoEnv } : {}),
+        ...(currentGlobalEnv ? { globalEnv: currentGlobalEnv } : {}),
+        ...(Object.keys(state.overrides).length > 0 ? { overrides: state.overrides } : {}),
+      });
+      settingsStatus = {};
+      for (const [key, r] of Object.entries(resolved)) {
+        settingsStatus[key] = {
+          ...(r.definition.description ? { description: r.definition.description } : {}),
+          type: r.definition.type,
+          ...(r.definition.allowed ? { allowed: r.definition.allowed } : {}),
+          ...(r.definition.env ? { env: r.definition.env } : {}),
+          secret: r.definition.secret,
+          agentSettable: r.agentSettable,
+          source: r.source,
+          ...(r.value !== undefined ? { value: r.definition.secret ? "[REDACTED]" : r.value } : {}),
+          ...(r.validationError ? { error: r.validationError } : {}),
+        };
+      }
+    }
     const s = serverState(state);
     const restartLabel = state.restarts === 1 ? "1 restart" : `${state.restarts} restarts`;
     const summary =
@@ -413,6 +591,7 @@ export function createServerSupervisor(
       restarts: state.restarts,
       summary,
       profiles,
+      ...(settingsStatus ? { settings: settingsStatus } : {}),
     };
   }
 
@@ -439,6 +618,7 @@ export function createServerSupervisor(
     getActiveProfile,
     callTool,
     switchProfile,
+    configure,
     updateConfig,
     markConfigBroken,
     status,

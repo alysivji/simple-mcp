@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { type Config, cacheDir, type Profile } from "../config/config.js";
-import { connectUpstream, terminateUpstream } from "../proxy/upstream.js";
+import { type ConnectOptions, connectUpstream, terminateUpstream } from "../proxy/upstream.js";
 
 export type CachedCatalog = {
   key: string;
@@ -60,8 +60,12 @@ export async function writeCachedTools(profile: Profile, tools: Tool[]): Promise
   });
 }
 
-export async function indexProfile(name: string, profile: Profile): Promise<Tool[]> {
-  const upstream = await connectUpstream(name, profile);
+export async function indexProfile(
+  name: string,
+  profile: Profile,
+  connectOpts?: ConnectOptions,
+): Promise<Tool[]> {
+  const upstream = await connectUpstream(name, profile, connectOpts);
   try {
     const { tools } = await upstream.client.listTools();
     await writeCachedTools(profile, tools);
@@ -77,7 +81,11 @@ export type IndexSummary = {
   toolCount: number;
 };
 
-export async function indexConfig(config: Config, serverFilter?: string): Promise<IndexSummary[]> {
+export async function indexConfig(
+  config: Config,
+  serverFilter?: string,
+  envLayers?: { repoEnv?: Record<string, string>; globalEnv?: Record<string, string> },
+): Promise<IndexSummary[]> {
   const serverNames = serverFilter ? [serverFilter] : Object.keys(config.servers);
   const results: IndexSummary[] = [];
   for (const serverName of serverNames) {
@@ -86,7 +94,11 @@ export async function indexConfig(config: Config, serverFilter?: string): Promis
       throw new Error(`Unknown server "${serverName}"`);
     }
     for (const [profileName, profile] of Object.entries(server.profiles)) {
-      const tools = await indexProfile(profileName, profile);
+      const tools = await indexProfile(profileName, profile, {
+        ...(server.settings ? { settings: server.settings } : {}),
+        ...(envLayers?.repoEnv ? { repoEnv: envLayers.repoEnv } : {}),
+        ...(envLayers?.globalEnv ? { globalEnv: envLayers.globalEnv } : {}),
+      });
       results.push({ server: serverName, profile: profileName, toolCount: tools.length });
     }
   }

@@ -5,14 +5,16 @@ import {
   getDefaultEnvironment,
   StdioClientTransport,
 } from "@modelcontextprotocol/sdk/client/stdio.js";
-import type { Profile } from "../config/config.js";
+import { isSettingAgentSettable, type Profile, type SettingDefinition } from "../config/config.js";
 import {
   commandNotFoundError,
   findTomlLine,
   formatSetupError,
+  invalidSettingError,
   launchExitError,
   launchTimeoutError,
   missingEnvVarError,
+  missingSettingError,
 } from "../config/errors.js";
 import {
   type DefaultedVar,
@@ -47,6 +49,10 @@ export type ConnectOptions = {
   startTimeoutMs?: number;
   shutdownGraceMs?: number;
   env?: NodeJS.ProcessEnv;
+  repoEnv?: Record<string, string>;
+  globalEnv?: Record<string, string>;
+  settings?: Record<string, SettingDefinition>;
+  overrides?: Record<string, string>;
   serverName?: string;
   configPath?: string;
   rawText?: string;
@@ -323,9 +329,58 @@ export async function connectUpstream(
   profile: Profile,
   opts?: ConnectOptions,
 ): Promise<Upstream> {
-  const expanded = expandProfileTemplates(profile, opts?.env ?? process.env);
+  const expanded = expandProfileTemplates(profile, {
+    env: opts?.env ?? process.env,
+    ...(opts?.repoEnv ? { repoEnv: opts.repoEnv } : {}),
+    ...(opts?.globalEnv ? { globalEnv: opts.globalEnv } : {}),
+    ...(opts?.settings ? { settings: opts.settings } : {}),
+    ...(opts?.overrides ? { overrides: opts.overrides } : {}),
+  });
   if (!expanded.ok) {
     if (opts?.configPath && opts?.serverName) {
+      const firstInvalid = expanded.invalidSettings[0];
+      if (firstInvalid) {
+        throw new Error(
+          formatSetupError(
+            invalidSettingError({
+              configPath: opts.configPath,
+              server: opts.serverName,
+              profile: name,
+              setting: firstInvalid.setting,
+              reason: firstInvalid.reason,
+              ...(firstInvalid.definition.env ? { envVar: firstInvalid.definition.env } : {}),
+              secret: firstInvalid.definition.secret,
+              agentSettable: isSettingAgentSettable(firstInvalid.definition),
+            }),
+          ),
+        );
+      }
+      const firstSetting = expanded.missingSettings[0];
+      if (firstSetting) {
+        const line = findTomlLine(opts.rawText, {
+          server: opts.serverName,
+          profile: name,
+          field: firstSetting.field,
+        });
+        throw new Error(
+          formatSetupError(
+            missingSettingError({
+              configPath: opts.configPath,
+              server: opts.serverName,
+              profile: name,
+              field: firstSetting.field,
+              setting: firstSetting.setting,
+              ...(firstSetting.definition.description
+                ? { description: firstSetting.definition.description }
+                : {}),
+              ...(firstSetting.definition.env ? { envVar: firstSetting.definition.env } : {}),
+              secret: firstSetting.definition.secret,
+              agentSettable: isSettingAgentSettable(firstSetting.definition),
+              ...(line !== undefined ? { line } : {}),
+            }),
+          ),
+        );
+      }
       const first = expanded.missing[0];
       if (first) {
         const line = findTomlLine(opts.rawText, {
@@ -347,7 +402,10 @@ export async function connectUpstream(
         );
       }
     }
-    throw new MissingTemplateVariablesError(expanded.missing);
+    throw new MissingTemplateVariablesError(expanded.missing, undefined, {
+      missingSettings: expanded.missingSettings,
+      invalidSettings: expanded.invalidSettings,
+    });
   }
   const transport = new StdioClientTransport({
     command: profile.command,
