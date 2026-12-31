@@ -95,7 +95,14 @@ url = "https://api.githubcopilot.com/mcp/"
 headers = { Authorization = "Bearer ${settings.token}" }
 
 [servers.github.profiles.local]
-description = "Local stdio GitHub MCP server"
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-github"]
+description = "Local stdio GitHub MCP server (Docker)"
+command = "docker"
+args = [
+  "run",
+  "-i",
+  "--rm",
+  "-e",
+  "GITHUB_PERSONAL_ACCESS_TOKEN",
+  "ghcr.io/github/github-mcp-server",
+]
 env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${settings.token}" }

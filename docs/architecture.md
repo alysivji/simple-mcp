@@ -340,6 +340,7 @@ Environment overrides: `SIMPLE_MCP_CONFIG` (config path; default `./simple-mcp.j
 
 - Tools only: resources and prompts are not proxied.
 - Remote upstreams support Streamable HTTP with static/templated headers; OAuth browser login, legacy SSE-only servers, and importing remote servers in `simple-mcp setup` are not supported yet.
+- If a remote server accepts a request to resume a reply stream but then sends nothing, the call waits for the 5-minute call timeout.
 - Argument validation is minimal, not full JSON Schema validation.
 - PID tracking uses POSIX `ps`. On Windows, tree cleanup is a no-op.
 - Session records track PIDs only for the current upstream, so a retiring upstream isn't reaped after a SIGKILL of `serve` mid-switch.

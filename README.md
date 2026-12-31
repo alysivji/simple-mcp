@@ -73,7 +73,7 @@ simple-mcp add deepwiki --global --url https://mcp.deepwiki.com/mcp
 simple-mcp add github --global --url https://api.githubcopilot.com/mcp/ --header 'Authorization: Bearer ${GITHUB_PERSONAL_ACCESS_TOKEN}'
 ```
 
-`simple-mcp add --url` rejects literal secrets in `--header` or query parameters — pass a `${VAR}` or `${settings.<key>}` template instead and save the value with `simple-mcp env set`.
+`simple-mcp add --url` rejects literal secrets in `--header` or query parameters — pass a `${VAR}` template in single quotes instead and save the value with `simple-mcp env set` (you can declare `[servers.<name>.settings.<key>]` afterwards by editing the TOML).
 
 Or start from the Tilt + Chrome example in [examples/config.toml](examples/config.toml).
 
@@ -159,9 +159,16 @@ url = "https://api.githubcopilot.com/mcp/"
 headers = { Authorization = "Bearer ${settings.token}" }
 
 [servers.github.profiles.local]
-description = "Local stdio GitHub MCP server"
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-github"]
+description = "Local stdio GitHub MCP server (Docker)"
+command = "docker"
+args = [
+  "run",
+  "-i",
+  "--rm",
+  "-e",
+  "GITHUB_PERSONAL_ACCESS_TOKEN",
+  "ghcr.io/github/github-mcp-server",
+]
 env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${settings.token}" }
 ```
 
@@ -193,8 +200,15 @@ env = "GITHUB_PERSONAL_ACCESS_TOKEN"
 secret = true           # blocks agent read/write; always redacted in status, logs, and errors
 
 [servers.github.profiles.default]
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-github"]
+command = "docker"
+args = [
+  "run",
+  "-i",
+  "--rm",
+  "-e",
+  "GITHUB_PERSONAL_ACCESS_TOKEN",
+  "ghcr.io/github/github-mcp-server",
+]
 env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${settings.token}" }
 ```
 
