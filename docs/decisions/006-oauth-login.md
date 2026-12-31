@@ -209,3 +209,113 @@ Each login key is derived from the normalized server URL (lowercase scheme and h
   - *Phishing / forced browser navigation:* Mitigated by Decision 3 (repo-sourced servers never open the browser automatically; `simple-mcp login` displays the server URL and authorization server origin first).
   - *Token exfiltration by editing `url`:* Mitigated by URL-bound storage keys (editing `url` changes `<key>`) and the SDK's `issuer` binding (`discardIfIssuerMismatch()` in `client/auth.js`).
   - *Header injection / agent URL manipulation:* Already mitigated by Phase 1 rules (agent-settable settings cannot modify scheme, host, or port; `https://` required except localhost; same-origin redirect policy).
+
+## Sequence diagrams
+
+### First login (triggered by a tool call on a global server)
+
+```mermaid
+sequenceDiagram
+    participant Agent
+    participant Serve as simple-mcp serve
+    participant Store as ~/.simple-mcp/auth/
+    participant Callback as Localhost callback (127.0.0.1)
+    participant Browser
+    participant MCP as Remote MCP server
+    participant AS as Authorization server
+
+    Agent->>Serve: call_tool("sentry.list_issues")
+    Serve->>MCP: POST /mcp (initialize, no token)
+    MCP-->>Serve: 401 Unauthorized (WWW-Authenticate)
+    Serve->>Store: create <key>.lock (kind=login)
+    Serve->>AS: RFC 9728 / 8414 discovery + DCR
+    AS-->>Serve: metadata + client_id
+    Serve->>Callback: listen on 127.0.0.1:<port>
+    Serve->>Store: write <key>.pending.json (codeVerifier, state)
+    Serve->>Browser: open authorizationUrl
+    Serve-->>Agent: Error: Login started in browser; retry after completing login
+
+    Note over Browser,AS: User signs in and approves
+    Browser->>Callback: GET /callback?code=...&state=...
+    Callback->>Store: verify state (timingSafeEqual) & read codeVerifier
+    Callback->>AS: POST /token (code + code_verifier)
+    AS-->>Callback: access_token + refresh_token
+    Callback->>Store: atomic write <key>.json, delete <key>.pending.json & <key>.lock
+    Callback-->>Browser: 200 OK ("Logged in; you may close this tab")
+    Callback->>Callback: close HTTP server
+
+    Agent->>Serve: call_tool("sentry.list_issues")
+    Serve->>Store: read <key>.json (Bearer access_token)
+    Serve->>MCP: POST /mcp (Authorization: Bearer ...)
+    MCP-->>Serve: 200 OK (tool result)
+    Serve-->>Agent: tool result
+```
+
+### Token refresh with two processes
+
+```mermaid
+sequenceDiagram
+    participant A as simple-mcp serve (A)
+    participant B as simple-mcp serve (B)
+    participant Store as ~/.simple-mcp/auth/
+    participant MCP as Remote MCP server
+    participant AS as Authorization server
+
+    par Both processes hit 401 with expired token A1
+        A->>MCP: POST /mcp (Bearer A1)
+        MCP-->>A: 401 Unauthorized
+    and
+        B->>MCP: POST /mcp (Bearer A1)
+        MCP-->>B: 401 Unauthorized
+    end
+
+    A->>Store: open(<key>.lock, "wx") (kind=refresh)
+    Store-->>A: lock acquired
+    B->>Store: open(<key>.lock, "wx")
+    Store-->>B: EEXIST (wait for lock)
+
+    A->>Store: re-read <key>.json (still A1)
+    A->>AS: POST /token (grant_type=refresh_token, R1)
+    AS-->>A: new tokens (A2, R2)
+    A->>Store: atomic write <key>.json (A2, R2)
+    A->>Store: unlink <key>.lock
+
+    B->>Store: lock cleared; re-read <key>.json (now A2)
+    Note over B: Token changed on disk; skip refreshAuthorization()
+
+    par Both processes retry with A2
+        A->>MCP: POST /mcp (Bearer A2)
+        MCP-->>A: 200 OK
+    and
+        B->>MCP: POST /mcp (Bearer A2)
+        MCP-->>B: 200 OK
+    end
+```
+
+### Abandoned login (browser closed without completing)
+
+```mermaid
+sequenceDiagram
+    participant Agent
+    participant Serve as simple-mcp serve
+    participant Store as ~/.simple-mcp/auth/
+    participant Callback as Localhost callback (127.0.0.1)
+    participant Browser
+
+    Agent->>Serve: call_tool("sentry.list_issues")
+    Serve->>Store: create <key>.lock (kind=login)
+    Serve->>Callback: listen on 127.0.0.1:<port> (2m timer)
+    Serve->>Browser: open authorizationUrl
+    Serve-->>Agent: Error: Login started in browser; retry after completing login
+
+    Agent->>Serve: call_tool("sentry.list_issues") (while still pending)
+    Serve->>Store: read <key>.lock (active)
+    Serve-->>Agent: Error: Login already in progress (does not open second tab)
+
+    Note over Browser: User closes browser tab without logging in
+    Callback->>Callback: 2m timeout fires; close HTTP server
+    Callback->>Store: delete <key>.pending.json & <key>.lock; record cooldown (5m)
+
+    Agent->>Serve: call_tool("sentry.list_issues") (during 5m cooldown)
+    Serve-->>Agent: Error: Previous login timed out; run "simple-mcp login sentry"
+```
