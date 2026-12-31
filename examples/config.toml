@@ -10,18 +10,30 @@ version = 1
 default = "local"
 description = "Local dev environment: service status and logs"
 
-# Connects to your local Tilt instance.
-# Reads TILT_PORT from the environment and falls back to 10350 if unset.
+# Declared setting: can be overridden at runtime via configure() or `simple-mcp set tilt port=10351`,
+# via .simple-mcp/.env or ~/.simple-mcp/.env, or via TILT_PORT in your shell.
+[servers.tilt.settings.port]
+description = "Port Tilt is listening on"
+type = "integer"
+env = "TILT_PORT"
+default = "10350"
+
 [servers.tilt.profiles.local]
-description = "Local Tilt instance (uses TILT_PORT, default 10350)"
+description = "Local Tilt instance"
 command = "npx"
 args = ["-y", "@0xbigboss/tilt-mcp@0.1.0"]
-env = { TILT_PORT = "${TILT_PORT:-10350}" }
+env = { TILT_PORT = "${settings.port}" }
 
 # Chrome DevTools: switch between a throwaway browser, your own Chrome, or a remote one.
 [servers.chrome]
 default = "headless"
 description = "Browser automation"
+
+# Optional remote debugging URL: can be set at runtime with `use_profile` / `configure`
+# or via CHROME_BROWSER_URL in .simple-mcp/.env or your shell.
+[servers.chrome.settings.browser_url]
+description = "Remote Chrome debugging URL (e.g. http://127.0.0.1:9222)"
+env = "CHROME_BROWSER_URL"
 
 # A clean, isolated background browser with no cookies or sign-ins.
 # Safe default for automated checks and testing.
@@ -45,15 +57,14 @@ description = "Your running Chrome (enable chrome://inspect/#remote-debugging fi
 command = "npx"
 args = ["-y", "chrome-devtools-mcp@1.17.0", "--autoConnect", "--no-usage-statistics"]
 
-# Connects to a Chrome instance listening on a specific debugging URL (for example,
-# http://127.0.0.1:9222). Set CHROME_BROWSER_URL in your environment before starting the agent.
+# Connects to a Chrome instance listening on a specific debugging URL.
 [servers.chrome.profiles.remote]
-description = "Chrome at CHROME_BROWSER_URL"
+description = "Chrome at settings.browser_url (CHROME_BROWSER_URL)"
 command = "npx"
 args = [
   "-y",
   "chrome-devtools-mcp@1.17.0",
   "--browserUrl",
-  "${CHROME_BROWSER_URL}",
+  "${settings.browser_url}",
   "--no-usage-statistics",
 ]

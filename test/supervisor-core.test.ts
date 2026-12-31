@@ -499,4 +499,122 @@ describe("supervisor core", () => {
       ]);
     });
   });
+
+  describe("runtime setting overrides", () => {
+    const cfgWithSettings: CoreConfig = {
+      ...config,
+      settingKeys: ["port", "mode"],
+    };
+
+    it("stores overrides lazily when stopped and skips restart when launchChanged is false", () => {
+      const a = actor(cfgWithSettings);
+      expect(
+        main(a.send({ type: "switch", id: "cfg1", overridesPatch: { port: "4000" } })),
+      ).toEqual([
+        {
+          type: "resolve",
+          id: "cfg1",
+          value: { from: "a", to: "a", restarted: false, overrides: { port: "4000" } },
+        },
+      ]);
+      expect(serverState(a.state)).toBe("stopped");
+      expect(a.state.overrides).toEqual({ port: "4000" });
+
+      // Start the upstream, then apply a no-op override (launchChanged: false).
+      expect(main(a.send({ type: "call", id: "c1" }))).toEqual([
+        { type: "spawn", gen: 1, profile: "a", overrides: { port: "4000" } },
+      ]);
+      a.send({ type: "started", gen: 1 }, { type: "callDone", gen: 1, id: "c1", ok: true });
+
+      expect(
+        main(
+          a.send({
+            type: "switch",
+            id: "cfg2",
+            overridesPatch: { mode: "safe" },
+            launchChanged: false,
+          }),
+        ),
+      ).toEqual([
+        {
+          type: "resolve",
+          id: "cfg2",
+          value: {
+            from: "a",
+            to: "a",
+            restarted: false,
+            overrides: { port: "4000", mode: "safe" },
+          },
+        },
+      ]);
+      expect(a.state.current).toBe(1);
+    });
+
+    it("rolls back overrides when reconfigure fails to start and queues concurrent updates", () => {
+      const a = actor(cfgWithSettings);
+      a.send(
+        { type: "switch", id: "init", overridesPatch: { port: "3000" } },
+        { type: "call", id: "c1" },
+        { type: "started", gen: 1 },
+        { type: "callDone", gen: 1, id: "c1", ok: true },
+      );
+
+      // Start a reconfigure to port 9999 and queue a second reconfigure while the first is in flight.
+      expect(
+        main(
+          a.send({
+            type: "switch",
+            id: "cfg1",
+            overridesPatch: { port: "9999" },
+            launchChanged: true,
+          }),
+        ),
+      ).toEqual([{ type: "spawn", gen: 2, profile: "a", overrides: { port: "9999" } }]);
+
+      expect(
+        main(
+          a.send({
+            type: "switch",
+            id: "cfg2",
+            overridesPatch: { mode: "safe" },
+            launchChanged: true,
+          }),
+        ),
+      ).toEqual([]);
+
+      // First reconfigure fails -> rolls back to port 3000, then drains cfg2 using port 3000 + mode safe!
+      expect(main(a.send({ type: "startFailed", gen: 2, error: "port in use" }))).toEqual([
+        { type: "reject", id: "cfg1", error: "port in use" },
+        { type: "spawn", gen: 3, profile: "a", overrides: { port: "3000", mode: "safe" } },
+      ]);
+      expect(a.state.current).toBe(1);
+      expect(a.state.overrides).toEqual({ port: "3000" });
+
+      // Second reconfigure succeeds -> commits port 3000 + mode safe and terminates gen 1.
+      expect(main(a.send({ type: "started", gen: 3 }))).toEqual([
+        { type: "terminate", gen: 1 },
+        {
+          type: "resolve",
+          id: "cfg2",
+          value: {
+            from: "a",
+            to: "a",
+            restarted: true,
+            overrides: { port: "3000", mode: "safe" },
+          },
+        },
+      ]);
+      expect(a.state.overrides).toEqual({ port: "3000", mode: "safe" });
+    });
+
+    it("prunes overrides for settings removed by configChanged", () => {
+      const a = actor(cfgWithSettings);
+      a.send({ type: "switch", id: "cfg1", overridesPatch: { port: "4000", mode: "safe" } });
+      expect(a.state.overrides).toEqual({ port: "4000", mode: "safe" });
+
+      const onlyPort: CoreConfig = { ...config, settingKeys: ["port"] };
+      a.send({ type: "configChanged", id: "reload1", config: onlyPort, changedProfiles: [] });
+      expect(a.state.overrides).toEqual({ port: "4000" });
+    });
+  });
 });

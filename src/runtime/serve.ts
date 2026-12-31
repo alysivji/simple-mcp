@@ -68,7 +68,10 @@ export async function serveGateway(configPath?: string): Promise<void> {
   const control = await listenControlSocket(session.record.socketPath, async (req) => {
     if (req.op === "switch") {
       if (!req.server) throw new Error("Server name is required to switch a gateway session");
-      return gateway.switchProfile(req.server, req.profile);
+      return gateway.switchProfile(req.server, req.profile, req.settings);
+    }
+    if (req.op === "configure") {
+      return gateway.configureServer(req.server, req.settings);
     }
     return gateway.status(req.server);
   });

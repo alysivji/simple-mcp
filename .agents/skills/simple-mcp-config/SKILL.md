@@ -1,11 +1,11 @@
 ---
 name: simple-mcp-config
-description: Set up, edit, or repair a repository's .simple-mcp/config.toml using simple-mcp init, schema, and check. Use when adding an MCP server, creating profiles, or fixing a SIMPLE-MCP SETUP ERROR.
+description: Set up, edit, or repair .simple-mcp/config.toml, declared settings, local .env files, and runtime overrides using simple-mcp. Use when adding an MCP server, declaring settings/secrets, creating profiles, or fixing a SIMPLE-MCP SETUP ERROR.
 ---
 
 # Configuring and repairing `.simple-mcp/config.toml`
 
-Use this skill whenever a user asks to configure MCP servers for a repository, add or change profiles, or fix a `SIMPLE-MCP SETUP ERROR`.
+Use this skill whenever a user asks to configure MCP servers for a repository, declare settings or secrets, manage `.simple-mcp/.env` / `~/.simple-mcp/.env`, override settings at runtime, or fix a `SIMPLE-MCP SETUP ERROR`.
 
 ## Workflow
 
@@ -30,9 +30,29 @@ Use this skill whenever a user asks to configure MCP servers for a repository, a
    - To load only the repo's own servers and ignore `~/.simple-mcp/config.toml`, set `useGlobal = false` at the top level of the repo config (default `true`; rejected in the global config).
    - Define each server under `[servers.<name>]` with `default`, `description`, and one or more `[servers.<name>.profiles.<profile>]` tables.
    - Keep committed files portable and secret-free: never hardcode secrets or machine-specific paths.
-   - Use `${VAR}` (required) or `${VAR:-default}` (optional with fallback) inside profile `args` and `env` values. Templates are not expanded in `command`.
+   - Declare configurable settings under `[servers.<name>.settings.<key>]` (`description`, `env`, `default`, `type`, `allowed`, `secret`, `agentSettable`) and reference them as `${settings.<key>}` in profile `args` and `env`.
+   - Use `secret = true` for tokens/passwords (blocks agent access and always redacts).
+   - `${VAR}` and `${VAR:-default}` also work in profile `args` and `env` and resolve from `process.env`, repo `.simple-mcp/.env`, and global `~/.simple-mcp/.env`. Templates are not expanded in `command`.
 
-4. **Validate without starting any server:**
+4. **Declare settings and secrets cleanly:**
+   ```toml
+   [servers.tilt.settings.port]
+   description = "Port Tilt is listening on"
+   type = "integer"       # string (default), integer, or boolean; optional `allowed = [...]`
+   env = "TILT_PORT"
+   default = "10350"
+
+   [servers.github.settings.token]
+   description = "GitHub personal access token"
+   env = "GITHUB_PERSONAL_ACCESS_TOKEN"
+   secret = true          # implies agentSettable = false; always redacted
+   ```
+   - Reference declared settings in profile `args` and `env` with `${settings.<key>}`.
+   - Precedence: **runtime override > process env > repo `.simple-mcp/.env` > global `~/.simple-mcp/.env` > config `default`**.
+   - For persistent local secrets/overrides, tell the user to run `simple-mcp env set KEY=VALUE --global` (`~/.simple-mcp/.env`, mode `0600`) or `simple-mcp env set KEY=VALUE` (repo `.simple-mcp/.env` — make sure `.simple-mcp/.env` is in `.gitignore`).
+   - For session-only non-secret overrides, call `configure(server, settings)` (or pass `settings` to `use_profile`), or the user can run `simple-mcp set <server> key=value [--unset keys]`.
+
+5. **Validate without starting any server:**
    ```sh
    simple-mcp check
    ```
@@ -51,16 +71,21 @@ Once the user agrees (or when the user asked you to repair the config), use the 
 - **TOML syntax error (`toml_syntax`):** Open the reported file and line, fix the syntax, and re-run `simple-mcp check`.
 - **Schema error or unknown key (`schema_invalid`, `unknown_key`):** Run `simple-mcp schema`, fix the field name or value at the reported path, and re-run `simple-mcp check`.
 - **Invalid `default` profile (`unknown_default_profile`):** Set `default` to one of the server's defined profile names.
+- **Missing setting (`missing_setting`):**
+  - If the setting is agent-settable and you know the value, call `configure(server, settings)` (or `use_profile(server, profile, settings)`). Otherwise ask the user for it.
+  - If the setting is a secret (`secret = true`), never ask the user to pass it in a tool call — tell them to run `simple-mcp env set <VAR>=<value> [--global]` (or export it in their shell).
+- **Invalid setting (`invalid_setting`):**
+  - If the setting is agent-settable, call `configure(server, settings)` with a valid value matching its `type` (`string`, `integer`, `boolean`) and `allowed` list.
+  - Otherwise tell the user to update the env var in `.simple-mcp/.env`, `~/.simple-mcp/.env`, or their shell.
 - **Missing environment variable (`missing_env_var`):**
-  - If a safe local default makes sense (for example a local port), use `${VAR:-default}`.
+  - If a safe local default makes sense (for example a local port), declare a setting with `default` or use `${VAR:-default}`.
   - Otherwise, do **not** hardcode secrets in `.simple-mcp/config.toml`. Tell the user:
     1. Which variable name is missing and which profile needs it.
-    2. To set it in their shell (and, if using Codex, to include the variable name in `env_vars` by running `simple-mcp install codex` or editing `.codex/config.toml`).
-    3. To restart the agent so `simple-mcp serve` inherits the new environment.
+    2. To run `simple-mcp env set <VAR>=<value>` (or `--global` for `~/.simple-mcp/.env`; reloads automatically without restarting), or set it in their shell and restart the agent.
 - **Command not found (`command_not_found`):** Check for a typo in `command`. If the executable is simply not installed, tell the user what to install.
 - **Server failed to start or tool returned an error with default fallback:** Read the reported stderr lines, active profile, and any variables that fell back to defaults. Fix wrong flags in `.simple-mcp/config.toml`, or tell the user what external service/variable needs attention (for example, `TILT_PORT`).
 
 ## Reloads vs. restarts
 
-- **No restart needed:** Saving `.simple-mcp/config.toml` applies automatically on the next gateway call.
+- **No restart needed:** Saving `.simple-mcp/config.toml`, editing `.simple-mcp/.env` or `~/.simple-mcp/.env`, switching profiles, or calling `configure` / `simple-mcp set` all apply without restarting the agent.
 - **Restart needed:** Changing shell environment variables or editing the agent's own MCP config (`.mcp.json`, `.codex/config.toml`, `.agents/mcp_config.json`).

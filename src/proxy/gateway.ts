@@ -25,6 +25,7 @@ import {
   type ReplacedServer,
   type ServerSource,
 } from "../config/config.js";
+import { envFilesKey, loadEnvFile, repoEnvPath } from "../config/env-file.js";
 import { formatSetupError, formatSetupErrors, type SetupError } from "../config/errors.js";
 import type { SessionTrackedUpstream } from "../runtime/sessions.js";
 import { version } from "../version.js";
@@ -83,19 +84,44 @@ const GATEWAY_TOOLS: Tool[] = [
   {
     name: "use_profile",
     description:
-      "Switch an MCP server's active profile. Call status() first to see available server profiles and which ones allow agent selection.",
+      "Switch an MCP server's active profile, optionally overriding declared non-secret settings in the same call. Call status() first to see available profiles and settings.",
     inputSchema: {
       type: "object",
       properties: {
         server: { type: "string", description: "Logical MCP server name." },
         profile: { type: "string", description: "Server profile name to activate." },
+        settings: {
+          type: "object",
+          description:
+            "Optional map of declared setting overrides to apply (use null to clear an override).",
+          additionalProperties: { type: ["string", "null"] },
+        },
       },
       required: ["server", "profile"],
     },
   },
   {
+    name: "configure",
+    description:
+      "Override declared non-secret settings for an MCP server for this session (pass null to reset a setting to its env/default value). Call status() first to see declared settings and current values.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        server: { type: "string", description: "Logical MCP server name." },
+        settings: {
+          type: "object",
+          description:
+            "Map of declared setting names to string values, or null to clear an override.",
+          additionalProperties: { type: ["string", "null"] },
+        },
+      },
+      required: ["server", "settings"],
+    },
+  },
+  {
     name: "status",
-    description: "Show active profiles, runtime state, and available profiles for all servers.",
+    description:
+      "Show active profiles, runtime state, available profiles, and declared settings for all servers.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -136,6 +162,25 @@ function parseNamespacedTool(fullName: string): { serverName: string; toolName: 
     throw new Error(`Tool name "${fullName}" must be namespaced as "<server>.<tool>"`);
   }
   return { serverName: fullName.slice(0, dot), toolName: fullName.slice(dot + 1) };
+}
+
+function parseSettingsPatch(raw: unknown): Record<string, string | null> {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error(
+      `"settings" must be an object mapping setting names to strings (or null to reset)`,
+    );
+  }
+  const out: Record<string, string | null> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v !== "string" && v !== null) {
+      throw new Error(`Setting "${k}" must be a string or null (got ${typeof v})`);
+    }
+    out[k] = v;
+  }
+  if (Object.keys(out).length === 0) {
+    throw new Error(`"settings" must contain at least one setting to set or clear`);
+  }
+  return out;
 }
 
 function jsonText(data: unknown) {
@@ -191,7 +236,8 @@ function layeredFileKey(loaded: LoadedLayeredConfig): string {
   const gKey =
     loaded.useGlobal && loaded.globalFound ? configFileKey(loaded.globalConfig) : "disabled";
   const rKey = loaded.repoConfig ? configFileKey(loaded.repoConfig) : "missing";
-  return `${loaded.useGlobal}:${loaded.globalPath}:${gKey}||${loaded.repoPath ?? ""}:${rKey}`;
+  const eKey = envFilesKey(loaded.envFiles);
+  return `${loaded.useGlobal}:${loaded.globalPath}:${gKey}||${loaded.repoPath ?? ""}:${rKey}||${eKey}`;
 }
 
 export function createGateway(
@@ -230,6 +276,23 @@ export function createGateway(
   let repoRawText = isLayeredConfig(configOrLoaded)
     ? configOrLoaded.repoConfig?.rawText
     : undefined;
+  let globalEnv: Record<string, string> = isLayeredConfig(configOrLoaded)
+    ? configOrLoaded.envFiles.globalValues
+    : {};
+  let repoEnv: Record<string, string> = isLayeredConfig(configOrLoaded)
+    ? configOrLoaded.envFiles.repoValues
+    : {};
+  let globalEnvFilePath = isLayeredConfig(configOrLoaded)
+    ? configOrLoaded.envFiles.globalPath
+    : undefined;
+  let globalEnvFound = isLayeredConfig(configOrLoaded)
+    ? configOrLoaded.envFiles.globalFound
+    : false;
+  let repoEnvFilePath = isLayeredConfig(configOrLoaded)
+    ? configOrLoaded.envFiles.repoPath
+    : undefined;
+  let repoEnvFound = isLayeredConfig(configOrLoaded) ? configOrLoaded.envFiles.repoFound : false;
+  let singleFileEnvKey: string | undefined;
 
   const layered = isLayeredConfig(configOrLoaded);
   const explicitConfigPath = opts?.explicitConfigPath;
@@ -276,6 +339,8 @@ export function createGateway(
       createServerSupervisor(name, srvConfig, {
         ...(srvConfigPath ? { configPath: srvConfigPath } : {}),
         ...(srvRawText !== undefined ? { rawText: srvRawText } : {}),
+        repoEnv,
+        globalEnv,
         onTrackedProcessesChange: (tracked) => {
           if (tracked && tracked.processes.length > 0) {
             trackedUpstreams[name] = tracked;
@@ -352,13 +417,19 @@ export function createGateway(
     const merged = mergeLayeredConfigs(next.globalPath, effectiveGlobal, effectiveRepo);
     const allFileErrors = [
       ...merged.fileErrors,
+      ...next.envFiles.errors,
       ...staleErrors.filter((e) => !merged.fileErrors.includes(e)),
     ];
+
+    const envChanged =
+      JSON.stringify(next.envFiles.repoValues) !== JSON.stringify(repoEnv) ||
+      JSON.stringify(next.envFiles.globalValues) !== JSON.stringify(globalEnv);
 
     // If the only change was a file becoming unparseable and we kept its last valid version,
     // keep running servers untouched and surface the stale error on every response.
     if (
       (globalKeptStale || repoKeptStale) &&
+      !envChanged &&
       supervisors.size > 0 &&
       JSON.stringify(merged.config) === JSON.stringify(config) &&
       JSON.stringify(merged.serverErrors) === JSON.stringify(serverErrors)
@@ -383,6 +454,12 @@ export function createGateway(
     replacedServers = merged.replacedServers;
     globalRawText = effectiveGlobal.rawText;
     repoRawText = effectiveRepo?.rawText;
+    globalEnv = next.envFiles.globalValues;
+    repoEnv = next.envFiles.repoValues;
+    globalEnvFilePath = next.envFiles.globalPath;
+    globalEnvFound = next.envFiles.globalFound;
+    repoEnvFilePath = next.envFiles.repoPath;
+    repoEnvFound = next.envFiles.repoFound;
     rawText = next.rawText;
     loadedAt = new Date().toISOString();
 
@@ -391,7 +468,10 @@ export function createGateway(
     for (const [name, sup] of [...supervisors.entries()]) {
       const nextSrv = merged.config.servers[name];
       if (nextSrv) {
-        const res = await sup.updateConfig(nextSrv, rawTextForServer(name));
+        const res = await sup.updateConfig(nextSrv, rawTextForServer(name), {
+          repoEnv,
+          globalEnv,
+        });
         if (res.profileFallback) {
           profileFallbacks.push({ server: name, ...res.profileFallback });
         }
@@ -438,9 +518,21 @@ export function createGateway(
         ? { searchedDirs, ...(repoRoot ? { repoRoot } : {}) }
         : undefined,
     );
+    const siblingEnvPath = repoEnvPath(configPath);
+    const siblingEnv = siblingEnvPath ? await loadEnvFile(siblingEnvPath) : undefined;
+    const nextEnvKey = siblingEnv?.found ? `found:${siblingEnv.rawText ?? "err"}` : "missing";
+    if (singleFileEnvKey === undefined) {
+      singleFileEnvKey = nextEnvKey;
+      if (siblingEnv?.found) {
+        repoEnv = siblingEnv.values;
+        repoEnvFilePath = siblingEnvPath;
+        repoEnvFound = true;
+      }
+    }
     const nextKey = configFileKey(loaded);
-    if (nextKey === lastFileKey) return null;
+    if (nextKey === lastFileKey && nextEnvKey === singleFileEnvKey) return null;
     lastFileKey = nextKey;
+    singleFileEnvKey = nextEnvKey;
     reloadCount++;
 
     // Unreadable or unparseable file: keep running servers on last valid config,
@@ -458,10 +550,13 @@ export function createGateway(
     }
 
     config = loaded.config;
-    fileErrors = loaded.fileErrors;
+    fileErrors = [...loaded.fileErrors, ...(siblingEnv?.errors ?? [])];
     staleFileErrors = [];
     serverErrors = loaded.serverErrors;
     rawText = loaded.rawText;
+    repoEnv = siblingEnv?.values ?? {};
+    repoEnvFilePath = siblingEnvPath;
+    repoEnvFound = siblingEnv?.found ?? false;
     loadedAt = new Date().toISOString();
 
     const profileFallbacks: { server: string; from: string; to: string }[] = [];
@@ -469,7 +564,7 @@ export function createGateway(
     for (const [name, sup] of [...supervisors.entries()]) {
       const nextSrv = loaded.config.servers[name];
       if (nextSrv) {
-        const res = await sup.updateConfig(nextSrv, rawText);
+        const res = await sup.updateConfig(nextSrv, rawText, { repoEnv, globalEnv });
         if (res.profileFallback) {
           profileFallbacks.push({ server: name, ...res.profileFallback });
         }
@@ -697,8 +792,21 @@ export function createGateway(
         case "use_profile": {
           const serverName = typeof args.server === "string" ? args.server : "";
           const profileName = typeof args.profile === "string" ? args.profile : "";
+          const settingsPatch =
+            args.settings !== undefined ? parseSettingsPatch(args.settings) : undefined;
           const sup = getSupervisor(serverName);
-          const result = await sup.switchProfile(profileName, { fromAgent: true });
+          const result = await sup.switchProfile(profileName, {
+            fromAgent: true,
+            ...(settingsPatch !== undefined ? { settings: settingsPatch } : {}),
+          });
+          return decorate(jsonText(result));
+        }
+
+        case "configure": {
+          const serverName = typeof args.server === "string" ? args.server : "";
+          const settingsPatch = parseSettingsPatch(args.settings);
+          const sup = getSupervisor(serverName);
+          const result = await sup.configure(settingsPatch, { fromAgent: true });
           return decorate(jsonText(result));
         }
 
@@ -752,6 +860,8 @@ export function createGateway(
       ...(configPath ? { configPath } : {}),
       ...(globalConfigPath && globalFound && useGlobal ? { globalConfigPath } : {}),
       ...(repoConfigPath && repoFound ? { repoConfigPath } : {}),
+      ...(globalEnvFilePath && globalEnvFound ? { globalEnvPath: globalEnvFilePath } : {}),
+      ...(repoEnvFilePath && repoEnvFound ? { repoEnvPath: repoEnvFilePath } : {}),
       ...(layered ? { useGlobal } : {}),
       ...(useGlobalSource ? { useGlobalSource } : {}),
       ...(replacedServers.length > 0 ? { replacedServers } : {}),
@@ -761,10 +871,23 @@ export function createGateway(
     };
   }
 
-  async function switchProfile(serverName: string, profileName: string) {
+  async function switchProfile(
+    serverName: string,
+    profileName: string,
+    settings?: Record<string, string | null>,
+  ) {
     await checkConfigReload();
     const sup = getSupervisor(serverName);
-    return sup.switchProfile(profileName, { fromAgent: false });
+    return sup.switchProfile(profileName, {
+      fromAgent: false,
+      ...(settings !== undefined ? { settings } : {}),
+    });
+  }
+
+  async function configureServer(serverName: string, settings: Record<string, string | null>) {
+    await checkConfigReload();
+    const sup = getSupervisor(serverName);
+    return sup.configure(settings, { fromAgent: false });
   }
 
   function indexProfiles(targetConfig: Config): void {
@@ -773,20 +896,21 @@ export function createGateway(
       serverName: string;
       profileName: string;
       profile: Config["servers"][string]["profiles"][string];
+      settings: Config["servers"][string]["settings"];
     }[] = [];
     for (const [serverName, srvConfig] of Object.entries(targetConfig.servers)) {
       for (const [profileName, profile] of Object.entries(srvConfig.profiles)) {
         const key = `${serverName}:${profileName}`;
         if (indexing.has(key)) continue;
         indexing.add(key);
-        targets.push({ key, serverName, profileName, profile });
+        targets.push({ key, serverName, profileName, profile, settings: srvConfig.settings });
       }
     }
 
     if (targets.length === 0) return;
 
     void (async () => {
-      for (const { key, profileName, profile } of targets) {
+      for (const { key, profileName, profile, settings } of targets) {
         if (closed) {
           indexing.delete(key);
           continue;
@@ -794,7 +918,11 @@ export function createGateway(
         try {
           const cached = await readCachedTools(profile);
           if (!cached && !closed) {
-            await indexProfile(profileName, profile);
+            await indexProfile(profileName, profile, {
+              ...(settings ? { settings } : {}),
+              repoEnv,
+              globalEnv,
+            });
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -820,6 +948,7 @@ export function createGateway(
     getReloadCount: () => reloadCount,
     status,
     switchProfile,
+    configureServer,
     close: async () => {
       closed = true;
       await server.close().catch(() => {});

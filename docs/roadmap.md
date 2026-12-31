@@ -99,13 +99,10 @@ Add an interactive terminal UI after the MVP and persistent servers, calling the
 
 ### Other deferred items
 
-- Declared options with types and explanations, and precedence between several sources.
-- The agent or CLI setting option values during a session.
 - Community-provided server definitions and reusable templates.
-- Additional CLI commands: `doctor` and `uninstall` (currently `setup`, `install <harness-name>`, `add`, `list`, `check`, and `init --global` are implemented).
+- Additional CLI commands: `doctor` and `uninstall` (currently `setup`, `install <harness-name>`, `add`, `list`, `check`, `init --global`, `set`, and `env set/unset` are implemented).
 - Remote/HTTP upstream connections, config writes, pinned servers, and per-tool allow rules.
 - Agents other than Claude Code, Codex, and `agy`.
-- Other files in `.simple-mcp/`, such as private per-repo overrides.
 - Listing the published JSON Schema in the public SchemaStore catalog.
 - Team config sharing (Git-based import with explicit trust gate) and npm publishing.
 - Semantic (embedding) search if keyword search proves insufficient.
@@ -113,4 +110,4 @@ Add an interactive terminal UI after the MVP and persistent servers, calling the
 
 ## Explicitly defer / not planned
 
-Public marketplaces, a hosted SaaS control plane, database-backed configuration, distributed routing, container orchestration, full agent management, and wholesale rewrites. Also not planned: one `serve` process covering several repositories, simple-mcp repairing config files by itself, diagnosing problems inside upstream servers beyond passing on errors with context, picking up environment variable changes in a running session, template logic beyond `${VAR}` / `${VAR:-default}`, or starting/managing Tilt. This project is meant to be a small utility that works for us, not an attempt to replace every other MCP gateway.
+Public marketplaces, a hosted SaaS control plane, database-backed configuration, distributed routing, container orchestration, full agent management, and wholesale rewrites. Also not planned: one `serve` process covering several repositories, simple-mcp repairing config files by itself, diagnosing problems inside upstream servers beyond passing on errors with context, picking up shell environment variable changes in a running session (use `.env` files or runtime `configure`/`set` instead), template logic beyond `${settings.<key>}` / `${VAR}` / `${VAR:-default}`, or starting/managing Tilt. This project is meant to be a small utility that works for us, not an attempt to replace every other MCP gateway.

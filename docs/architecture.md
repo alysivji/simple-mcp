@@ -11,7 +11,7 @@ simple-mcp is a small local MCP gateway. An agent adds **one** MCP entry. simple
 | **Logical server** | A stable name, such as `chrome`, for one kind of MCP server. The model sees its tools as `chrome.<tool>`. |
 | **Profile** | One way to launch that server: command, arguments and environment. Examples: `headless`, or `my-chrome` (attach to your browser). Exactly one profile is active per server, per session. |
 | **Upstream** | A running MCP server process started from a profile. simple-mcp acts as an MCP *client* to it. |
-| **Gateway** | The MCP *server* the agent talks to. It exposes 5 tools instead of every upstream tool. |
+| **Gateway** | The MCP *server* the agent talks to. It exposes 6 tools instead of every upstream tool. |
 | **Session** | One `simple-mcp serve` process. Agents spawn one per conversation, so each agent session has its own active profiles and upstreams. |
 | **Catalog** | An on-disk cache of each profile's tool list, so search works without starting anything. |
 
@@ -35,19 +35,21 @@ flowchart LR
 
     subgraph Repo["Repository root"]
         CFG[(".simple-mcp/config.toml<br/>committed config")]
+        RENV[(".simple-mcp/.env<br/>gitignored repo env")]
     end
 
     subgraph Disk["~/.simple-mcp/"]
         GCFG[(config.toml<br/>global config)]
+        GENV[(.env<br/>global env / secrets)]
         CAT[(cache/*.json<br/>tool catalog)]
         RUN[(run/session-*.json<br/>run/*.sock)]
     end
 
     U1["Upstream: chrome-devtools-mcp<br/>(active profile)"]
     U2["Upstream: other MCP server"]
-    CLI["simple-mcp CLI<br/>setup / install / add / init / list / check / schema / sessions / status / switch / index"]
+    CLI["simple-mcp CLI<br/>setup / install / add / init / list / check / schema / sessions / status / switch / set / env / index"]
 
-    M <-- "stdio JSON-RPC<br/>5 gateway tools" --> G
+    M <-- "stdio JSON-RPC<br/>6 gateway tools" --> G
     G --> S1 & S2
     G -. search / describe .-> CAT
     S1 <-- "stdio, started on first call" --> U1
@@ -58,20 +60,23 @@ flowchart LR
     R --> RUN
     CLI -. reads / prunes .-> RUN
     CFG --> G
+    RENV --> G
     GCFG --> G
+    GENV --> G
 ```
 
 | Module | Responsibility |
 | --- | --- |
 | `src/config/config.ts` | Strict Zod schema for `.simple-mcp/config.toml` (`version: 1`, optional repo-only `useGlobal`, servers and profiles), server-by-server lenient loading, and layered global (`~/.simple-mcp/config.toml`) + optional repo discovery (`--config` folder/file, `$SIMPLE_MCP_CONFIG`, or parent-folder search up to the git repo root). Repo servers replace whole global servers with the same name, or a repo can set `useGlobal = false` to skip the global layer ([ADR 005](decisions/005-global-and-repo-config.md)). |
 | `src/config/list.ts` | Offline inspection for `simple-mcp list` (config files in use, per-server source, replaced global servers; never exposes `env` values). |
-| `src/config/templates.ts` | Launch-time `${VAR}` and `${VAR:-default}` expansion in `args` and `env` (never `command`, never cached), plus `sameLaunchSettings` to compare final expanded launch settings without exposing env values. |
+| `src/config/env-file.ts` | Parses, loads, and safely updates `0600` `.env` files (`~/.simple-mcp/.env` and gitignored `.simple-mcp/.env`), checks gitignore/tracking status, and computes live-reload keys. |
+| `src/config/templates.ts` | Launch-time single-pass `${settings.<key>}`, `${VAR}`, and `${VAR:-default}` expansion in `args` and `env` (never `command`, never cached), precedence resolution (`override > process.env > repo .env > global .env > default`), and `sameLaunchSettings` comparison without exposing secret values. |
 | `src/config/errors.ts` | Single setup-error format (`Problem`, `Where`, `Fix`, no-retry notice) shared by the gateway, `status`, and `check`. |
 | `src/config/schema.ts` | Generates `schema/v1.json` from the Zod schema for editor validation and `simple-mcp schema`. |
 | `src/config/init.ts` | Creates a commented starter `.simple-mcp/config.toml` (repo or `--global`) without overwriting existing files. |
 | `src/config/check.ts` | Offline validation for `simple-mcp check` across both global and repo configs (syntax, schema, unknown keys, missing env vars, missing commands), naming the file behind each problem. |
 | `src/catalog/catalog.ts` | Per-profile tool cache, keyed by a hash of `{command, args, env}`. Keyword search. Minimal argument validation (required fields, basic types, enums). |
-| `src/proxy/gateway.ts` | The 5 gateway tools, generated `instructions`, `server.tool` namespacing, per-server `source` in `status`, and per-call live config reload across both global and repo files (edits, additions, removals, and keeping last valid servers alive with an error prefix if either file becomes unparseable). |
+| `src/proxy/gateway.ts` | The 6 gateway tools, generated `instructions`, `server.tool` namespacing, per-server `source` and declared `settings` in `status`, runtime `configure` / `use_profile` overrides, and per-call live reload across both global/repo config and `.env` files (edits, additions, removals, and keeping last valid servers alive with an error prefix if either file becomes unparseable). |
 | `src/proxy/supervisor-core.ts` | The supervisor actor's brain ([ADR 004](decisions/004-actor-supervisor.md)): a pure `step(state, msg) → [state, effects]` that owns every lifecycle rule (lazy start, backoff, switch, live `configChanged`, `configBroken` preserving the active profile, idle stop, close). No I/O. |
 | `src/proxy/supervisor.ts` | The actor's runtime, built on Effect: a mailbox read one message at a time, with effects run as fibers. Validates target profile setup before switching (refusing switches to profiles with unset env vars or missing commands). Each upstream is acquired in its own scope, so closing always terminates its process tree. |
 | `src/proxy/upstream.ts` | Starting an upstream through the SDK's `StdioClientTransport`; process-tree tracking and bounded termination. |
@@ -94,8 +99,9 @@ flowchart LR
 | `search_tools(query)` | Keyword search over the catalog. Returns `server.tool`, a summary, the active profile and `usage` notes. | No |
 | `describe_tool(name)` | Full input schema for one tool. | No |
 | `call_tool(name, arguments)` | Validate the arguments, then forward to the active profile. | Yes, on first use |
-| `use_profile(server, profile)` | Switch profile. Refused if the profile has `agentSelectable: false`. | Only if the server is already running |
-| `status()` | Config path, `configLoadedAt` timestamp, state, active profile, profiles, failure reason. | No |
+| `use_profile(server, profile, settings?)` | Switch profile (and optionally apply declared setting overrides in one call). Refused if the profile has `agentSelectable: false` or a setting is secret/non-agent-settable. | Only if the server is already running |
+| `configure(server, settings)` | Override declared non-secret settings for this session (`null` resets a key). | Only if the server is already running and launch settings changed |
+| `status()` | Config path, `configLoadedAt` timestamp, state, active profile, profiles, declared settings (secrets redacted), failure reason. | No |
 
 ## Process model
 

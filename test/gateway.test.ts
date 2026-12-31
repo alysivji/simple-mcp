@@ -110,6 +110,7 @@ describe("gateway spike (0.3)", () => {
       "describe_tool",
       "call_tool",
       "use_profile",
+      "configure",
       "status",
     ]);
 

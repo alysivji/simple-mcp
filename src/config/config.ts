@@ -5,6 +5,12 @@ import { dirname, extname, join, resolve } from "node:path";
 import { parse as parseToml, TomlError } from "smol-toml";
 import { z } from "zod";
 import {
+  globalEnvPath,
+  type LoadedEnvFiles,
+  loadLayeredEnvFiles,
+  repoEnvPath,
+} from "./env-file.js";
+import {
   configMissingError,
   configUnreadableError,
   findTomlLine,
@@ -12,8 +18,121 @@ import {
   type SetupError,
   tomlSyntaxError,
 } from "./errors.js";
+import { extractSettingRefNames, isValidEnvName, isValidSettingKey } from "./templates.js";
 
 export const CONFIG_REL_PATH = join(".simple-mcp", "config.toml");
+
+export const SettingTypeSchema = z
+  .enum(["string", "integer", "boolean"])
+  .describe("Expected value type for a declared setting.");
+
+export type SettingType = z.infer<typeof SettingTypeSchema>;
+
+function isValidIntegerString(value: string): boolean {
+  if (value.length === 0) return false;
+  const start = value[0] === "-" ? 1 : 0;
+  if (start === value.length) return false;
+  for (let i = start; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
+  }
+  return true;
+}
+
+/** Validate a string value against a setting's type and allowed values. Returns an error message or null. */
+export function validateSettingValue(
+  setting: { type: SettingType; allowed?: string[] | undefined },
+  value: string,
+): string | null {
+  if (setting.type === "integer" && !isValidIntegerString(value)) {
+    return `expected an integer`;
+  }
+  if (setting.type === "boolean" && value !== "true" && value !== "false") {
+    return `expected "true" or "false"`;
+  }
+  if (setting.allowed && !setting.allowed.includes(value)) {
+    return `must be one of: ${setting.allowed.join(", ")}`;
+  }
+  return null;
+}
+
+export const SettingSchema = z
+  .strictObject({
+    description: z
+      .string()
+      .optional()
+      .describe("Human-readable explanation of what this setting controls."),
+    env: z
+      .string()
+      .refine(isValidEnvName, "env must be a valid environment variable name")
+      .optional()
+      .describe(
+        "Environment variable (or .env key) that supplies this setting when not overridden at runtime.",
+      ),
+    default: z
+      .string()
+      .optional()
+      .describe("Fallback value used when neither a runtime override nor an env var is set."),
+    type: SettingTypeSchema.default("string").describe(
+      "Expected value type: string, integer, or boolean (default string).",
+    ),
+    allowed: z
+      .array(z.string().min(1))
+      .min(1)
+      .optional()
+      .describe("Optional allowlist of valid values for this setting."),
+    secret: z
+      .boolean()
+      .default(false)
+      .describe(
+        "If true, this setting holds a secret: agents cannot read or set it, and its value is always redacted.",
+      ),
+    agentSettable: z
+      .boolean()
+      .optional()
+      .describe(
+        "Whether an agent may override this setting at runtime (defaults to true when secret is false, false when secret is true).",
+      ),
+  })
+  .superRefine((s, ctx) => {
+    if (s.secret && s.agentSettable === true) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["agentSettable"],
+        message: "secret settings cannot set agentSettable = true",
+      });
+    }
+    if (s.allowed) {
+      for (const val of s.allowed) {
+        const err = validateSettingValue({ type: s.type }, val);
+        if (err) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["allowed"],
+            message: `allowed value "${val}" is invalid for type "${s.type}": ${err}`,
+          });
+        }
+      }
+    }
+    if (s.default !== undefined) {
+      const err = validateSettingValue({ type: s.type, allowed: s.allowed }, s.default);
+      if (err) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["default"],
+          message: `default value "${s.default}" is invalid: ${err}`,
+        });
+      }
+    }
+  })
+  .describe("Declared configurable setting for an MCP server.");
+
+export type SettingDefinition = z.infer<typeof SettingSchema>;
+
+/** Whether an agent may override this declared setting at runtime. */
+export function isSettingAgentSettable(setting: SettingDefinition): boolean {
+  return !setting.secret && (setting.agentSettable ?? true);
+}
 
 export const ProfileSchema = z
   .strictObject({
@@ -25,13 +144,13 @@ export const ProfileSchema = z
       .array(z.string())
       .default([])
       .describe(
-        "Arguments passed to the executable. Supports ${VAR} and ${VAR:-default} templates.",
+        "Arguments passed to the executable. Supports ${settings.<key>}, ${VAR}, and ${VAR:-default} templates.",
       ),
     env: z
       .record(z.string(), z.string())
       .optional()
       .describe(
-        "Extra environment variables passed to the server. Values support ${VAR} and ${VAR:-default} templates.",
+        "Extra environment variables passed to the server. Values support ${settings.<key>}, ${VAR}, and ${VAR:-default} templates.",
       ),
     description: z
       .string()
@@ -90,13 +209,60 @@ export const ServerSchema = z
       .positive()
       .optional()
       .describe("Default shutdown grace period in milliseconds for profiles of this server."),
+    settings: z
+      .record(z.string(), SettingSchema)
+      .optional()
+      .describe(
+        "Declared configurable settings for this server, referenced via ${settings.<key>}.",
+      ),
     profiles: z
       .record(z.string(), ProfileSchema)
       .describe("Named profiles available for this server."),
   })
-  .refine((s) => s.default in s.profiles, {
-    message: "default must name one of the profiles",
-    path: ["default"],
+  .superRefine((s, ctx) => {
+    if (!(s.default in s.profiles)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["default"],
+        message: "default must name one of the profiles",
+      });
+    }
+    const declared = s.settings ?? {};
+    for (const key of Object.keys(declared)) {
+      if (!isValidSettingKey(key)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["settings", key],
+          message: `setting name "${key}" must start with a letter or underscore and contain only letters, digits, underscores, or hyphens`,
+        });
+      }
+    }
+    for (const [profileName, profile] of Object.entries(s.profiles)) {
+      for (const arg of profile.args) {
+        for (const refKey of extractSettingRefNames(arg)) {
+          if (!(refKey in declared)) {
+            ctx.addIssue({
+              code: "custom",
+              path: ["profiles", profileName, "args"],
+              message: `undeclared setting "${refKey}" referenced via \${settings.${refKey}}`,
+            });
+          }
+        }
+      }
+      if (profile.env) {
+        for (const val of Object.values(profile.env)) {
+          for (const refKey of extractSettingRefNames(val)) {
+            if (!(refKey in declared)) {
+              ctx.addIssue({
+                code: "custom",
+                path: ["profiles", profileName, "env"],
+                message: `undeclared setting "${refKey}" referenced via \${settings.${refKey}}`,
+              });
+            }
+          }
+        }
+      }
+    }
   })
   .describe("Logical MCP server with one or more switchable profiles.");
 
@@ -343,6 +509,7 @@ export type LoadedLayeredConfig = LoadedConfig & {
   replacedServers: ReplacedServer[];
   globalConfig: LoadedConfig;
   repoConfig?: LoadedConfig;
+  envFiles: LoadedEnvFiles;
 };
 
 function zodIssuesToSetupErrors(
@@ -666,6 +833,13 @@ export async function loadLayeredConfig(
       ? await loadConfigLenient(sources.globalPath, { scope: "global" })
       : emptyLoadedConfig(sources.globalPath);
 
+  // Always load ~/.simple-mcp/.env even when useGlobal = false so shared tokens still work.
+  const rEnvPath = sources.repoPath ? repoEnvPath(sources.repoPath) : undefined;
+  const envFiles = await loadLayeredEnvFiles({
+    globalPath: globalEnvPath(opts),
+    ...(rEnvPath ? { repoPath: rEnvPath } : {}),
+  });
+
   const merged = mergeLayeredConfigs(sources.globalPath, globalConfig, repoConfig);
   const primaryPath =
     sources.repoPath ??
@@ -676,7 +850,7 @@ export async function loadLayeredConfig(
   return {
     configPath: primaryPath,
     config: merged.config,
-    fileErrors: merged.fileErrors,
+    fileErrors: [...merged.fileErrors, ...envFiles.errors],
     serverErrors: merged.serverErrors,
     ...(primaryRawText !== undefined ? { rawText: primaryRawText } : {}),
     globalPath: sources.globalPath,
@@ -690,6 +864,7 @@ export async function loadLayeredConfig(
     replacedServers: merged.replacedServers,
     globalConfig,
     ...(repoConfig ? { repoConfig } : {}),
+    envFiles,
   };
 }
 

@@ -17,6 +17,7 @@ export type CoreConfig = {
   serverName: string;
   defaultProfile: string;
   profiles: Record<string, CoreProfile>;
+  settingKeys?: string[];
   idleTimeoutMs?: number;
 };
 
@@ -43,9 +44,18 @@ export type UpstreamEntry = {
   spawnDeferred?: boolean;
   /** started with an older config; terminate as soon as it finishes starting */
   stale?: boolean;
+  /** runtime overrides snapshot used to spawn this upstream */
+  overrides?: Record<string, string>;
 };
 
-export type PendingSwitch = { id: string; profile: string; fromAgent: boolean };
+export type PendingSwitch = {
+  id: string;
+  profile?: string;
+  fromAgent: boolean;
+  overridesPatch?: Record<string, string | null>;
+  /** When false and profile didn't change, commit overrides without restarting a running upstream. */
+  launchChanged?: boolean;
+};
 
 export type ConfigChangeResult = {
   restarted: boolean;
@@ -55,6 +65,8 @@ export type ConfigChangeResult = {
 export type CoreState = {
   config: CoreConfig;
   active: string;
+  /** Active runtime setting overrides for this server (session-only). */
+  overrides: Record<string, string>;
   /** gen of the serving upstream, if any */
   current: number | null;
   nextGen: number;
@@ -62,7 +74,14 @@ export type CoreState = {
   /** calls waiting for the lazy start of `active` */
   queuedCalls: string[];
   /** the switch whose target upstream is starting */
-  switching: (PendingSwitch & { from: string; gen: number }) | null;
+  switching:
+    | (PendingSwitch & {
+        from: string;
+        targetProfile: string;
+        nextOverrides: Record<string, string>;
+        gen: number;
+      })
+    | null;
   /** switches waiting for the current start or switch to settle */
   switchQueue: PendingSwitch[];
   consecutiveFailures: number;
@@ -77,6 +96,7 @@ export function initialState(config: CoreConfig): CoreState {
   return {
     config: structuredClone(config),
     active: config.defaultProfile,
+    overrides: {},
     current: null,
     nextGen: 1,
     upstreams: {},
@@ -92,12 +112,32 @@ export function initialState(config: CoreConfig): CoreState {
   };
 }
 
+export function applyOverridesPatch(
+  current: Record<string, string>,
+  patch?: Record<string, string | null>,
+): Record<string, string> {
+  const next = { ...current };
+  if (!patch) return next;
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === null) delete next[k];
+    else next[k] = v;
+  }
+  return next;
+}
+
 // ---------------------------------------------------------------- messages
 
 export type Msg =
   // requests (each carries a reply id)
   | { type: "call"; id: string }
-  | { type: "switch"; id: string; profile: string; fromAgent?: boolean }
+  | {
+      type: "switch";
+      id: string;
+      profile?: string;
+      fromAgent?: boolean;
+      overridesPatch?: Record<string, string | null>;
+      launchChanged?: boolean;
+    }
   | {
       type: "configChanged";
       id: string;
@@ -118,7 +158,7 @@ export type Msg =
 // ---------------------------------------------------------------- effects
 
 export type Effect =
-  | { type: "spawn"; gen: number; profile: string }
+  | { type: "spawn"; gen: number; profile: string; overrides?: Record<string, string> }
   | { type: "terminate"; gen: number }
   /** run the tool call `id` on upstream `gen`; the runtime replies with the result */
   | { type: "forward"; id: string; gen: number }
@@ -162,8 +202,10 @@ class Transition {
       case "switch":
         return this.switchProfile({
           id: msg.id,
-          profile: msg.profile,
+          ...(msg.profile !== undefined ? { profile: msg.profile } : {}),
           fromAgent: msg.fromAgent ?? false,
+          ...(msg.overridesPatch !== undefined ? { overridesPatch: msg.overridesPatch } : {}),
+          ...(msg.launchChanged !== undefined ? { launchChanged: msg.launchChanged } : {}),
         });
       case "configChanged":
         return this.configChanged(msg.id, msg.config, msg.changedProfiles);
@@ -212,15 +254,16 @@ class Transition {
     const s = this.s;
     if (s.closed) return this.reject(req.id, this.closedError());
 
-    const profile = this.config.profiles[req.profile];
+    const targetProfile = req.profile ?? s.active;
+    const profile = this.config.profiles[targetProfile];
     if (!profile) {
       const known = Object.keys(this.config.profiles).join(", ");
-      return this.reject(req.id, `Unknown profile "${req.profile}". Known: ${known}`);
+      return this.reject(req.id, `Unknown profile "${targetProfile}". Known: ${known}`);
     }
-    if (req.fromAgent && !profile.agentSelectable) {
+    if (req.profile !== undefined && req.fromAgent && !profile.agentSelectable) {
       return this.reject(
         req.id,
-        `Profile "${req.profile}" on server "${this.config.serverName}" is not agent-selectable`,
+        `Profile "${targetProfile}" on server "${this.config.serverName}" is not agent-selectable`,
       );
     }
 
@@ -231,17 +274,42 @@ class Transition {
     }
 
     const from = s.active;
+    const nextOverrides = applyOverridesPatch(s.overrides, req.overridesPatch);
+    const hasOverridePatch = req.overridesPatch !== undefined;
+
     if (s.current === null) {
-      // Nothing running: switch lazily without spawning.
-      s.active = req.profile;
+      // Nothing running: update lazily without spawning.
+      s.active = targetProfile;
+      s.overrides = nextOverrides;
       this.clearFailure();
-      this.log(`switched ${this.config.serverName} (stopped): ${from} -> ${req.profile}`);
-      return this.resolve(req.id, { from, to: req.profile });
+      if (targetProfile !== from) {
+        this.log(`switched ${this.config.serverName} (stopped): ${from} -> ${targetProfile}`);
+      } else {
+        this.log(`updated settings for ${this.config.serverName} (stopped)`);
+      }
+      return this.resolve(
+        req.id,
+        hasOverridePatch
+          ? { from, to: targetProfile, restarted: false, overrides: { ...nextOverrides } }
+          : { from, to: targetProfile },
+      );
+    }
+
+    // Running, same profile, and final launch settings didn't change: commit without restarting.
+    if (targetProfile === from && req.launchChanged === false) {
+      s.overrides = nextOverrides;
+      this.log(`updated settings for ${this.config.serverName} (no restart needed)`);
+      return this.resolve(req.id, {
+        from,
+        to: targetProfile,
+        restarted: false,
+        overrides: { ...nextOverrides },
+      });
     }
 
     this.fx.push({ type: "clearIdleTimer" });
-    const gen = this.spawn(req.profile);
-    s.switching = { ...req, from, gen };
+    const gen = this.spawn(targetProfile, nextOverrides);
+    s.switching = { ...req, from, targetProfile, nextOverrides, gen };
   }
 
   private configChanged(id: string, newConfig: CoreConfig, changedProfiles: string[]) {
@@ -254,6 +322,16 @@ class Transition {
 
     s.config = structuredClone(newConfig);
 
+    // Drop overrides for settings that were removed from config.
+    if (newConfig.settingKeys) {
+      const allowedKeys = new Set(newConfig.settingKeys);
+      for (const key of Object.keys(s.overrides)) {
+        if (!allowedKeys.has(key)) delete s.overrides[key];
+      }
+    } else {
+      s.overrides = {};
+    }
+
     if (!(oldActive in newConfig.profiles)) {
       s.active = newConfig.defaultProfile;
       profileFallback = { from: oldActive, to: s.active };
@@ -265,13 +343,13 @@ class Transition {
     // Handle an in-progress switch if its target profile was removed or changed.
     if (s.switching) {
       const sw = s.switching;
-      if (!(sw.profile in newConfig.profiles)) {
+      if (!(sw.targetProfile in newConfig.profiles)) {
         this.markStale(sw.gen);
         s.switching = null;
-        this.reject(sw.id, `Profile "${sw.profile}" was removed in config reload`);
-      } else if (changed.has(sw.profile)) {
+        this.reject(sw.id, `Profile "${sw.targetProfile}" was removed in config reload`);
+      } else if (changed.has(sw.targetProfile)) {
         this.markStale(sw.gen);
-        const newGen = this.spawn(sw.profile);
+        const newGen = this.spawn(sw.targetProfile, sw.nextOverrides);
         s.switching = { ...sw, gen: newGen };
         restarted = true;
       }
@@ -381,13 +459,28 @@ class Transition {
       const sw = s.switching;
       s.switching = null;
       const previous = s.current;
-      s.active = sw.profile;
+      s.active = sw.targetProfile;
+      s.overrides = sw.nextOverrides;
       s.current = gen;
       up.status = "serving";
       this.clearFailure();
       if (previous !== null) this.retire(previous);
-      this.log(`switched ${this.config.serverName}: ${sw.from} -> ${sw.profile}`);
-      this.resolve(sw.id, { from: sw.from, to: sw.profile });
+      if (sw.targetProfile !== sw.from) {
+        this.log(`switched ${this.config.serverName}: ${sw.from} -> ${sw.targetProfile}`);
+      } else {
+        this.log(`reconfigured ${this.config.serverName} (${sw.targetProfile})`);
+      }
+      this.resolve(
+        sw.id,
+        sw.overridesPatch !== undefined
+          ? {
+              from: sw.from,
+              to: sw.targetProfile,
+              restarted: true,
+              overrides: { ...sw.nextOverrides },
+            }
+          : { from: sw.from, to: sw.targetProfile },
+      );
     } else {
       s.current = gen;
       up.status = "serving";
@@ -466,7 +559,13 @@ class Transition {
         delete up.spawnDeferred;
         if (this.s.closed)
           delete this.s.upstreams[g]; // never spawned, nothing to stop
-        else this.fx.push({ type: "spawn", gen: g, profile: up.profile });
+        else
+          this.fx.push({
+            type: "spawn",
+            gen: g,
+            profile: up.profile,
+            ...(up.overrides ? { overrides: up.overrides } : {}),
+          });
       }
     }
     this.maybeFinishClose();
@@ -486,16 +585,37 @@ class Transition {
     return null;
   }
 
-  private spawn(profile: string): number {
+  private spawn(profile: string, overrides?: Record<string, string>): number {
     const gen = this.s.nextGen++;
+    const effectiveOverrides = overrides ?? this.s.overrides;
+    const snapshot =
+      Object.keys(effectiveOverrides).length > 0 || Object.keys(this.s.overrides).length > 0
+        ? { ...effectiveOverrides }
+        : undefined;
     // Two copies of one profile may fight over a resource (a Chrome profile
     // directory, a port, a lock file), so wait for an older copy to exit.
     // Different profiles overlap freely; that's how a switch works.
     if (this.olderCopyOf(profile)) {
-      this.s.upstreams[gen] = { profile, status: "starting", inFlight: [], spawnDeferred: true };
+      this.s.upstreams[gen] = {
+        profile,
+        status: "starting",
+        inFlight: [],
+        spawnDeferred: true,
+        ...(snapshot !== undefined ? { overrides: snapshot } : {}),
+      };
     } else {
-      this.s.upstreams[gen] = { profile, status: "starting", inFlight: [] };
-      this.fx.push({ type: "spawn", gen, profile });
+      this.s.upstreams[gen] = {
+        profile,
+        status: "starting",
+        inFlight: [],
+        ...(snapshot !== undefined ? { overrides: snapshot } : {}),
+      };
+      this.fx.push({
+        type: "spawn",
+        gen,
+        profile,
+        ...(snapshot !== undefined ? { overrides: snapshot } : {}),
+      });
     }
     return gen;
   }

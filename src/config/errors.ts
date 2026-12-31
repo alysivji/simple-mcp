@@ -4,6 +4,8 @@ export type SetupErrorCode =
   | "toml_syntax"
   | "config_invalid"
   | "missing_env_var"
+  | "missing_setting"
+  | "invalid_setting"
   | "command_not_found"
   | "launch_exit"
   | "launch_timeout"
@@ -19,6 +21,8 @@ export type SetupError = {
   profile?: string;
   field?: string;
   fix: string;
+  /** True when the agent itself can resolve this via `configure(...)` at runtime. */
+  agentActionable?: boolean;
 };
 
 /** Single source of truth for formatting setup errors across gateway, check, and status. */
@@ -34,12 +38,15 @@ export function formatSetupError(err: SetupError): string {
     err.code === "config_missing" || err.code === "toml_syntax" || err.code === "config_invalid"
       ? " Edits to .simple-mcp/config.toml reload automatically on the next call (no restart needed)."
       : "";
+  const guidance = err.agentActionable
+    ? "You can set this at runtime using the configure tool if you know the value, or ask the user for it."
+    : "Retrying will not help. Tell the user what is wrong and how to fix it before changing anything; do not work around it by switching profile or using another tool.";
   return [
     `SIMPLE-MCP SETUP ERROR: ${err.subject} is not set up correctly.`,
     `Problem: ${err.problem}`,
     `Where:   ${where}`,
     `Fix:     ${err.fix}${reloadHint}`,
-    "Retrying will not help. Tell the user what is wrong and how to fix it before changing anything; do not work around it by switching profile or using another tool.",
+    guidance,
   ].join("\n");
 }
 
@@ -108,7 +115,73 @@ export function missingEnvVarError(opts: {
     server: opts.server,
     profile: opts.profile,
     field: opts.field,
-    fix: `set ${opts.variable} in your shell and restart the agent. In Codex, variables are stripped unless listed in env_vars — run "simple-mcp install codex" to add ${opts.variable} to env_vars and restart Codex (or write a default/value in the file).`,
+    fix: `run "simple-mcp env set ${opts.variable}=<value>" (or add --global for ~/.simple-mcp/.env; reloads automatically without restarting), or set ${opts.variable} in your shell and restart the agent. In Codex, shell variables also need env_vars — run "simple-mcp install codex".`,
+  };
+}
+
+export function missingSettingError(opts: {
+  configPath: string;
+  server: string;
+  profile: string;
+  field: string;
+  setting: string;
+  description?: string;
+  envVar?: string;
+  secret: boolean;
+  agentSettable: boolean;
+  line?: number;
+}): SetupError {
+  const desc = opts.description ? ` (${opts.description})` : "";
+  const envHint = opts.envVar
+    ? `run "simple-mcp env set ${opts.envVar}=<value>" (or --global for ~/.simple-mcp/.env) or set ${opts.envVar} in your shell`
+    : `set "${opts.setting}" in ${opts.configPath}`;
+  const fix = opts.agentSettable
+    ? `call configure(server="${opts.server}", settings={ "${opts.setting}": "<value>" })${opts.envVar ? `, or ${envHint}` : ""}.`
+    : opts.secret
+      ? `${envHint} (secret setting; never pass secrets to the agent).`
+      : `run "simple-mcp set ${opts.server} ${opts.setting}=<value>"${opts.envVar ? `, or ${envHint}` : ""}.`;
+  return {
+    code: "missing_setting",
+    subject: `"${opts.server}"`,
+    problem: `profile "${opts.profile}" needs setting "${opts.setting}"${desc}, which is not set.`,
+    configPath: opts.configPath,
+    ...(opts.line !== undefined ? { line: opts.line } : {}),
+    server: opts.server,
+    profile: opts.profile,
+    field: opts.field,
+    fix,
+    agentActionable: opts.agentSettable,
+  };
+}
+
+export function invalidSettingError(opts: {
+  configPath: string;
+  server: string;
+  profile?: string;
+  setting: string;
+  reason: string;
+  envVar?: string;
+  secret: boolean;
+  agentSettable: boolean;
+  line?: number;
+}): SetupError {
+  const envHint = opts.envVar
+    ? `update ${opts.envVar} in .simple-mcp/.env, ~/.simple-mcp/.env, or your shell`
+    : `fix setting "${opts.setting}" in ${opts.configPath}`;
+  const fix = opts.agentSettable
+    ? `call configure(server="${opts.server}", settings={ "${opts.setting}": "<valid-value>" })${opts.envVar ? `, or ${envHint}` : ""}.`
+    : `${envHint}.`;
+  return {
+    code: "invalid_setting",
+    subject: `"${opts.server}"`,
+    problem: `setting "${opts.setting}" is invalid: ${opts.reason}.`,
+    configPath: opts.configPath,
+    ...(opts.line !== undefined ? { line: opts.line } : {}),
+    server: opts.server,
+    ...(opts.profile ? { profile: opts.profile } : {}),
+    field: `settings.${opts.setting}`,
+    fix,
+    agentActionable: opts.agentSettable,
   };
 }
 
