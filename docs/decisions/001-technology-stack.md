@@ -47,7 +47,7 @@ Native compilation would help install and startup footprint, especially inside m
 
 ### Naming
 
-Repository and CLI working name: `simple-mcp`. An existing package uses this name on PyPI. Prefer investigating a scoped npm package (e.g. `@alysivji/simple-mcp`); this is a proposal, not a verified available package or committed publishing namespace. Confirm availability and ownership before release. Keep package/import naming separate from the gateway's logical server identifiers.
+Repository and CLI working name: `simple-mcp`. An existing package uses this name on PyPI. The unscoped npm name `simple-mcp` is taken by an unrelated package. Decision (2026-12-31): publish as `@simple-mcp/simple-mcp` under the `simple-mcp` npm org, which is owned by the project, so the package is not tied to one maintainer. The CLI binary stays `simple-mcp`. Keep package/import naming separate from the gateway's logical server identifiers.
 
 ## Consequences
 
