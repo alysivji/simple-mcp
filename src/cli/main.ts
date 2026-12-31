@@ -185,13 +185,21 @@ export const main = defineCommand({
     add: defineCommand({
       meta: {
         description:
-          "Add an MCP server to the closest repo config or global config (`simple-mcp add <name> -- <command...>`)",
+          "Add an MCP server to the closest repo config or global config (`simple-mcp add <name> --url <url> [--header \"Name: value\"]` or `simple-mcp add <name> -- <command...>`)",
       },
       args: {
         name: {
           type: "positional",
           required: true,
           description: "Logical server name",
+        },
+        url: {
+          type: "string",
+          description: "Remote Streamable HTTP endpoint URL",
+        },
+        header: {
+          type: "string",
+          description: 'HTTP header for a remote server ("Name: value", repeatable)',
         },
         ...configArg,
         global: {
@@ -215,26 +223,64 @@ export const main = defineCommand({
         },
       },
       async run({ args, rawArgs }) {
-        const { planAddServer } = await import("../config/add.js");
+        const { parseHeaderArg, planAddServer } = await import("../config/add.js");
         const { applyPlannedChange, formatChangePreview } = await import("../config/safe-write.js");
         const { confirmAction } = await import("./confirm.js");
 
         const sepIdx = rawArgs.indexOf("--");
+        const flagArgs = sepIdx >= 0 ? rawArgs.slice(0, sepIdx) : rawArgs;
         const cmdParts = sepIdx >= 0 ? rawArgs.slice(sepIdx + 1) : [];
-        if (cmdParts.length === 0) {
+        const url = args.url?.trim() ?? "";
+
+        if (url && cmdParts.length > 0) {
           console.error(
-            "Missing command. Usage: simple-mcp add <name> [--global] [--yes] -- <command...>",
+            'Specify either --url or -- <command...>, not both. Usage: simple-mcp add <name> --url <url> [--header "Name: value"] | simple-mcp add <name> -- <command...>',
+          );
+          process.exitCode = 1;
+          return;
+        }
+        if (!url && cmdParts.length === 0) {
+          console.error(
+            'Missing --url or command. Usage: simple-mcp add <name> --url <url> [--header "Name: value"] | simple-mcp add <name> -- <command...>',
           );
           process.exitCode = 1;
           return;
         }
 
-        const [command, ...cmdArgs] = cmdParts;
+        const rawHeaders: string[] = [];
+        for (let i = 0; i < flagArgs.length; i++) {
+          const tok = flagArgs[i] ?? "";
+          if (tok === "--header") {
+            const next = flagArgs[i + 1];
+            if (next === undefined) {
+              console.error('Missing value for --header. Expected "Name: value".');
+              process.exitCode = 1;
+              return;
+            }
+            rawHeaders.push(next);
+            i++;
+          } else if (tok.startsWith("--header=")) {
+            rawHeaders.push(tok.slice("--header=".length));
+          }
+        }
+
         try {
+          const headers: Record<string, string> = {};
+          for (const rawHeader of rawHeaders) {
+            const parsed = parseHeaderArg(rawHeader);
+            headers[parsed.name] = parsed.value;
+          }
+
+          const [command, ...cmdArgs] = cmdParts;
           const plan = await planAddServer({
             name: args.name,
-            command: command ?? "",
-            args: cmdArgs,
+            ...(url
+              ? { url, ...(Object.keys(headers).length > 0 ? { headers } : {}) }
+              : {
+                  command: command ?? "",
+                  args: cmdArgs,
+                  ...(Object.keys(headers).length > 0 ? { headers } : {}),
+                }),
             global: args.global,
             ...(args.config ? { config: args.config } : {}),
             ...(args.profile ? { profile: args.profile } : {}),
