@@ -278,6 +278,146 @@ args = ["-y", "chrome-devtools-mcp"]
     expect(globalContent).toContain("[servers.tilt]");
   });
 
+  it("add --url adds remote servers with repeatable --header and refuses literal secrets", async () => {
+    const home = join(dir, "home");
+    const repo = join(dir, "repo");
+    await mkdir(join(repo, ".git"), { recursive: true });
+    await mkdir(join(repo, ".simple-mcp"), { recursive: true });
+    const repoCfg = join(repo, ".simple-mcp", "config.toml");
+    await writeFile(repoCfg, "version = 1\n");
+    const env = { ...process.env, SIMPLE_MCP_HOME: home };
+
+    // URL only
+    await run(
+      process.execPath,
+      [bin, "add", "deepwiki", "--url", "https://mcp.deepwiki.com/mcp", "--yes"],
+      { cwd: repo, env },
+    );
+    let content = await readFile(repoCfg, "utf8");
+    expect(content).toContain("[servers.deepwiki.profiles.default]");
+    expect(content).toContain('url = "https://mcp.deepwiki.com/mcp"');
+
+    // Repeatable --header flags including ${VAR} template
+    await run(
+      process.execPath,
+      [
+        bin,
+        "add",
+        "sentry",
+        "--url",
+        "https://mcp.sentry.dev/mcp",
+        "--header",
+        "Authorization: Sentry-Bearer ${SENTRY_TOKEN}",
+        "--header",
+        "X-Client: simple-mcp",
+        "--yes",
+      ],
+      { cwd: repo, env },
+    );
+    content = await readFile(repoCfg, "utf8");
+    expect(content).toContain('url = "https://mcp.sentry.dev/mcp"');
+    expect(content).toContain(
+      'headers = { Authorization = "Sentry-Bearer ${SENTRY_TOKEN}", X-Client = "simple-mcp" }',
+    );
+
+    // Malformed header
+    await expect(
+      run(
+        process.execPath,
+        [bin, "add", "badhdr", "--url", "https://example.com/mcp", "--header", "NoColon", "--yes"],
+        { cwd: repo, env },
+      ),
+    ).rejects.toThrow(/Expected "Name: value"/);
+
+    // Both --url and -- <command...>
+    await expect(
+      run(
+        process.execPath,
+        [bin, "add", "both", "--url", "https://example.com/mcp", "--yes", "--", "npx", "foo"],
+        { cwd: repo, env },
+      ),
+    ).rejects.toThrow(/not both/i);
+
+    // Neither --url nor -- <command...>
+    await expect(
+      run(process.execPath, [bin, "add", "neither", "--yes"], { cwd: repo, env }),
+    ).rejects.toThrow(/Missing --url or command/i);
+
+    // Literal Authorization value: refused, secret in neither output nor TOML
+    const literalSecret = "sntryu_very_secret_cli_token_42";
+    let caughtErr: { stdout?: string; stderr?: string; message?: string } | undefined;
+    try {
+      await run(
+        process.execPath,
+        [
+          bin,
+          "add",
+          "leaked",
+          "--url",
+          "https://mcp.sentry.dev/mcp",
+          "--header",
+          `Authorization: Sentry-Bearer ${literalSecret}`,
+          "--yes",
+        ],
+        { cwd: repo, env },
+      );
+    } catch (err) {
+      caughtErr = err as { stdout?: string; stderr?: string; message?: string };
+    }
+    expect(caughtErr).toBeDefined();
+    const combinedOut = `${caughtErr?.stdout ?? ""}\n${caughtErr?.stderr ?? ""}`;
+    expect(combinedOut).toContain("simple-mcp env set LEAKED_TOKEN=<value>");
+    expect(combinedOut).toContain("--header 'Authorization: Sentry-Bearer ${LEAKED_TOKEN}'");
+    expect(combinedOut).toMatch(/single quotes/i);
+    expect(combinedOut).not.toContain(literalSecret);
+    const afterRefusal = await readFile(repoCfg, "utf8");
+    expect(afterRefusal).not.toContain(literalSecret);
+    expect(afterRefusal).not.toContain("[servers.leaked]");
+
+    // Running the suggested --header flag through `sh -c` with LEAKED_TOKEN unset writes ${LEAKED_TOKEN}
+    const suggestedMatch = /(`--header '[^']+'`)/.exec(combinedOut);
+    expect(suggestedMatch).not.toBeNull();
+    const suggestedFlag = (suggestedMatch?.[1] ?? "").slice(1, -1);
+    const cleanEnv: NodeJS.ProcessEnv = { ...env };
+    delete cleanEnv.LEAKED_TOKEN;
+    await run(
+      "sh",
+      [
+        "-c",
+        `"${process.execPath}" "${bin}" add leaked --url https://mcp.sentry.dev/mcp ${suggestedFlag} --yes`,
+      ],
+      { cwd: repo, env: cleanEnv },
+    );
+    const afterSuggested = await readFile(repoCfg, "utf8");
+    expect(afterSuggested).toContain(
+      'headers = { Authorization = "Sentry-Bearer ${LEAKED_TOKEN}" }',
+    );
+
+    // Scheme-only credential header (e.g. shell expanded an unset variable) preserves the scheme
+    let schemeOnlyErr: { stdout?: string; stderr?: string } | undefined;
+    try {
+      await run(
+        process.execPath,
+        [
+          bin,
+          "add",
+          "schemeonly",
+          "--url",
+          "https://mcp.sentry.dev/mcp",
+          "--header",
+          "Authorization: Sentry-Bearer",
+          "--yes",
+        ],
+        { cwd: repo, env },
+      );
+    } catch (err) {
+      schemeOnlyErr = err as { stdout?: string; stderr?: string };
+    }
+    const schemeOnlyOut = `${schemeOnlyErr?.stdout ?? ""}\n${schemeOnlyErr?.stderr ?? ""}`;
+    expect(schemeOnlyOut).toMatch(/shell probably expanded an unset variable/i);
+    expect(schemeOnlyOut).toContain("--header 'Authorization: Sentry-Bearer ${SCHEMEONLY_TOKEN}'");
+  });
+
   it("list and check show when global servers are turned off by useGlobal = false", async () => {
     const home = join(dir, "home");
     const repo = join(dir, "repo");

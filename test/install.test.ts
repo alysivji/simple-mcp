@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { parseHeaderArg, planAddServer } from "../src/config/add.js";
 import { buildServeEntry, releaseTarballUrl } from "../src/config/install.js";
 import { version } from "../src/version.js";
 
@@ -387,5 +388,211 @@ env_vars = [
     expect(stdout).toContain("local: /tmp/my repo with spaces");
     expect(stdout).toContain("cd '/tmp/my repo with spaces' && claude mcp remove tilt -s local");
     expect(stdout).not.toContain("-s project");
+  });
+});
+
+describe("planAddServer (remote servers)", () => {
+  let dir: string;
+  let home: string;
+  let repo: string;
+
+  beforeEach(async () => {
+    dir = await realpath(await mkdtemp(join(tmpdir(), "smcp-add-remote-")));
+    home = join(dir, "home");
+    repo = join(dir, "repo");
+    await mkdir(home, { recursive: true });
+    await mkdir(join(repo, ".git"), { recursive: true });
+  });
+
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it("plans a URL-only remote server profile", async () => {
+    const plan = await planAddServer({
+      name: "deepwiki",
+      url: "https://mcp.deepwiki.com/mcp",
+      cwd: repo,
+      env: { HOME: home },
+    });
+    expect(plan.change.after).toContain("[servers.deepwiki]");
+    expect(plan.change.after).toContain("[servers.deepwiki.profiles.default]");
+    expect(plan.change.after).toContain('url = "https://mcp.deepwiki.com/mcp"');
+    expect(plan.change.after).not.toContain("\nheaders =");
+    expect(plan.change.after).not.toContain("\ncommand =");
+  });
+
+  it("plans a remote server with multiple headers including ${VAR} templates", async () => {
+    const plan = await planAddServer({
+      name: "sentry",
+      url: "https://mcp.sentry.dev/mcp",
+      headers: {
+        Authorization: "Sentry-Bearer ${SENTRY_TOKEN}",
+        "X-Client": "simple-mcp",
+      },
+      cwd: repo,
+      env: { HOME: home },
+    });
+    expect(plan.change.after).toContain('url = "https://mcp.sentry.dev/mcp"');
+    expect(plan.change.after).toContain(
+      'headers = { Authorization = "Sentry-Bearer ${SENTRY_TOKEN}", X-Client = "simple-mcp" }',
+    );
+  });
+
+  it("rejects specifying both url and command, or neither, or headers without url", async () => {
+    await expect(
+      planAddServer({
+        name: "bad",
+        url: "https://mcp.sentry.dev/mcp",
+        command: "npx",
+        args: ["foo"],
+        cwd: repo,
+        env: { HOME: home },
+      }),
+    ).rejects.toThrow(/either --url or -- <command\.\.\.>, not both/i);
+
+    await expect(
+      planAddServer({
+        name: "bad",
+        cwd: repo,
+        env: { HOME: home },
+      }),
+    ).rejects.toThrow(/either --url <url> or -- <command\.\.\.>/i);
+
+    await expect(
+      planAddServer({
+        name: "bad",
+        command: "npx",
+        headers: { "X-Client": "simple-mcp" },
+        cwd: repo,
+        env: { HOME: home },
+      }),
+    ).rejects.toThrow(/--header can only be used with --url/i);
+  });
+
+  it("refuses literal secrets in Authorization header without repeating the secret", async () => {
+    const secret = "sntryu_super_secret_token_987654";
+    let errMsg = "";
+    try {
+      await planAddServer({
+        name: "sentry",
+        url: "https://mcp.sentry.dev/mcp",
+        headers: { Authorization: `Sentry-Bearer ${secret}` },
+        cwd: repo,
+        env: { HOME: home },
+      });
+    } catch (err) {
+      errMsg = err instanceof Error ? err.message : String(err);
+    }
+    expect(errMsg).toContain("simple-mcp env set SENTRY_TOKEN=<value>");
+    expect(errMsg).toContain("${SENTRY_TOKEN}");
+    expect(errMsg).not.toContain(secret);
+  });
+
+  it("refuses literal secrets in URL query parameters without repeating the secret", async () => {
+    const secret = "api_secret_value_12345";
+    let errMsg = "";
+    try {
+      await planAddServer({
+        name: "myapi",
+        url: `https://example.com/mcp?api_key=${secret}`,
+        cwd: repo,
+        env: { HOME: home },
+      });
+    } catch (err) {
+      errMsg = err instanceof Error ? err.message : String(err);
+    }
+    expect(errMsg).toContain("simple-mcp env set MYAPI_API_KEY=<value>");
+    expect(errMsg).toContain("${MYAPI_API_KEY}");
+    expect(errMsg).not.toContain(secret);
+  });
+
+  it("parses valid headers and rejects malformed headers", () => {
+    expect(parseHeaderArg("Authorization: Bearer ${MY_TOKEN}")).toEqual({
+      name: "Authorization",
+      value: "Bearer ${MY_TOKEN}",
+    });
+    expect(() => parseHeaderArg("MissingColon")).toThrow(/Expected "Name: value"/);
+    expect(() => parseHeaderArg(": value")).toThrow(/cannot be empty/);
+  });
+
+  it("refuses template defaults, literals next to templates, and URL credentials with templates", async () => {
+    const cases = [
+      {
+        secret: "LITSECRET2",
+        opts: {
+          name: "s1",
+          url: "https://example.com/mcp",
+          headers: { Authorization: "Bearer ${T:-LITSECRET2}" },
+        },
+      },
+      {
+        secret: "LITSECRET3",
+        opts: {
+          name: "s2",
+          url: "https://example.com/mcp",
+          headers: { Authorization: "Bearer LITSECRET3${T}" },
+        },
+      },
+      {
+        secret: "LITSECRET5",
+        opts: {
+          name: "s3",
+          url: "https://u:LITSECRET5@a.com/${P}",
+        },
+      },
+    ];
+
+    for (const { secret, opts } of cases) {
+      let errMsg = "";
+      try {
+        await planAddServer({ ...opts, cwd: repo, env: { HOME: home } });
+      } catch (err) {
+        errMsg = err instanceof Error ? err.message : String(err);
+      }
+      expect(errMsg).not.toBe("");
+      expect(errMsg).not.toContain(secret);
+    }
+  });
+
+  it("accepts Bearer ${T}, Sentry-Bearer ${T}, ${T}, Cookie templates, and harmless literals", async () => {
+    const plan = await planAddServer({
+      name: "good",
+      url: "https://example.com/mcp?v=1",
+      headers: {
+        Authorization: "Bearer ${T}",
+        "X-Alt-Auth": "Sentry-Bearer ${T}",
+        "X-Api-Key": "${T}",
+        Cookie: "sid=${SID}; theme=${THEME}",
+        "X-Version": "1",
+      },
+      cwd: repo,
+      env: { HOME: home },
+    });
+    expect(plan.change.after).toContain('url = "https://example.com/mcp?v=1"');
+    expect(plan.change.after).toContain('Authorization = "Bearer ${T}"');
+    expect(plan.change.after).toContain('X-Alt-Auth = "Sentry-Bearer ${T}"');
+    expect(plan.change.after).toContain('X-Api-Key = "${T}"');
+    expect(plan.change.after).toContain('Cookie = "sid=${SID}; theme=${THEME}"');
+    expect(plan.change.after).toContain('X-Version = "1"');
+  });
+
+  it("suggests --global in env set when adding globally", async () => {
+    let errMsg = "";
+    try {
+      await planAddServer({
+        name: "sentry",
+        url: "https://mcp.sentry.dev/mcp",
+        headers: { Authorization: "Sentry-Bearer literal-secret-999" },
+        global: true,
+        cwd: repo,
+        env: { HOME: home },
+      });
+    } catch (err) {
+      errMsg = err instanceof Error ? err.message : String(err);
+    }
+    expect(errMsg).toContain("simple-mcp env set --global SENTRY_TOKEN=<value>");
+    expect(errMsg).toContain("--header 'Authorization: Sentry-Bearer ${SENTRY_TOKEN}'");
+    expect(errMsg).not.toContain("literal-secret-999");
   });
 });

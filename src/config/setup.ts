@@ -164,7 +164,8 @@ function parseServerEntry(
     return {
       ...base,
       transport: "remote",
-      unsupportedReason: "remote/HTTP servers are not supported",
+      unsupportedReason:
+        "importing remote/HTTP servers is not supported yet (add manually with `simple-mcp add <name> --url <url>`)",
     };
   }
 
