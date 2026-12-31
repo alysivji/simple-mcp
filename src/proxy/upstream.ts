@@ -5,13 +5,15 @@ import {
   getDefaultEnvironment,
   StdioClientTransport,
 } from "@modelcontextprotocol/sdk/client/stdio.js";
-import type { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { isSettingAgentSettable, type Profile, type SettingDefinition } from "../config/config.js";
 import {
   commandNotFoundError,
   findTomlLine,
   formatSetupError,
+  invalidHeaderError,
   invalidSettingError,
+  invalidUrlError,
   launchExitError,
   launchTimeoutError,
   missingEnvVarError,
@@ -347,7 +349,11 @@ export async function terminateUpstream(upstream: Upstream, graceMs?: number): P
     const deadline = Date.now() + effectiveGraceMs;
     await runWithTimeout(() => upstream.transport.terminateSession(), effectiveGraceMs);
     const remaining = Math.max(0, deadline - Date.now());
-    await runWithTimeout(() => upstream.client.close(), remaining);
+    if (remaining > 0) {
+      await runWithTimeout(() => upstream.client.close(), remaining);
+    } else {
+      void upstream.client.close().catch(() => {});
+    }
     return;
   }
   const pid = upstream.pid ?? upstream.transport.pid;
@@ -364,12 +370,6 @@ export async function connectUpstream(
   profile: Profile,
   opts?: ConnectOptions,
 ): Promise<Upstream> {
-  if (profile.url !== undefined || profile.command === undefined) {
-    throw new Error(
-      `Profile "${name}" uses a remote URL, and remote servers cannot be connected yet.`,
-    );
-  }
-  const command = profile.command;
   const expanded = expandProfileTemplates(profile, {
     env: opts?.env ?? process.env,
     ...(opts?.repoEnv ? { repoEnv: opts.repoEnv } : {}),
@@ -442,12 +442,112 @@ export async function connectUpstream(
           ),
         );
       }
+      if (expanded.invalidUrl) {
+        const line = findTomlLine(opts.rawText, {
+          server: opts.serverName,
+          profile: name,
+          field: "url",
+        });
+        throw new Error(
+          formatSetupError(
+            invalidUrlError({
+              configPath: opts.configPath,
+              server: opts.serverName,
+              profile: name,
+              reason: expanded.invalidUrl,
+              ...(line !== undefined ? { line } : {}),
+            }),
+          ),
+        );
+      }
+      const firstInvalidHeader = expanded.invalidHeaders?.[0];
+      if (firstInvalidHeader) {
+        const line = findTomlLine(opts.rawText, {
+          server: opts.serverName,
+          profile: name,
+          field: "headers",
+        });
+        throw new Error(
+          formatSetupError(
+            invalidHeaderError({
+              configPath: opts.configPath,
+              server: opts.serverName,
+              profile: name,
+              headerName: firstInvalidHeader.headerName,
+              reason: firstInvalidHeader.reason,
+              ...(line !== undefined ? { line } : {}),
+            }),
+          ),
+        );
+      }
     }
     throw new MissingTemplateVariablesError(expanded.missing, undefined, {
       missingSettings: expanded.missingSettings,
       invalidSettings: expanded.invalidSettings,
+      ...(expanded.invalidUrl !== undefined ? { invalidUrl: expanded.invalidUrl } : {}),
+      ...(expanded.invalidHeaders ? { invalidHeaders: expanded.invalidHeaders } : {}),
     });
   }
+
+  const graceMs = profile.shutdownGraceMs ?? opts?.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
+
+  if (profile.url !== undefined && expanded.url !== undefined) {
+    const headers = expanded.headers;
+    const transport = new StreamableHTTPClientTransport(
+      new URL(expanded.url),
+      headers && Object.keys(headers).length > 0 ? { requestInit: { headers } } : undefined,
+    );
+    const client = new Client({ name: "simple-mcp", version });
+
+    const connectRemote = async () => {
+      if (opts?.startTimeoutMs !== undefined && opts.startTimeoutMs > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            client.connect(transport),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => {
+                reject(new Error(`Connection timed out after ${opts.startTimeoutMs}ms`));
+              }, opts.startTimeoutMs);
+              timer.unref();
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      } else {
+        await client.connect(transport);
+      }
+    };
+
+    try {
+      await connectRemote();
+    } catch (err) {
+      await runWithTimeout(() => client.close(), graceMs);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      throw new Error(redactEnvValues(rawMsg, expanded.envValues));
+    }
+
+    const upstream: RemoteUpstream = {
+      kind: "remote",
+      profile: name,
+      client,
+      transport,
+      url: expanded.url,
+      shutdownGraceMs: graceMs,
+      defaultedVars: expanded.defaulted,
+      envValues: expanded.envValues,
+      inFlight: 0,
+      retired: false,
+      closed: false,
+    };
+    return upstream;
+  }
+
+  if (profile.command === undefined) {
+    throw new Error(`Profile "${name}" must specify either "command" or "url".`);
+  }
+  const command = profile.command;
   const transport = new StdioClientTransport({
     command,
     args: expanded.args,
@@ -468,7 +568,6 @@ export async function connectUpstream(
   }
 
   const client = new Client({ name: "simple-mcp", version });
-  const graceMs = profile.shutdownGraceMs ?? opts?.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
 
   const formatLaunchFailure = async (err: unknown, timedOut: boolean): Promise<Error> => {
     // Allow any final stderr chunk from a dying child to flush.
