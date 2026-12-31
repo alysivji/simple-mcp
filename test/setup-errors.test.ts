@@ -9,7 +9,9 @@ import {
   getDefaultEnvironment,
   StdioClientTransport,
 } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { checkConfig } from "../src/config/check.js";
+import { connectUpstream } from "../src/proxy/upstream.js";
 
 const run = promisify(execFile);
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -413,5 +415,93 @@ args = ${JSON.stringify(fixtureArgs(profileFixture, "${CHROME_BROWSER_URL}"))}
     };
     expect(st.servers.chrome.active).toBe("headless");
     expect(st.servers.chrome.state).toBe("ready");
+  });
+
+  it("check validates remote profiles offline without PATH lookup or network requests, and reports bad URLs/headers with file and line", async () => {
+    const validCfg = join(dir, "remote-ok.toml");
+    await writeFile(
+      validCfg,
+      `version = 1
+[servers.sentry]
+default = "remote"
+[servers.sentry.profiles.remote]
+url = "https://nonexistent.invalid/mcp"
+headers = { Authorization = "Bearer \${SENTRY_TOKEN}" }
+`,
+    );
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => {
+      throw new Error("check must not make network requests");
+    });
+    try {
+      const okRes = await checkConfig(validCfg, { SENTRY_TOKEN: "tok-123" });
+      expect(okRes.ok).toBe(true);
+      expect(okRes.errors).toEqual([]);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      const badCfg = join(dir, "remote-bad.toml");
+      await writeFile(
+        badCfg,
+        `version = 1
+
+[servers.bad_url]
+default = "p"
+[servers.bad_url.profiles.p]
+url = "http://mcp.example.com/mcp"
+
+[servers.missing_tok]
+default = "p"
+[servers.missing_tok.profiles.p]
+url = "https://mcp.example.com/mcp"
+headers = { Authorization = "Bearer \${MISSING_REMOTE_TOK}" }
+
+[servers.bad_header]
+default = "p"
+[servers.bad_header.profiles.p]
+url = "https://mcp.example.com/mcp"
+headers = { Authorization = "Bearer \${BAD_HEADER_TOK}" }
+`,
+      );
+
+      const secret = "super-secret-header-value-999";
+      const badRes = await checkConfig(badCfg, {
+        BAD_HEADER_TOK: `${secret}\r\nX-Injected: yes`,
+      });
+      expect(badRes.ok).toBe(false);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      const urlErr = badRes.errors.find((e) => e.server === "bad_url");
+      expect(urlErr?.code).toBe("config_invalid");
+      expect(urlErr?.field).toBe("url");
+      expect(urlErr?.line).toBe(6);
+
+      const missingErr = badRes.errors.find((e) => e.server === "missing_tok");
+      expect(missingErr?.code).toBe("missing_env_var");
+      expect(missingErr?.field).toBe("headers");
+      expect(missingErr?.line).toBe(12);
+
+      const headerErr = badRes.errors.find((e) => e.server === "bad_header");
+      expect(headerErr?.code).toBe("config_invalid");
+      expect(headerErr?.field).toBe("headers");
+      expect(headerErr?.line).toBe(18);
+
+      // Error messages must never contain the expanded value of a header.
+      for (const msg of badRes.formatted) {
+        expect(msg).not.toContain(secret);
+      }
+      expect(JSON.stringify(badRes.errors)).not.toContain(secret);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("connectUpstream returns a clear error for remote url profiles", async () => {
+    await expect(
+      connectUpstream("remote", {
+        url: "https://mcp.sentry.dev/mcp",
+        headers: { Authorization: "Bearer secret-tok" },
+        agentSelectable: true,
+      }),
+    ).rejects.toThrow(/remote servers cannot be connected yet/);
   });
 });

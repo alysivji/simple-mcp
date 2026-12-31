@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { profileCacheKey } from "../src/catalog/catalog.js";
 import {
   discoverConfigPath,
   globalConfigPath,
@@ -685,5 +686,235 @@ useGlobal = "no"
     expect(loaded.fileErrors[0]?.configPath).toBe(rPath);
     expect(loaded.useGlobal).toBe(true);
     expect(Object.keys(loaded.config.servers)).toEqual(["chrome"]);
+  });
+});
+
+describe("remote profiles (url + headers)", () => {
+  it("accepts a remote profile with url and optional headers, and a server mixing local and remote profiles", async () => {
+    const file = join(dir, "config.toml");
+    await writeFile(
+      file,
+      `version = 1
+
+[servers.sentry]
+default = "remote"
+
+[servers.sentry.settings.token]
+env = "SENTRY_TOKEN"
+secret = true
+
+[servers.sentry.settings.org]
+default = "acme"
+
+[servers.sentry.profiles.local]
+command = "npx"
+args = ["-y", "@sentry/mcp-server"]
+
+[servers.sentry.profiles.remote]
+url = "https://mcp.sentry.dev/mcp/\${settings.org}"
+headers = { Authorization = "Sentry-Bearer \${settings.token}" }
+
+[servers.sentry.profiles.noheaders]
+url = "https://mcp.sentry.dev/mcp"
+`,
+    );
+
+    const loaded = await loadConfigLenient(file);
+    expect(loaded.fileErrors).toEqual([]);
+    expect(loaded.serverErrors).toEqual({});
+    const sentry = loaded.config.servers.sentry;
+    expect(sentry?.profiles.local?.command).toBe("npx");
+    expect(sentry?.profiles.remote?.url).toBe("https://mcp.sentry.dev/mcp/${settings.org}");
+    expect(sentry?.profiles.remote?.headers).toEqual({
+      Authorization: "Sentry-Bearer ${settings.token}",
+    });
+    expect(sentry?.profiles.noheaders?.url).toBe("https://mcp.sentry.dev/mcp");
+  });
+
+  it("rejects a profile with both command and url", async () => {
+    const file = join(dir, "config.toml");
+    await writeFile(
+      file,
+      `version = 1
+[servers.s]
+default = "p"
+[servers.s.profiles.p]
+command = "node"
+url = "https://mcp.example.com/mcp"
+`,
+    );
+    const loaded = await loadConfigLenient(file);
+    expect(loaded.serverErrors.s?.some((e) => e.problem.includes('both "command" and "url"'))).toBe(
+      true,
+    );
+  });
+
+  it("rejects a profile with neither command nor url", async () => {
+    const file = join(dir, "config.toml");
+    await writeFile(
+      file,
+      `version = 1
+[servers.s]
+default = "p"
+[servers.s.profiles.p]
+description = "empty"
+`,
+    );
+    const loaded = await loadConfigLenient(file);
+    expect(
+      loaded.serverErrors.s?.some((e) => e.problem.includes('either "command" or "url"')),
+    ).toBe(true);
+  });
+
+  it("rejects local-only fields (args, env, shutdownGraceMs) on a remote profile and headers on a local profile", async () => {
+    const file = join(dir, "config.toml");
+    await writeFile(
+      file,
+      `version = 1
+[servers.remoteBad]
+default = "p"
+[servers.remoteBad.profiles.p]
+url = "https://mcp.example.com/mcp"
+args = ["--foo"]
+env = { A = "1" }
+shutdownGraceMs = 1000
+
+[servers.localBad]
+default = "p"
+[servers.localBad.profiles.p]
+command = "node"
+headers = { Authorization = "Bearer x" }
+`,
+    );
+    const loaded = await loadConfigLenient(file);
+    const remoteFields = loaded.serverErrors.remoteBad?.map((e) => e.field) ?? [];
+    expect(remoteFields).toContain("args");
+    expect(remoteFields).toContain("env");
+    expect(remoteFields).toContain("shutdownGraceMs");
+
+    const localFields = loaded.serverErrors.localBad?.map((e) => e.field) ?? [];
+    expect(localFields).toContain("headers");
+  });
+
+  it("rejects undeclared settings referenced in url or headers", async () => {
+    const file = join(dir, "config.toml");
+    await writeFile(
+      file,
+      `version = 1
+[servers.s]
+default = "p"
+[servers.s.profiles.p]
+url = "https://mcp.example.com/\${settings.missing_org}"
+headers = { Authorization = "Bearer \${settings.missing_tok}" }
+`,
+    );
+    const loaded = await loadConfigLenient(file);
+    const problems = loaded.serverErrors.s?.map((e) => e.problem) ?? [];
+    expect(problems.some((p) => p.includes("missing_org"))).toBe(true);
+    expect(problems.some((p) => p.includes("missing_tok"))).toBe(true);
+  });
+
+  it("enforces the agent-settable host rule: rejects host/port, accepts path/query", async () => {
+    const file = join(dir, "config.toml");
+    await writeFile(
+      file,
+      `version = 1
+
+[servers.badHost]
+default = "p"
+[servers.badHost.settings.host]
+default = "example.com"
+[servers.badHost.profiles.p]
+url = "https://\${settings.host}/mcp"
+
+[servers.badPort]
+default = "p"
+[servers.badPort.settings.port]
+type = "integer"
+default = "8080"
+[servers.badPort.profiles.p]
+url = "https://example.com:\${settings.port}/mcp"
+
+[servers.badAfterEnvHost]
+default = "p"
+[servers.badAfterEnvHost.settings.org]
+default = "acme"
+[servers.badAfterEnvHost.profiles.p]
+url = "https://\${HOST}/\${settings.org}"
+
+[servers.goodPathAndQuery]
+default = "p"
+[servers.goodPathAndQuery.settings.org]
+default = "acme"
+[servers.goodPathAndQuery.settings.mode]
+default = "fast"
+[servers.goodPathAndQuery.profiles.p]
+url = "https://mcp.example.com/v1/\${settings.org}?mode=\${settings.mode}"
+
+[servers.goodNonAgentSettableHost]
+default = "p"
+[servers.goodNonAgentSettableHost.settings.host]
+agentSettable = false
+default = "mcp.example.com"
+[servers.goodNonAgentSettableHost.profiles.p]
+url = "https://\${settings.host}/mcp"
+`,
+    );
+
+    const loaded = await loadConfigLenient(file);
+    expect(loaded.serverErrors.badHost?.some((e) => e.problem.includes("scheme://host/"))).toBe(
+      true,
+    );
+    expect(loaded.serverErrors.badPort?.some((e) => e.problem.includes("scheme://host/"))).toBe(
+      true,
+    );
+    expect(
+      loaded.serverErrors.badAfterEnvHost?.some((e) => e.problem.includes("scheme://host/")),
+    ).toBe(true);
+    expect(loaded.serverErrors.goodPathAndQuery).toBeUndefined();
+    expect(loaded.serverErrors.goodNonAgentSettableHost).toBeUndefined();
+  });
+
+  it("hashes unexpanded url and headers in profileCacheKey without changing stdio keys", () => {
+    // Pinned stdio keys (must not change from pre-remote-profile hashing).
+    expect(
+      profileCacheKey({
+        command: "npx",
+        args: ["-y", "chrome-devtools-mcp"],
+        env: { FOO: "bar" },
+        agentSelectable: true,
+      }),
+    ).toBe("d9eba8db5f03b402");
+    expect(
+      profileCacheKey({
+        command: "node",
+        agentSelectable: true,
+      }),
+    ).toBe("b763807fea251cfa");
+
+    const keyA = profileCacheKey({
+      url: "https://mcp.sentry.dev/mcp",
+      headers: { Authorization: "Bearer ${TOKEN}", "X-Org": "${ORG}" },
+      agentSelectable: true,
+    });
+    const keyASameReordered = profileCacheKey({
+      url: "https://mcp.sentry.dev/mcp",
+      headers: { "X-Org": "${ORG}", Authorization: "Bearer ${TOKEN}" },
+      agentSelectable: true,
+    });
+    const keyB = profileCacheKey({
+      url: "https://mcp.github.com/mcp",
+      headers: { Authorization: "Bearer ${TOKEN}", "X-Org": "${ORG}" },
+      agentSelectable: true,
+    });
+    const keyDifferentHeaders = profileCacheKey({
+      url: "https://mcp.sentry.dev/mcp",
+      headers: { Authorization: "Sentry-Bearer ${TOKEN}", "X-Org": "${ORG}" },
+      agentSelectable: true,
+    });
+
+    expect(keyA).toBe(keyASameReordered);
+    expect(keyA).not.toBe(keyB);
+    expect(keyA).not.toBe(keyDifferentHeaders);
   });
 });

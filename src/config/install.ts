@@ -181,11 +181,19 @@ async function collectConfigEnvVarNames(
   const loaded = await loadLayeredConfig(explicitConfig, resolveOpts);
   for (const server of Object.values(loaded.config.servers)) {
     for (const profile of Object.values(server.profiles)) {
-      for (const arg of profile.args) {
+      for (const arg of profile.args ?? []) {
         for (const v of extractTemplateVarNames(arg)) names.add(v);
       }
       if (profile.env) {
         for (const val of Object.values(profile.env)) {
+          for (const v of extractTemplateVarNames(val)) names.add(v);
+        }
+      }
+      if (profile.url) {
+        for (const v of extractTemplateVarNames(profile.url)) names.add(v);
+      }
+      if (profile.headers) {
+        for (const val of Object.values(profile.headers)) {
           for (const v of extractTemplateVarNames(val)) names.add(v);
         }
       }

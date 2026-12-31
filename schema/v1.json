@@ -112,23 +112,38 @@
               "type": "object",
               "properties": {
                 "command": {
+                  "description": "Executable to launch for a local stdio profile (not template-expanded).",
                   "type": "string",
-                  "minLength": 1,
-                  "description": "Executable to launch for this profile (not template-expanded)."
+                  "minLength": 1
                 },
                 "args": {
-                  "default": [],
-                  "description": "Arguments passed to the executable. Supports ${settings.<key>}, ${VAR}, and ${VAR:-default} templates.",
+                  "description": "Arguments passed to the executable (local profiles only). Supports ${settings.<key>}, ${VAR}, and ${VAR:-default} templates.",
                   "type": "array",
                   "items": {
                     "type": "string"
                   }
                 },
                 "env": {
-                  "description": "Extra environment variables passed to the server. Values support ${settings.<key>}, ${VAR}, and ${VAR:-default} templates.",
+                  "description": "Extra environment variables passed to the server (local profiles only). Values support ${settings.<key>}, ${VAR}, and ${VAR:-default} templates.",
                   "type": "object",
                   "propertyNames": {
                     "type": "string"
+                  },
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                },
+                "url": {
+                  "description": "Endpoint URL for a remote Streamable HTTP profile. Supports ${settings.<key>}, ${VAR}, and ${VAR:-default} templates.",
+                  "type": "string",
+                  "minLength": 1
+                },
+                "headers": {
+                  "description": "HTTP headers sent to a remote profile. Values support ${settings.<key>}, ${VAR}, and ${VAR:-default} templates; header names are not expanded.",
+                  "type": "object",
+                  "propertyNames": {
+                    "type": "string",
+                    "minLength": 1
                   },
                   "additionalProperties": {
                     "type": "string"
@@ -148,13 +163,12 @@
                   "type": "boolean"
                 },
                 "shutdownGraceMs": {
-                  "description": "Milliseconds to wait after SIGTERM before sending SIGKILL on shutdown.",
+                  "description": "Milliseconds to wait after SIGTERM before sending SIGKILL on shutdown (local profiles only).",
                   "type": "integer",
                   "exclusiveMinimum": 0,
                   "maximum": 9007199254740991
                 }
               },
-              "required": ["command"],
               "additionalProperties": false,
               "description": "Launch configuration for one named profile of an MCP server."
             },
