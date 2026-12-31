@@ -407,8 +407,14 @@ export async function connectUpstream(
       invalidSettings: expanded.invalidSettings,
     });
   }
+  if (profile.command === undefined) {
+    throw new Error(
+      `Profile "${name}" uses a remote URL, and remote servers cannot be connected yet.`,
+    );
+  }
+  const command = profile.command;
   const transport = new StdioClientTransport({
-    command: profile.command,
+    command,
     args: expanded.args,
     // Only a safe default environment plus explicitly configured variables.
     env: { ...getDefaultEnvironment(), ...expanded.env },
@@ -471,7 +477,7 @@ export async function connectUpstream(
             configPath: opts.configPath,
             server: opts.serverName,
             profile: name,
-            command: profile.command,
+            command,
             ...(line !== undefined ? { line } : {}),
           }),
         ),

@@ -429,7 +429,7 @@ export function expandProfileTemplates(
     ...(opts.globalEnv ? { globalEnv: opts.globalEnv } : {}),
   });
 
-  const args = profile.args.map((arg, argIndex) =>
+  const args = (profile.args ?? []).map((arg, argIndex) =>
     expandString(
       arg,
       opts,

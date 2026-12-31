@@ -18,7 +18,12 @@ import {
   type SetupError,
   tomlSyntaxError,
 } from "./errors.js";
-import { extractSettingRefNames, isValidEnvName, isValidSettingKey } from "./templates.js";
+import {
+  extractSettingRefNames,
+  isValidEnvName,
+  isValidSettingKey,
+  parseTemplate,
+} from "./templates.js";
 
 export const CONFIG_REL_PATH = join(".simple-mcp", "config.toml");
 
@@ -134,23 +139,66 @@ export function isSettingAgentSettable(setting: SettingDefinition): boolean {
   return !setting.secret && (setting.agentSettable ?? true);
 }
 
+const COMPLETE_ORIGIN_PREFIX = /^https?:\/\/[^/?#@]+\//i;
+
+function findDisallowedAgentSettableInUrl(
+  url: string,
+  declared: Record<string, SettingDefinition>,
+): string | null {
+  let literalPrefix = "";
+  let prefixHasOtherTemplate = false;
+  for (const token of parseTemplate(url)) {
+    if (token.kind === "text") {
+      if (!prefixHasOtherTemplate) {
+        literalPrefix += token.value;
+      }
+      continue;
+    }
+    if (token.kind === "setting") {
+      const def = declared[token.key];
+      if (def && isSettingAgentSettable(def)) {
+        if (!COMPLETE_ORIGIN_PREFIX.test(literalPrefix)) {
+          return token.key;
+        }
+        continue;
+      }
+    }
+    prefixHasOtherTemplate = true;
+  }
+  return null;
+}
+
 export const ProfileSchema = z
   .strictObject({
     command: z
       .string()
       .min(1)
-      .describe("Executable to launch for this profile (not template-expanded)."),
+      .optional()
+      .describe("Executable to launch for a local stdio profile (not template-expanded)."),
     args: z
       .array(z.string())
-      .default([])
+      .optional()
       .describe(
-        "Arguments passed to the executable. Supports ${settings.<key>}, ${VAR}, and ${VAR:-default} templates.",
+        "Arguments passed to the executable (local profiles only). Supports ${settings.<key>}, ${VAR}, and ${VAR:-default} templates.",
       ),
     env: z
       .record(z.string(), z.string())
       .optional()
       .describe(
-        "Extra environment variables passed to the server. Values support ${settings.<key>}, ${VAR}, and ${VAR:-default} templates.",
+        "Extra environment variables passed to the server (local profiles only). Values support ${settings.<key>}, ${VAR}, and ${VAR:-default} templates.",
+      ),
+    url: z
+      .string()
+      .min(1)
+      .optional()
+      .describe(
+        "Endpoint URL for a remote Streamable HTTP profile. Supports ${settings.<key>}, ${VAR}, and ${VAR:-default} templates.",
+      ),
+    headers: z
+      .record(z.string().min(1), z.string())
+      .optional()
+      .describe(
+        "HTTP headers sent to a remote profile. Values support ${settings.<key>}, ${VAR}, and ${VAR:-default} templates; header names are not expanded.",
       ),
     description: z
       .string()
@@ -171,7 +219,57 @@ export const ProfileSchema = z
       .int()
       .positive()
       .optional()
-      .describe("Milliseconds to wait after SIGTERM before sending SIGKILL on shutdown."),
+      .describe(
+        "Milliseconds to wait after SIGTERM before sending SIGKILL on shutdown (local profiles only).",
+      ),
+  })
+  .superRefine((p, ctx) => {
+    const hasCommand = p.command !== undefined;
+    const hasUrl = p.url !== undefined;
+    if (hasCommand && hasUrl) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["url"],
+        message: 'profile cannot specify both "command" and "url"',
+      });
+    } else if (!hasCommand && !hasUrl) {
+      ctx.addIssue({
+        code: "custom",
+        path: [],
+        message: 'profile must specify either "command" or "url"',
+      });
+    }
+    if (!hasCommand) {
+      if (p.args !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["args"],
+          message: '"args" requires "command" and cannot be used with a remote "url" profile',
+        });
+      }
+      if (p.env !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["env"],
+          message: '"env" requires "command" and cannot be used with a remote "url" profile',
+        });
+      }
+      if (p.shutdownGraceMs !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["shutdownGraceMs"],
+          message:
+            '"shutdownGraceMs" requires "command" and cannot be used with a remote "url" profile',
+        });
+      }
+    }
+    if (!hasUrl && p.headers !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["headers"],
+        message: '"headers" requires "url" and cannot be used with a local "command" profile',
+      });
+    }
   })
   .describe("Launch configuration for one named profile of an MCP server.");
 
@@ -238,7 +336,7 @@ export const ServerSchema = z
       }
     }
     for (const [profileName, profile] of Object.entries(s.profiles)) {
-      for (const arg of profile.args) {
+      for (const arg of profile.args ?? []) {
         for (const refKey of extractSettingRefNames(arg)) {
           if (!(refKey in declared)) {
             ctx.addIssue({
@@ -256,6 +354,38 @@ export const ServerSchema = z
               ctx.addIssue({
                 code: "custom",
                 path: ["profiles", profileName, "env"],
+                message: `undeclared setting "${refKey}" referenced via \${settings.${refKey}}`,
+              });
+            }
+          }
+        }
+      }
+      if (profile.url) {
+        for (const refKey of extractSettingRefNames(profile.url)) {
+          if (!(refKey in declared)) {
+            ctx.addIssue({
+              code: "custom",
+              path: ["profiles", profileName, "url"],
+              message: `undeclared setting "${refKey}" referenced via \${settings.${refKey}}`,
+            });
+          }
+        }
+        const disallowedKey = findDisallowedAgentSettableInUrl(profile.url, declared);
+        if (disallowedKey) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["profiles", profileName, "url"],
+            message: `agent-settable setting "${disallowedKey}" may only appear in the URL path or query after a complete "scheme://host/"`,
+          });
+        }
+      }
+      if (profile.headers) {
+        for (const val of Object.values(profile.headers)) {
+          for (const refKey of extractSettingRefNames(val)) {
+            if (!(refKey in declared)) {
+              ctx.addIssue({
+                code: "custom",
+                path: ["profiles", profileName, "headers"],
                 message: `undeclared setting "${refKey}" referenced via \${settings.${refKey}}`,
               });
             }
@@ -282,6 +412,13 @@ export const ConfigSchema = z
   .describe("Root configuration for .simple-mcp/config.toml.");
 
 export type Profile = z.infer<typeof ProfileSchema>;
+export type LocalProfile = Profile & { command: string; url?: undefined };
+export type RemoteProfile = Profile & { url: string; command?: undefined };
+
+export function isRemoteProfile(profile: Profile): profile is RemoteProfile {
+  return profile.url !== undefined;
+}
+
 export type ServerConfig = z.infer<typeof ServerSchema>;
 export type Config = z.infer<typeof ConfigSchema>;
 

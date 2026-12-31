@@ -75,7 +75,7 @@ export function checkProfileSetup(opts: {
   const env = opts.env ?? process.env;
   const errors: SetupError[] = [];
 
-  if (!commandExistsOnPath(opts.profile.command, env)) {
+  if (opts.profile.command !== undefined && !commandExistsOnPath(opts.profile.command, env)) {
     const line = findTomlLine(opts.rawText, {
       server: opts.server,
       profile: opts.profileName,
