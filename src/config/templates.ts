@@ -6,17 +6,120 @@ import {
 } from "./config.js";
 import { collectEnvFileValues, type EnvValueSource, lookupEnvValue } from "./env-file.js";
 
-const ENV_TEMPLATE_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g;
-const SETTINGS_TEMPLATE_RE = /\$\{settings\.([A-Za-z_][A-Za-z0-9_-]*)\}/g;
-const COMBINED_TEMPLATE_RE =
-  /\$\{(?:settings\.([A-Za-z_][A-Za-z0-9_-]*)|([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?)\}/g;
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+/** Check whether `name` is a valid environment variable identifier (`[A-Za-z_][A-Za-z0-9_]*`). */
+export function isValidEnvName(name: string): boolean {
+  if (name.length === 0) return false;
+  const first = name.charCodeAt(0);
+  if (!isAsciiLetter(first) && first !== 95 /* _ */) return false;
+  for (let i = 1; i < name.length; i++) {
+    const c = name.charCodeAt(i);
+    if (!isAsciiLetter(c) && !isAsciiDigit(c) && c !== 95 /* _ */) return false;
+  }
+  return true;
+}
+
+/** Check whether `key` is a valid declared setting key (`[A-Za-z_][A-Za-z0-9_-]*`). */
+export function isValidSettingKey(key: string): boolean {
+  if (key.length === 0) return false;
+  const first = key.charCodeAt(0);
+  if (!isAsciiLetter(first) && first !== 95 /* _ */) return false;
+  for (let i = 1; i < key.length; i++) {
+    const c = key.charCodeAt(i);
+    if (!isAsciiLetter(c) && !isAsciiDigit(c) && c !== 95 /* _ */ && c !== 45 /* - */) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export type TemplateToken =
+  | { kind: "text"; value: string }
+  | { kind: "setting"; key: string }
+  | { kind: "env"; name: string; defaultValue?: string };
+
+/**
+ * Parse a template string into a flat list of literal text and `${...}` tokens in a single pass.
+ * Recognizes:
+ * - `${settings.<key>}`
+ * - `${VAR}`
+ * - `${VAR:-default}`
+ * Unrecognized or unclosed `${...` sequences are preserved verbatim as text.
+ */
+export function parseTemplate(input: string): TemplateToken[] {
+  const tokens: TemplateToken[] = [];
+  let cursor = 0;
+
+  while (cursor < input.length) {
+    const start = input.indexOf("${", cursor);
+    if (start === -1) {
+      tokens.push({ kind: "text", value: input.slice(cursor) });
+      break;
+    }
+
+    if (start > cursor) {
+      tokens.push({ kind: "text", value: input.slice(cursor, start) });
+    }
+
+    const end = input.indexOf("}", start + 2);
+    if (end === -1) {
+      tokens.push({ kind: "text", value: input.slice(start) });
+      break;
+    }
+
+    const body = input.slice(start + 2, end);
+    const token = parseTemplateBody(body);
+    if (token) {
+      tokens.push(token);
+      cursor = end + 1;
+    } else {
+      // Not a valid placeholder; emit `${` as literal text and keep scanning right after it.
+      tokens.push({ kind: "text", value: "${" });
+      cursor = start + 2;
+    }
+  }
+
+  return tokens;
+}
+
+function parseTemplateBody(body: string): TemplateToken | null {
+  if (body.startsWith("settings.")) {
+    const key = body.slice("settings.".length);
+    if (isValidSettingKey(key)) {
+      return { kind: "setting", key };
+    }
+    return null;
+  }
+
+  const defaultIdx = body.indexOf(":-");
+  if (defaultIdx !== -1) {
+    const name = body.slice(0, defaultIdx);
+    const defaultValue = body.slice(defaultIdx + 2);
+    if (isValidEnvName(name)) {
+      return { kind: "env", name, defaultValue };
+    }
+    return null;
+  }
+
+  if (isValidEnvName(body)) {
+    return { kind: "env", name: body };
+  }
+
+  return null;
+}
 
 /** Extract all `${VAR}` and `${VAR:-default}` environment variable names referenced in a string. */
 export function extractTemplateVarNames(input: string): string[] {
   const names = new Set<string>();
-  for (const match of input.matchAll(ENV_TEMPLATE_RE)) {
-    const varName = match[1];
-    if (varName) names.add(varName);
+  for (const token of parseTemplate(input)) {
+    if (token.kind === "env") names.add(token.name);
   }
   return [...names];
 }
@@ -24,9 +127,8 @@ export function extractTemplateVarNames(input: string): string[] {
 /** Extract all `${settings.<key>}` setting names referenced in a string. */
 export function extractSettingRefNames(input: string): string[] {
   const names = new Set<string>();
-  for (const match of input.matchAll(SETTINGS_TEMPLATE_RE)) {
-    const key = match[1];
-    if (key) names.add(key);
+  for (const token of parseTemplate(input)) {
+    if (token.kind === "setting") names.add(token.key);
   }
   return [...names];
 }
@@ -221,88 +323,85 @@ function expandString(
   defaulted: DefaultedVar[],
   envValues: string[],
 ): string {
-  // Single-pass expansion so setting values containing `${...}` are never re-expanded.
-  return input.replace(
-    COMBINED_TEMPLATE_RE,
-    (
-      _match,
-      settingKey: string | undefined,
-      varName: string | undefined,
-      defaultVal: string | undefined,
-    ) => {
-      if (settingKey !== undefined) {
-        const resolved = resolvedSettings[settingKey];
-        if (!resolved) {
-          // Should already be rejected by ServerSchema; fail loudly if bypassed.
-          missingSettings.push({
-            setting: settingKey,
-            field,
-            ...(meta.argIndex !== undefined ? { argIndex: meta.argIndex } : {}),
-            ...(meta.envKey !== undefined ? { envKey: meta.envKey } : {}),
-            definition: { type: "string", secret: false },
-          });
-          return "";
-        }
-        if (resolved.value === undefined) {
-          missingSettings.push({
-            setting: settingKey,
-            field,
-            ...(meta.argIndex !== undefined ? { argIndex: meta.argIndex } : {}),
-            ...(meta.envKey !== undefined ? { envKey: meta.envKey } : {}),
-            definition: resolved.definition,
-          });
-          return "";
-        }
-        if (resolved.validationError) {
-          invalidSettings.push({
-            setting: settingKey,
-            reason: resolved.validationError,
-            definition: resolved.definition,
-          });
-          return "";
-        }
-        if (
-          resolved.definition.secret ||
-          resolved.source === "env" ||
-          resolved.source === "repo_env" ||
-          resolved.source === "global_env"
-        ) {
-          envValues.push(resolved.value);
-        }
-        if (resolved.source === "default") {
-          defaulted.push({
-            variable: `settings.${settingKey}`,
-            defaultValue: resolved.value,
-            field,
-          });
-        }
-        return resolved.value;
-      }
+  const parts: string[] = [];
 
-      if (varName !== undefined) {
-        const hit = lookupEnvValue(varName, {
-          processEnv: opts.env,
-          ...(opts.repoEnv ? { repoEnv: opts.repoEnv } : {}),
-          ...(opts.globalEnv ? { globalEnv: opts.globalEnv } : {}),
-        });
-        if (hit) {
-          envValues.push(hit.value);
-          return hit.value;
-        }
-        if (defaultVal !== undefined) {
-          defaulted.push({ variable: varName, defaultValue: defaultVal, field });
-          return defaultVal;
-        }
-        missing.push({
-          variable: varName,
+  for (const token of parseTemplate(input)) {
+    if (token.kind === "text") {
+      parts.push(token.value);
+      continue;
+    }
+
+    if (token.kind === "setting") {
+      const resolved = resolvedSettings[token.key];
+      if (!resolved) {
+        missingSettings.push({
+          setting: token.key,
           field,
           ...(meta.argIndex !== undefined ? { argIndex: meta.argIndex } : {}),
           ...(meta.envKey !== undefined ? { envKey: meta.envKey } : {}),
+          definition: { type: "string", secret: false },
+        });
+        continue;
+      }
+      if (resolved.value === undefined) {
+        missingSettings.push({
+          setting: token.key,
+          field,
+          ...(meta.argIndex !== undefined ? { argIndex: meta.argIndex } : {}),
+          ...(meta.envKey !== undefined ? { envKey: meta.envKey } : {}),
+          definition: resolved.definition,
+        });
+        continue;
+      }
+      if (resolved.validationError) {
+        invalidSettings.push({
+          setting: token.key,
+          reason: resolved.validationError,
+          definition: resolved.definition,
+        });
+        continue;
+      }
+      if (
+        resolved.definition.secret ||
+        resolved.source === "env" ||
+        resolved.source === "repo_env" ||
+        resolved.source === "global_env"
+      ) {
+        envValues.push(resolved.value);
+      }
+      if (resolved.source === "default") {
+        defaulted.push({
+          variable: `settings.${token.key}`,
+          defaultValue: resolved.value,
+          field,
         });
       }
-      return "";
-    },
-  );
+      parts.push(resolved.value);
+      continue;
+    }
+
+    const hit = lookupEnvValue(token.name, {
+      processEnv: opts.env,
+      ...(opts.repoEnv ? { repoEnv: opts.repoEnv } : {}),
+      ...(opts.globalEnv ? { globalEnv: opts.globalEnv } : {}),
+    });
+    if (hit) {
+      envValues.push(hit.value);
+      parts.push(hit.value);
+    } else if (token.defaultValue !== undefined) {
+      defaulted.push({ variable: token.name, defaultValue: token.defaultValue, field });
+      parts.push(token.defaultValue);
+    } else {
+      missing.push({
+        variable: token.name,
+        field,
+        ...(meta.argIndex !== undefined ? { argIndex: meta.argIndex } : {}),
+        ...(meta.envKey !== undefined ? { envKey: meta.envKey } : {}),
+      });
+    }
+  }
+
+  return parts.join("");
 }
 
 /**

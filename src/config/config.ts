@@ -18,12 +18,9 @@ import {
   type SetupError,
   tomlSyntaxError,
 } from "./errors.js";
+import { extractSettingRefNames, isValidEnvName, isValidSettingKey } from "./templates.js";
 
 export const CONFIG_REL_PATH = join(".simple-mcp", "config.toml");
-
-export const SETTING_KEY_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
-export const SETTING_ENV_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const SETTINGS_REF_RE = /\$\{settings\.([A-Za-z_][A-Za-z0-9_-]*)\}/g;
 
 export const SettingTypeSchema = z
   .enum(["string", "integer", "boolean"])
@@ -31,12 +28,23 @@ export const SettingTypeSchema = z
 
 export type SettingType = z.infer<typeof SettingTypeSchema>;
 
+function isValidIntegerString(value: string): boolean {
+  if (value.length === 0) return false;
+  const start = value[0] === "-" ? 1 : 0;
+  if (start === value.length) return false;
+  for (let i = start; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
+  }
+  return true;
+}
+
 /** Validate a string value against a setting's type and allowed values. Returns an error message or null. */
 export function validateSettingValue(
   setting: { type: SettingType; allowed?: string[] | undefined },
   value: string,
 ): string | null {
-  if (setting.type === "integer" && !/^-?\d+$/.test(value)) {
+  if (setting.type === "integer" && !isValidIntegerString(value)) {
     return `expected an integer`;
   }
   if (setting.type === "boolean" && value !== "true" && value !== "false") {
@@ -56,7 +64,7 @@ export const SettingSchema = z
       .describe("Human-readable explanation of what this setting controls."),
     env: z
       .string()
-      .regex(SETTING_ENV_RE, "env must be a valid environment variable name")
+      .refine(isValidEnvName, "env must be a valid environment variable name")
       .optional()
       .describe(
         "Environment variable (or .env key) that supplies this setting when not overridden at runtime.",
@@ -221,7 +229,7 @@ export const ServerSchema = z
     }
     const declared = s.settings ?? {};
     for (const key of Object.keys(declared)) {
-      if (!SETTING_KEY_RE.test(key)) {
+      if (!isValidSettingKey(key)) {
         ctx.addIssue({
           code: "custom",
           path: ["settings", key],
@@ -231,9 +239,8 @@ export const ServerSchema = z
     }
     for (const [profileName, profile] of Object.entries(s.profiles)) {
       for (const arg of profile.args) {
-        for (const match of arg.matchAll(SETTINGS_REF_RE)) {
-          const refKey = match[1];
-          if (refKey && !(refKey in declared)) {
+        for (const refKey of extractSettingRefNames(arg)) {
+          if (!(refKey in declared)) {
             ctx.addIssue({
               code: "custom",
               path: ["profiles", profileName, "args"],
@@ -244,9 +251,8 @@ export const ServerSchema = z
       }
       if (profile.env) {
         for (const val of Object.values(profile.env)) {
-          for (const match of val.matchAll(SETTINGS_REF_RE)) {
-            const refKey = match[1];
-            if (refKey && !(refKey in declared)) {
+          for (const refKey of extractSettingRefNames(val)) {
+            if (!(refKey in declared)) {
               ctx.addIssue({
                 code: "custom",
                 path: ["profiles", profileName, "env"],

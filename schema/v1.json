@@ -68,8 +68,7 @@
                 },
                 "env": {
                   "description": "Environment variable (or .env key) that supplies this setting when not overridden at runtime.",
-                  "type": "string",
-                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                  "type": "string"
                 },
                 "default": {
                   "description": "Fallback value used when neither a runtime override nor an env var is set.",
@@ -79,7 +78,11 @@
                   "default": "string",
                   "description": "Expected value type: string, integer, or boolean (default string).",
                   "type": "string",
-                  "enum": ["string", "integer", "boolean"]
+                  "enum": [
+                    "string",
+                    "integer",
+                    "boolean"
+                  ]
                 },
                 "allowed": {
                   "description": "Optional allowlist of valid values for this setting.",
@@ -155,21 +158,29 @@
                   "maximum": 9007199254740991
                 }
               },
-              "required": ["command"],
+              "required": [
+                "command"
+              ],
               "additionalProperties": false,
               "description": "Launch configuration for one named profile of an MCP server."
             },
             "description": "Named profiles available for this server."
           }
         },
-        "required": ["default", "profiles"],
+        "required": [
+          "default",
+          "profiles"
+        ],
         "additionalProperties": false,
         "description": "Logical MCP server with one or more switchable profiles."
       },
       "description": "Map of logical server names to their configurations."
     }
   },
-  "required": ["version", "servers"],
+  "required": [
+    "version",
+    "servers"
+  ],
   "additionalProperties": false,
   "description": "Root configuration for .simple-mcp/config.toml."
 }
