@@ -246,7 +246,9 @@ describe("setup conversion and secret redaction", () => {
 
     // Conflicts, remote, and unsupported are reported in unimported
     expect(result.unimported.filter((u) => u.name === "conflict")).toHaveLength(2);
-    expect(result.unimported.find((u) => u.name === "remote-srv")?.reason).toMatch(/remote/i);
+    const remoteReason = result.unimported.find((u) => u.name === "remote-srv")?.reason;
+    expect(remoteReason).toMatch(/importing remote\/HTTP servers is not supported yet/i);
+    expect(remoteReason).toContain("simple-mcp add <name> --url <url>");
     expect(result.unimported.find((u) => u.name === "cwd-srv")?.reason).toMatch(/cwd/i);
   });
 
