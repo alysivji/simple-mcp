@@ -101,7 +101,10 @@ flowchart LR
 | `call_tool(name, arguments)` | Validate the arguments, then forward to the active profile. | Yes, on first use |
 | `use_profile(server, profile, settings?)` | Switch profile (and optionally apply declared setting overrides in one call). Refused if the profile has `agentSelectable: false` or a setting is secret/non-agent-settable. | Only if the server is already running |
 | `configure(server, settings)` | Override declared non-secret settings for this session (`null` resets a key). | Only if the server is already running and launch settings changed |
+
 | `status()` | Config path, `configLoadedAt` timestamp, state, active profile, profiles, declared settings (secrets redacted), failure reason. | No |
+
+Configuration responses report changed override names and restart status, never override values. This also applies when `use_profile` includes settings.
 
 ## Process model
 

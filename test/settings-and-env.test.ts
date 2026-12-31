@@ -607,6 +607,38 @@ describe("gateway runtime configure, use_profile with settings, .env live reload
     );
   }, 20_000);
 
+  it("does not disclose human-set secret overrides in agent configuration responses", async () => {
+    const client = await connectGateway();
+    await cli("set", "fx", "api_key=human-secret-value");
+
+    const configured = await callGateway(client, "configure", {
+      server: "fx",
+      settings: { label: "agent-label" },
+    });
+    expect(configured.isError).toBe(false);
+    expect(JSON.parse(configured.text)).toEqual({
+      from: "main",
+      to: "main",
+      restarted: false,
+      changedSettings: ["label"],
+    });
+    expect(configured.text).not.toContain("human-secret-value");
+
+    const switched = await callGateway(client, "use_profile", {
+      server: "fx",
+      profile: "remote",
+      settings: { label: "other-label" },
+    });
+    expect(switched.isError).toBe(false);
+    expect(JSON.parse(switched.text)).toEqual({
+      from: "main",
+      to: "remote",
+      restarted: false,
+      changedSettings: ["label"],
+    });
+    expect(switched.text).not.toContain("human-secret-value");
+  }, 20_000);
+
   it("supports CLI env set --global, env unset, and warns when repo .env is not gitignored", async () => {
     // Global set + unset
     const gSet = await cli("env", "set", "--global", "GLOBAL_KEY=global_val");

@@ -514,7 +514,7 @@ describe("supervisor core", () => {
         {
           type: "resolve",
           id: "cfg1",
-          value: { from: "a", to: "a", restarted: false, overrides: { port: "4000" } },
+          value: { from: "a", to: "a", restarted: false, changedSettings: ["port"] },
         },
       ]);
       expect(serverState(a.state)).toBe("stopped");
@@ -543,7 +543,7 @@ describe("supervisor core", () => {
             from: "a",
             to: "a",
             restarted: false,
-            overrides: { port: "4000", mode: "safe" },
+            changedSettings: ["mode"],
           },
         },
       ]);
@@ -600,7 +600,7 @@ describe("supervisor core", () => {
             from: "a",
             to: "a",
             restarted: true,
-            overrides: { port: "3000", mode: "safe" },
+            changedSettings: ["mode"],
           },
         },
       ]);

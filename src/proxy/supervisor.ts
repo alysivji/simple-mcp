@@ -501,7 +501,7 @@ export function createServerSupervisor(
       from: string;
       to: string;
       restarted?: boolean;
-      overrides?: Record<string, string>;
+      changedSettings?: string[];
     }>((id) => ({
       type: "switch",
       id,
@@ -516,7 +516,7 @@ export function createServerSupervisor(
       from: string;
       to: string;
       restarted: boolean;
-      overrides: Record<string, string>;
+      changedSettings: string[];
     }>((id) => ({
       type: "switch",
       id,
