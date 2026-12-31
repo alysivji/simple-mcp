@@ -42,6 +42,6 @@ To explore by hand after `up`, run `source "$(cat .simple-mcp-sandbox)/env.sh"`.
 - **Start Verdaccio with `node .../verdaccio/bin/verdaccio`, not `npx verdaccio`.** With npx, `$!` is the npm wrapper, and killing it leaves the server running on :4873. Also redirect stdin/stdout, or the caller's pipe never closes and the script looks hung.
 - **`( cd dir && cmd & echo $! > file )` runs `echo` in the original directory.** `&` backgrounds the whole `cd && cmd` list. Use absolute paths.
 - **Verdaccio rejects made-up tokens even for `publish: $all`.** `up` creates a throwaway user via `PUT /-/user/org.couchdb.user:sandbox` and uses the token it returns.
-- **`"private": true` in `package.json` blocks publishing.** The sandbox strips it and prints a warning. Remove it from the repo before a real release.
-- npm 11 warns `"bin[simple-mcp]" script name dist/cli/main.js was invalid and removed`, but the published metadata still has the bin, and `npx` runs it. The warning appears because `dist/cli/main.js` isn't executable in the tarball.
+- **`"private": true` in `package.json` blocks publishing.** The sandbox strips it from its copy and warns if it ever comes back.
+- **npm 11 warns `"bin[...]" script name ... was invalid and removed` when the bin path starts with `./`.** The real fix is to write it as `dist/cli/main.js`. Despite the wording, it's only a path normalization, not a permissions problem: npm sets the executable bit on bin files at install time.
 - If `simple-mcp` is already on your PATH (for example from `npm link`), `npx -y @simple-mcp/cli` still runs the sandbox package. Check that `version` prints the `0.0.0-sandbox.*` version.

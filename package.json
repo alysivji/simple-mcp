@@ -1,11 +1,10 @@
 {
   "name": "@simple-mcp/cli",
   "version": "0.1.0",
-  "private": true,
   "description": "MCP configuration made easy and dynamic. Set up your MCP servers once, use them in every agent, and change them without restarting.",
   "type": "module",
   "bin": {
-    "simple-mcp": "./dist/cli/main.js"
+    "simple-mcp": "dist/cli/main.js"
   },
   "files": [
     "dist"
