@@ -200,7 +200,7 @@ export function createServerSupervisor(
   function notifyTracked() {
     if (!opts?.onTrackedProcessesChange) return;
     const up = state.current === null ? undefined : live.get(state.current)?.upstream;
-    if (!up || up.closed) {
+    if (!up || up.closed || up.kind !== "local") {
       opts.onTrackedProcessesChange(null);
       return;
     }
@@ -356,7 +356,7 @@ export function createServerSupervisor(
             timeout: CALL_TIMEOUT_MS,
           },
         );
-        if (!upstream.closed) await refreshTrackedProcesses(upstream);
+        if (!upstream.closed && upstream.kind === "local") await refreshTrackedProcesses(upstream);
         const finalResult = annotateToolError(serverName, upstream, result);
         settle(id, { value: finalResult });
         send({ type: "callDone", gen, id, ok: true });

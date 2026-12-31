@@ -5,6 +5,7 @@ import {
   getDefaultEnvironment,
   StdioClientTransport,
 } from "@modelcontextprotocol/sdk/client/stdio.js";
+import type { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { isSettingAgentSettable, type Profile, type SettingDefinition } from "../config/config.js";
 import {
   commandNotFoundError,
@@ -31,19 +32,31 @@ export type TrackedProcess = {
   startTime: string;
 };
 
-export type Upstream = {
+type UpstreamBase = {
   profile: string;
   client: Client;
-  transport: StdioClientTransport;
-  pid: number | null;
   shutdownGraceMs: number;
-  trackedProcesses: Map<number, string>;
   defaultedVars: DefaultedVar[];
   envValues: string[];
   inFlight: number;
   retired: boolean;
   closed: boolean;
 };
+
+export type LocalUpstream = UpstreamBase & {
+  kind: "local";
+  transport: StdioClientTransport;
+  pid: number | null;
+  trackedProcesses: Map<number, string>;
+};
+
+export type RemoteUpstream = UpstreamBase & {
+  kind: "remote";
+  transport: StreamableHTTPClientTransport;
+  url: string;
+};
+
+export type Upstream = LocalUpstream | RemoteUpstream;
 
 export type ConnectOptions = {
   startTimeoutMs?: number;
@@ -221,6 +234,7 @@ export async function reapTrackedProcesses(
 
 /** Snapshot root PID and (in tree mode) its current descendants into upstream.trackedProcesses. */
 export async function refreshTrackedProcesses(upstream: Upstream): Promise<TrackedProcess[]> {
+  if (upstream.kind !== "local") return [];
   const pid = upstream.pid ?? upstream.transport.pid;
   if (pid && !upstream.trackedProcesses.has(pid)) {
     const startTime = await getProcessStartTime(pid);
@@ -309,19 +323,40 @@ export async function terminateProcessTree(
   await reapTrackedProcesses(allTracked, graceMs);
 }
 
+async function runWithTimeout(fn: () => Promise<void>, timeoutMs: number): Promise<void> {
+  if (timeoutMs <= 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      fn().catch(() => {}),
+      new Promise<void>((r) => {
+        timer = setTimeout(r, timeoutMs);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function terminateUpstream(upstream: Upstream, graceMs?: number): Promise<void> {
   if (upstream.closed) return;
   upstream.closed = true;
+  const effectiveGraceMs = graceMs ?? upstream.shutdownGraceMs;
+  if (upstream.kind === "remote") {
+    const deadline = Date.now() + effectiveGraceMs;
+    await runWithTimeout(() => upstream.transport.terminateSession(), effectiveGraceMs);
+    const remaining = Math.max(0, deadline - Date.now());
+    await runWithTimeout(() => upstream.client.close(), remaining);
+    return;
+  }
   const pid = upstream.pid ?? upstream.transport.pid;
   const trackedProcesses: TrackedProcess[] = [...upstream.trackedProcesses.entries()].map(
     ([p, startTime]) => ({ pid: p, startTime }),
   );
-  await terminateProcessTree(
-    pid,
-    () => upstream.client.close(),
-    graceMs ?? upstream.shutdownGraceMs,
-    { trackedProcesses },
-  );
+  await terminateProcessTree(pid, () => upstream.client.close(), effectiveGraceMs, {
+    trackedProcesses,
+  });
 }
 
 export async function connectUpstream(
@@ -527,7 +562,8 @@ export async function connectUpstream(
     }
   }
 
-  const upstream: Upstream = {
+  const upstream: LocalUpstream = {
+    kind: "local",
     profile: name,
     client,
     transport,
