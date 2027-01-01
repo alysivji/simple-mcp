@@ -70,7 +70,7 @@ No library makes these bugs go away by itself. XState removes most of the *state
 - Messages add a little indirection compared with direct `await` calls, so debugging means reading message logs. Opt-in `SIMPLE_MCP_DEBUG=1` logs each `msg → effects` transition to `stderr` (omitting setting values and error payloads so secrets never leak).
 - `close()` can take up to `startTimeout` (default 30s) when an upstream is stuck starting: a start can't be interrupted half-way, so the runtime waits for it, then terminates it. That is the price of never leaking a half-started process.
 - A new start waits for an older copy of the **same** profile to finish terminating, since Chrome profile directories, ports and lock files can't be shared. Different profiles still overlap during a switch.
-- Session records track PIDs across **every** live upstream (`starting`, `serving`, `retiring`, and `terminating`), synced whenever any upstream's descendants change or an upstream terminates, so a `SIGKILL` of `serve` mid-switch still reaps both old and new process trees on the next prune.
+- Session records track PIDs across **every** live upstream (`starting`, `serving`, `retiring`, and `terminating`), synced when process snapshots change or an upstream terminates. The supervisor samples during MCP initialization and drains any in-flight startup sample before publishing the ready snapshot. After a `SIGKILL` of `serve` mid-switch, the next prune reaps the recorded processes from both trees.
 
 ## Evidence
 

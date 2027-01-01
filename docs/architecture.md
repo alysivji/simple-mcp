@@ -130,7 +130,7 @@ flowchart TB
     class YC yours
 ```
 
-**Cleanup rule:** for local stdio profiles, simple-mcp only ever signals the process it spawned and that process's descendants, which it tracks when the upstream becomes ready and after each tool call. It never matches processes by name. A browser that an upstream merely *connects to* is not a descendant (its parent is launchd), so it is never touched. Before any signal, each PID is checked against its recorded start time, to guard against PID reuse. Remote HTTP profiles have no child process to track or signal; closing them terminates the HTTP session and closes the transport.
+**Cleanup rule:** for local stdio profiles, simple-mcp only ever signals the process it spawned and that process's descendants, which the supervisor tracks throughout MCP initialization, when the upstream becomes ready, and after each successful tool call. It never matches processes by name. A browser that an upstream merely *connects to* is not a descendant (its parent is launchd), so it is never touched. Before any signal, each PID is checked against its recorded start time, to guard against PID reuse. Remote HTTP profiles have no child process to track or signal; closing them terminates the HTTP session and closes the transport.
 
 ## Upstream lifecycle
 

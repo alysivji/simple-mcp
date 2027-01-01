@@ -45,7 +45,7 @@ Read `AGENTS.md` first for the project rules. Read `docs/architecture.md` for ho
 ### Processes
 
 - **`StdioClientTransport.close()` only kills the direct child.** `npx` → node → Chrome leaves grandchildren behind. That's why `upstream.ts` tracks descendants itself.
-- **Snapshot descendants early.** When a child dies, its children are reparented to PID 1 and can no longer be found by walking the tree. The supervisor snapshots descendants when the upstream becomes ready and after each tool call, not only at shutdown.
+- **Snapshot descendants early.** When a child dies, its children are reparented to PID 1 and can no longer be found by walking the tree. The supervisor samples descendants during MCP initialization, when the upstream becomes ready, and after successful tool calls. A snapshot immediately after spawn can miss children launched while initialization is still pending. Drain the startup sample before publishing the ready snapshot so they arrive in order.
 - **Never match processes by name, and never signal anything that isn't a descendant of a PID we spawned.** The user's own Chrome has parent PID 1 (launchd), so it is never in our tree. That rule is the safety mechanism. Don't add per-profile cleanup modes (a `processCleanup` setting was tried and removed as redundant).
 - **Verify PID and start time (`ps -o lstart=`) before signaling,** to guard against PID reuse.
 - **A SIGKILLed `serve` runs no cleanup.** Leftovers are reaped from session records the next time `sessions` or `serve` prunes. Real headless Chrome exits by itself within about 2s; the fixtures don't.

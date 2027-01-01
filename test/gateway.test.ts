@@ -12,7 +12,7 @@ import {
 import { stringify as stringifyToml } from "smol-toml";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { writeCachedTools } from "../src/catalog/catalog.js";
-import { isPidAlive } from "../src/runtime/sessions.js";
+import { isPidAlive, type SessionRecord } from "../src/runtime/sessions.js";
 
 const run = promisify(execFile);
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -609,6 +609,125 @@ args = ${JSON.stringify(otherProfile.args)}
       external.kill("SIGKILL");
     }
   }, 25_000);
+
+  it("reaps descendants spawned by a replacement that has yet to initialize", async () => {
+    const gate = join(dir, "spawn-child");
+    const childFile = join(dir, "starting-child.pid");
+    const profile = {
+      command: process.execPath,
+      agentSelectable: true,
+      args: [
+        "--input-type=module",
+        "-e",
+        `
+          import { spawn } from "node:child_process";
+          import { existsSync, writeFileSync } from "node:fs";
+          const [gate, childFile] = process.argv.slice(1);
+          process.on("SIGTERM", () => {});
+          const timer = setInterval(() => {
+            if (!existsSync(gate)) return;
+            clearInterval(timer);
+            const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], {
+              stdio: "ignore",
+            });
+            writeFileSync(childFile, String(child.pid));
+          }, 20);
+          setInterval(() => {}, 60000);
+        `,
+        gate,
+        childFile,
+      ],
+    };
+    // Seed B's catalog so background indexing does not start a second copy.
+    const prevCacheDir = process.env.SIMPLE_MCP_CACHE_DIR;
+    process.env.SIMPLE_MCP_CACHE_DIR = env.SIMPLE_MCP_CACHE_DIR;
+    try {
+      await writeCachedTools(profile, []);
+    } finally {
+      if (prevCacheDir === undefined) delete process.env.SIMPLE_MCP_CACHE_DIR;
+      else process.env.SIMPLE_MCP_CACHE_DIR = prevCacheDir;
+    }
+    await writeFile(
+      configPath,
+      stringifyToml({
+        version: 1,
+        servers: {
+          fx: {
+            default: "a",
+            profiles: {
+              a: { command: process.execPath, args: fixtureArgs(profileFixture, "A") },
+              b: profile,
+            },
+          },
+        },
+      }),
+    );
+
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [bin, "serve", "--config", configPath],
+      env,
+      stderr: "ignore",
+    });
+    const client = new Client({ name: "sigkill-starting-agent", version: "1.0.0" });
+    const trackedPids = async () => {
+      const sessions = JSON.parse((await cli("sessions")).stdout) as SessionRecord[];
+      return sessions[0]?.trackedUpstreams?.fx?.processes.map(({ pid }) => pid) ?? [];
+    };
+    let servePid: number | null = null;
+    let startingPid: number | undefined;
+    let childPid: number | undefined;
+    try {
+      await client.connect(transport);
+      servePid = transport.pid;
+      if (!servePid) throw new Error("serve did not report its PID");
+
+      const servingPid = Number((await callGateway(client, "call_tool", { name: "fx.pid" })).text);
+      expect(servingPid).toBeGreaterThan(0);
+      const switching = callGateway(client, "use_profile", { server: "fx", profile: "b" }).catch(
+        () => undefined,
+      );
+      // Let B spawn its child only after the initial snapshot has been written.
+      await expect
+        .poll(
+          async () => {
+            startingPid = (await trackedPids()).find((pid) => pid !== servingPid);
+            return startingPid;
+          },
+          { timeout: 5_000 },
+        )
+        .toBeGreaterThan(0);
+      await writeFile(gate, "");
+      await expect
+        .poll(
+          async () => {
+            childPid = await readFile(childFile, "utf8").then(Number, () => undefined);
+            return childPid;
+          },
+          { timeout: 5_000 },
+        )
+        .toBeGreaterThan(0);
+      if (!startingPid || !childPid) throw new Error("replacement did not report both PIDs");
+      await expect
+        .poll(trackedPids, { timeout: 5_000 })
+        .toEqual(expect.arrayContaining([servingPid, startingPid, childPid]));
+
+      process.kill(servePid, "SIGKILL");
+      await switching;
+      const killedServePid = servePid;
+      await expect.poll(() => isPidAlive(killedServePid)).toBe(false);
+      servePid = null;
+      expect(JSON.parse((await cli("sessions")).stdout)).toEqual([]);
+      expect(isPidAlive(servingPid)).toBe(false);
+      expect(isPidAlive(startingPid)).toBe(false);
+      expect(isPidAlive(childPid)).toBe(false);
+    } finally {
+      for (const pid of [servePid, startingPid, childPid]) {
+        if (pid && isPidAlive(pid)) process.kill(pid, "SIGKILL");
+      }
+      await client.close().catch(() => {});
+    }
+  }, 20_000);
 
   it("logs msg -> effects transitions to stderr when SIMPLE_MCP_DEBUG=1 without polluting stdout or leaking secrets", async () => {
     const secretValue = "sk-super-secret-debug-token-99999";
