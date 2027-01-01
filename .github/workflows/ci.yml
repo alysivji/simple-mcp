@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Lets the version-bump workflow start CI on its PR (PRs opened with
+  # GITHUB_TOKEN don't trigger pull_request workflows).
+  workflow_dispatch:
 
 permissions:
   contents: read

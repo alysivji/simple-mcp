@@ -14,7 +14,7 @@ description: Maintainer-only. Use when cutting a new simple-mcp release to npm (
 - A new trusted publisher must publish successfully within 2 days, or it expires and has to be deleted and recreated. npm doesn't check the settings when they're saved; the first release is the test.
 - `release.yml` needs `permissions: id-token: write`, npm 11.5.1 or newer (checked in the workflow), and `repository.url` in `package.json` pointing at this repo (`git+https://github.com/alysivji/simple-mcp.git`, the form npm normalizes to). Don't rename `release.yml` without updating the trusted publisher.
 - Publishing access is set to "Require 2FA and disallow tokens".
-- Optional: `APP_ID` and `APP_PRIVATE_KEY` secrets, for the version-bump workflow (a GitHub App token, so CI runs on its PR). Without them, bump `version` in a normal PR.
+- The version-bump workflow uses the built-in `GITHUB_TOKEN`, with no GitHub App and no secrets. It needs the repo setting "Allow GitHub Actions to create and approve pull requests" (Settings → Actions → General), and it starts CI on its PR itself, because PRs opened with that token don't trigger `pull_request` workflows.
 
 ## Steps
 
@@ -27,7 +27,7 @@ description: Maintainer-only. Use when cutting a new simple-mcp release to npm (
    gh workflow run version-bump.yml -f bump_type=minor
    ```
 
-   It opens a `chore: bump version to vX.Y.Z` PR. Let CI pass, then merge it.
+   It opens a `chore: bump version to vX.Y.Z` PR that also updates the pinned versions in the README, and starts CI on it. Let CI pass, then merge it.
 5. **Run the Release workflow on `main`:**
 
    ```sh
