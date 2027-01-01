@@ -17,7 +17,7 @@
  * closes is terminated as soon as its start completes (acquisition can't be
  * interrupted half-way), so nothing that was spawned can outlive the actor.
  */
-import { Effect, Exit, type Fiber, Queue, Scope } from "effect";
+import { Cause, Effect, Exit, Queue, Scope } from "effect";
 import { writeCachedTools } from "../catalog/catalog.js";
 import { checkProfileSetup } from "../config/check.js";
 import {
@@ -198,7 +198,6 @@ export class McpServerActor {
 
   private readonly root: Scope.Closeable;
   private readonly mailbox: Queue.Queue<Msg>;
-  private readonly loopFiber: Fiber.Fiber<unknown>;
 
   constructor(serverName: string, initialConfig: McpServerConfig, opts?: McpServerActorOptions) {
     this.serverName = serverName;
@@ -214,8 +213,17 @@ export class McpServerActor {
 
     this.root = Effect.runSync(Scope.make());
     this.mailbox = Effect.runSync(Queue.unbounded<Msg>());
-    this.loopFiber = Effect.runSync(Effect.forkIn(this.runLoop(), this.root));
-    void this.loopFiber;
+    Effect.runSync(
+      Effect.forkIn(
+        Effect.onExit(this.runLoop(), (exit) => {
+          if (Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause)) {
+            log(`actor loop failed for ${this.serverName}: ${Cause.pretty(exit.cause)}`);
+          }
+          return Effect.void;
+        }),
+        this.root,
+      ),
+    );
   }
 
   get config(): McpServerConfig {
