@@ -19,7 +19,7 @@ Agents configure a single MCP server, `simple-mcp serve`, which exposes a small 
 
 | Tool | Purpose |
 | --- | --- |
-| `search_tools(query)` | Find tools across configured servers. Returns name (`server.tool`), a one-line summary, server, and active profile. |
+| `search_tools(query, server?, limit?)` | Find tools across configured servers (optional `server` filter; default limit 5, max 20). Returns name (`server.tool`), a one-line summary, server, and active profile. |
 | `describe_tool(name)` | Full input schema for one tool. |
 | `call_tool(name, arguments)` | Validate the arguments against the cached schema, then forward the call to the server's active profile. |
 | `use_profile(server, profile)` / `status()` | Read and change the active profile, subject to policy. |
@@ -51,7 +51,7 @@ Per upstream: `stopped → starting → ready → (idle timeout) → stopping �
 
 ### Search works from a cached catalog
 
-`search_tools` must not start upstreams. The gateway caches each server/profile's `tools/list` on disk (after first use, or via `simple-mcp index`), keyed by its launch definition, and refreshes the cache when the config changes. Matching starts as plain keyword/fuzzy matching on names and descriptions. No embeddings.
+`search_tools` must not start upstreams. The gateway caches each server/profile's `tools/list` on disk (after first use, or via `simple-mcp index`), keyed by its launch definition, and refreshes the cache when the config changes. Matching started as plain keyword matching and now uses a strategy-based BM25 search (`minisearch`) over tool/server metadata and input-schema parameters (see [ADR 008](008-tool-search-architecture.md)). No embeddings.
 
 ### Instructions are generated from config
 

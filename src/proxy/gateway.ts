@@ -7,13 +7,7 @@ import {
   ListToolsRequestSchema,
   type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
-import {
-  indexProfile,
-  readCachedTools,
-  type SearchCandidate,
-  searchCatalog,
-  validateToolArguments,
-} from "../catalog/catalog.js";
+import { indexProfile, readCachedTools, validateToolArguments } from "../catalog/catalog.js";
 import {
   CONFIG_REL_PATH,
   type Config,
@@ -28,11 +22,16 @@ import {
 import { envFilesKey, loadEnvFile, repoEnvPath } from "../config/env-file.js";
 import { formatSetupError, formatSetupErrors, type SetupError } from "../config/errors.js";
 import type { SessionTrackedUpstream } from "../runtime/sessions.js";
+import {
+  BM25SearchStrategy,
+  DEFAULT_SEARCH_LIMIT,
+  MAX_SEARCH_LIMIT,
+  SearchService,
+  type ToolDocument,
+  toToolDocument,
+} from "../search/index.js";
 import { version } from "../version.js";
 import { createServerSupervisor, type ServerSupervisor } from "./supervisor.js";
-
-const DEFAULT_SEARCH_LIMIT = 10;
-const MAX_SEARCH_LIMIT = 50;
 
 const GATEWAY_TOOLS: Tool[] = [
   {
@@ -45,6 +44,10 @@ const GATEWAY_TOOLS: Tool[] = [
         query: {
           type: "string",
           description: "Keywords to match against tool names and descriptions (empty lists all).",
+        },
+        server: {
+          type: "string",
+          description: "Optional logical server name to restrict search results to one server.",
         },
         limit: {
           type: "integer",
@@ -365,6 +368,7 @@ export function createGateway(
   }
 
   const indexing = new Set<string>();
+  const searchService = new SearchService(new BM25SearchStrategy());
   let closed = false;
   let reloadInFlight: Promise<ReloadNotice | null> | null = null;
   let reloadCount = 0;
@@ -679,12 +683,17 @@ export function createGateway(
             return decorate(errorText(formatSetupErrors(fileErrors)));
           }
           const query = typeof args.query === "string" ? args.query : "";
-          const candidates: SearchCandidate[] = [];
+          const serverFilter =
+            typeof args.server === "string" && args.server.trim() ? args.server.trim() : undefined;
+          const limit =
+            typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : undefined;
+          const documents: ToolDocument[] = [];
           const uncached: string[] = [];
           const stillIndexing: string[] = [];
 
           for (const [srvName, sup] of supervisors) {
             if (serverErrors[srvName]?.length) continue;
+            if (serverFilter && srvName !== serverFilter) continue;
             const { name: profName, profile } = sup.getActiveProfile();
             const key = `${srvName}:${profName}`;
             const tools = await readCachedTools(profile);
@@ -698,31 +707,31 @@ export function createGateway(
             }
             const usage = [sup.config.usage, profile.usage].filter(Boolean).join(" ") || undefined;
             for (const tool of tools) {
-              candidates.push({
-                server: srvName,
-                profile: profName,
-                ...(sup.config.description ? { serverDescription: sup.config.description } : {}),
-                ...(usage ? { usage } : {}),
-                tool,
-              });
+              documents.push(
+                toToolDocument({
+                  server: srvName,
+                  profile: profName,
+                  ...(sup.config.description ? { serverDescription: sup.config.description } : {}),
+                  ...(usage ? { usage } : {}),
+                  tool,
+                }),
+              );
             }
           }
 
-          const allResults = searchCatalog(candidates, query);
-          const rawLimit =
-            typeof args.limit === "number" && Number.isFinite(args.limit)
-              ? Math.floor(args.limit)
-              : DEFAULT_SEARCH_LIMIT;
-          const limit = Math.max(1, Math.min(MAX_SEARCH_LIMIT, rawLimit));
-          const truncated = allResults.length > limit;
-          const results = truncated ? allResults.slice(0, limit) : allResults;
+          const searchResponse = searchService.search(documents, query, {
+            ...(serverFilter ? { server: serverFilter } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          });
           const knownErrors = [...fileErrors, ...Object.values(serverErrors).flat()].map((e) =>
             formatSetupError(e),
           );
           return decorate(
             jsonText({
-              results,
-              ...(truncated ? { totalMatches: allResults.length, truncated: true } : {}),
+              results: searchResponse.results,
+              ...(searchResponse.truncated
+                ? { totalMatches: searchResponse.totalMatches, truncated: true }
+                : {}),
               ...(knownErrors.length > 0 ? { errors: knownErrors } : {}),
               ...(stillIndexing.length > 0
                 ? {

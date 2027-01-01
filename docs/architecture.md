@@ -77,7 +77,8 @@ flowchart LR
 | `src/config/schema.ts` | Generates `schema/v1.json` from the Zod schema for editor validation and `simple-mcp schema`. |
 | `src/config/init.ts` | Creates a commented starter `.simple-mcp/config.toml` (repo or `--global`) without overwriting existing files. |
 | `src/config/check.ts` | Offline validation for `simple-mcp check` across both global and repo configs (syntax, schema, unknown keys, missing env vars, remote URL/header rules, missing local commands) without making network requests, naming the file behind each problem. |
-| `src/catalog/catalog.ts` | Per-profile tool cache, keyed by a hash of unexpanded `{command, args, env}` (stdio) or `{url, headers}` (remote) so expanded secrets are never hashed. Keyword search. Minimal argument validation (required fields, basic types, enums). |
+| `src/catalog/catalog.ts` | Per-profile tool cache, keyed by a hash of unexpanded `{command, args, env}` (stdio) or `{url, headers}` (remote) so expanded secrets are never hashed. Minimal argument validation (required fields, basic types, enums). |
+| `src/search/` | Strategy-based tool search ([ADR 008](decisions/008-tool-search-architecture.md)): `ToolDocument` (indexing tool/server metadata and flattened input-schema parameter names/descriptions), `SearchStrategy` interface, `KeywordSearchStrategy` (baseline), `BM25SearchStrategy` (MiniSearch default), and `SearchService` (query normalization, exact-match prioritization, server filtering, bounded limits, deterministic tie-breaking, compact result formatting). |
 | `src/proxy/gateway.ts` | The 6 gateway tools, generated `instructions`, `server.tool` namespacing, per-server `source` and declared `settings` in `status`, runtime `configure` / `use_profile` overrides, and per-call live reload across both global/repo config and `.env` files (edits, additions, removals, and keeping last valid servers alive with an error prefix if either file becomes unparseable). |
 | `src/proxy/supervisor-core.ts` | The supervisor actor's brain ([ADR 004](decisions/004-actor-supervisor.md)): a pure `step(state, msg) → [state, effects]` that owns every lifecycle rule (lazy start, backoff, switch, live `configChanged`, `configBroken` preserving the active profile, idle stop, close). No I/O. |
 | `src/proxy/supervisor.ts` | The actor's runtime, built on Effect: a mailbox read one message at a time, with effects run as fibers. Validates target profile setup before switching (refusing switches to profiles with unset env vars or missing commands). Each upstream is acquired in its own scope, so closing always terminates its process tree. |
@@ -98,7 +99,7 @@ flowchart LR
 
 | Tool | What it does | Starts an upstream? |
 | --- | --- | --- |
-| `search_tools(query)` | Keyword search over the catalog. Returns `server.tool`, a summary, the active profile and `usage` notes. | No |
+| `search_tools(query, server?, limit?)` | BM25 search over the cached catalog (default `BM25SearchStrategy`, [ADR 008](decisions/008-tool-search-architecture.md)) with optional `server` filter and bounded results (default 5, max 20). Returns `server.tool`, a summary, the active profile and `usage` notes without full schemas. | No |
 | `describe_tool(name)` | Full input schema for one tool. | No |
 | `call_tool(name, arguments)` | Validate the arguments, then forward to the active profile. | Yes, on first use |
 | `use_profile(server, profile, settings?)` | Switch profile (and optionally apply declared setting overrides in one call). Refused if the profile has `agentSelectable: false` or a setting is secret/non-agent-settable. | Only if the server is already running |

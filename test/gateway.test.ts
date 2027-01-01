@@ -383,10 +383,15 @@ describe("gateway spike (0.3)", () => {
     }
   }, 20_000);
 
-  it("caps search_tools results by default and respects an explicit limit", async () => {
+  it("caps search_tools results by default (5), caps at 20, and supports server filtering", async () => {
     const profile = {
       command: process.execPath,
       args: fixtureArgs(profileFixture, "many-tools"),
+      agentSelectable: true,
+    };
+    const otherProfile = {
+      command: process.execPath,
+      args: fixtureArgs(mathFixture, "v1"),
       agentSelectable: true,
     };
     const prevCacheDir = process.env.SIMPLE_MCP_CACHE_DIR;
@@ -394,12 +399,19 @@ describe("gateway spike (0.3)", () => {
     try {
       await writeCachedTools(
         profile,
-        Array.from({ length: 15 }, (_, i) => ({
-          name: `tool_${i + 1}`,
+        Array.from({ length: 25 }, (_, i) => ({
+          name: `tool_${String(i + 1).padStart(2, "0")}`,
           description: `Browser action number ${i + 1}`,
           inputSchema: { type: "object", properties: {} },
         })),
       );
+      await writeCachedTools(otherProfile, [
+        {
+          name: "browser_math",
+          description: "Browser math helper",
+          inputSchema: { type: "object", properties: {} },
+        },
+      ]);
     } finally {
       if (prevCacheDir === undefined) delete process.env.SIMPLE_MCP_CACHE_DIR;
       else process.env.SIMPLE_MCP_CACHE_DIR = prevCacheDir;
@@ -416,28 +428,47 @@ default = "headless"
 [servers.chrome.profiles.headless]
 command = ${JSON.stringify(profile.command)}
 args = ${JSON.stringify(profile.args)}
+
+[servers.math]
+default = "v1"
+
+[servers.math.profiles.v1]
+command = ${JSON.stringify(otherProfile.command)}
+args = ${JSON.stringify(otherProfile.args)}
 `,
     );
 
     const client = await connectGateway("limit-agent");
     const def = JSON.parse(
       (await callGateway(client, "search_tools", { query: "browser" })).text,
-    ) as { results: unknown[]; totalMatches?: number; truncated?: boolean };
-    expect(def.results).toHaveLength(10);
-    expect(def.totalMatches).toBe(15);
+    ) as { results: { name: string }[]; totalMatches?: number; truncated?: boolean };
+    expect(def.results).toHaveLength(5);
+    expect(def.totalMatches).toBe(26);
     expect(def.truncated).toBe(true);
 
     const small = JSON.parse(
       (await callGateway(client, "search_tools", { query: "browser", limit: 3 })).text,
-    ) as { results: unknown[]; totalMatches?: number; truncated?: boolean };
+    ) as { results: { name: string }[]; totalMatches?: number; truncated?: boolean };
     expect(small.results).toHaveLength(3);
-    expect(small.totalMatches).toBe(15);
+    expect(small.totalMatches).toBe(26);
     expect(small.truncated).toBe(true);
 
-    const all = JSON.parse(
-      (await callGateway(client, "search_tools", { query: "browser", limit: 20 })).text,
-    ) as { results: unknown[]; totalMatches?: number; truncated?: boolean };
-    expect(all.results).toHaveLength(15);
-    expect(all.truncated).toBeUndefined();
+    const capped = JSON.parse(
+      (await callGateway(client, "search_tools", { query: "browser", limit: 50 })).text,
+    ) as { results: { name: string }[]; totalMatches?: number; truncated?: boolean };
+    expect(capped.results).toHaveLength(20);
+    expect(capped.totalMatches).toBe(26);
+    expect(capped.truncated).toBe(true);
+
+    const filtered = JSON.parse(
+      (await callGateway(client, "search_tools", { query: "browser", server: "math" })).text,
+    ) as { results: { name: string }[]; truncated?: boolean };
+    expect(filtered.results.map((r) => r.name)).toEqual(["math.browser_math"]);
+    expect(filtered.truncated).toBeUndefined();
+
+    // Searching with filters must not start any upstream server.
+    const st = JSON.parse((await callGateway(client, "status")).text);
+    expect(st.servers.chrome.state).toBe("stopped");
+    expect(st.servers.math.state).toBe("stopped");
   }, 20_000);
 });
