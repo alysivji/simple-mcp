@@ -1,6 +1,6 @@
 import {
   isSettingAgentSettable,
-  type Profile,
+  type McpProfile,
   type SettingDefinition,
   validateSettingValue,
 } from "./config.js";
@@ -564,7 +564,7 @@ function expandString(
  * Each arg remains a single argument (no shell splitting).
  */
 export function expandProfileTemplates(
-  profile: Profile,
+  profile: McpProfile,
   envOrOpts?: NodeJS.ProcessEnv | ExpandOptions,
 ): TemplateResolution {
   const opts = normalizeExpandOptions(envOrOpts);
@@ -720,8 +720,8 @@ export function expandProfileTemplates(
  * so resolved environment/secret values are never exposed.
  */
 export function sameLaunchSettings(
-  a: Profile,
-  b: Profile,
+  a: McpProfile,
+  b: McpProfile,
   envOrOptsA?: NodeJS.ProcessEnv | ExpandOptions,
   envOrOptsB?: NodeJS.ProcessEnv | ExpandOptions,
 ): boolean {

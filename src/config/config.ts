@@ -411,17 +411,17 @@ export const ConfigSchema = z
   })
   .describe("Root configuration for .simple-mcp/config.toml.");
 
-export type Profile = z.infer<typeof ProfileSchema>;
-export type McpProfile = Profile;
-export type LocalProfile = Profile & { command: string; url?: undefined };
-export type RemoteProfile = Profile & { url: string; command?: undefined };
+export type McpProfile = z.infer<typeof ProfileSchema>;
+export type Profile = McpProfile;
+export type LocalProfile = McpProfile & { command: string; url?: undefined };
+export type RemoteProfile = McpProfile & { url: string; command?: undefined };
 
-export function isRemoteProfile(profile: Profile): profile is RemoteProfile {
+export function isRemoteProfile(profile: McpProfile): profile is RemoteProfile {
   return profile.url !== undefined;
 }
 
-export type ServerConfig = z.infer<typeof ServerSchema>;
-export type McpServerConfig = ServerConfig;
+export type McpServerConfig = z.infer<typeof ServerSchema>;
+export type ServerConfig = McpServerConfig;
 export type Config = z.infer<typeof ConfigSchema>;
 
 export type ResolveConfigOptions = {
@@ -830,7 +830,7 @@ export async function loadConfigLenient(
     };
   }
 
-  const validServers: Record<string, ServerConfig> = {};
+  const validServers: Record<string, McpServerConfig> = {};
   const serverErrors: Record<string, SetupError[]> = {};
 
   if (rawServers && typeof rawServers === "object") {
@@ -877,7 +877,7 @@ export function mergeLayeredConfigs(
   serverSources: Record<string, ServerSource>;
   replacedServers: ReplacedServer[];
 } {
-  const servers: Record<string, ServerConfig> = { ...globalConfig.config.servers };
+  const servers: Record<string, McpServerConfig> = { ...globalConfig.config.servers };
   const serverSources: Record<string, ServerSource> = {};
   const serverErrors: Record<string, SetupError[]> = {};
   const replacedServers: ReplacedServer[] = [];
@@ -1016,7 +1016,7 @@ export async function loadConfig(path: string, opts?: LoadConfigOptions): Promis
   return loaded.config;
 }
 
-export function getServer(config: Config, name: string): ServerConfig {
+export function getServer(config: Config, name: string): McpServerConfig {
   const server = config.servers[name];
   if (!server) {
     const known = Object.keys(config.servers).join(", ") || "(none)";

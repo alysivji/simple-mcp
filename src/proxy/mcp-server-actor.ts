@@ -17,7 +17,7 @@
  * closes is terminated as soon as its start completes (acquisition can't be
  * interrupted half-way), so nothing that was spawned can outlive the actor.
  */
-import { Cause, Effect, Exit, Queue, Scope } from "effect";
+import { Effect, Exit, Queue, Scope } from "effect";
 import { writeCachedTools } from "../catalog/catalog.js";
 import { checkProfileSetup } from "../config/check.js";
 import {
@@ -213,17 +213,7 @@ export class McpServerActor {
 
     this.root = Effect.runSync(Scope.make());
     this.mailbox = Effect.runSync(Queue.unbounded<Msg>());
-    Effect.runSync(
-      Effect.forkIn(
-        Effect.onExit(this.runLoop(), (exit) => {
-          if (Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause)) {
-            log(`actor loop failed for ${this.serverName}: ${Cause.pretty(exit.cause)}`);
-          }
-          return Effect.void;
-        }),
-        this.root,
-      ),
-    );
+    this.startActorLoop();
   }
 
   get config(): McpServerConfig {
@@ -704,6 +694,10 @@ export class McpServerActor {
     }
     this.core = toCoreConfig(this.serverName, pending.config);
     return { type: "configChanged", id: msg.id, config: this.core, changedProfiles };
+  }
+
+  private startActorLoop(): void {
+    Effect.runSync(Effect.forkIn(this.runLoop(), this.root));
   }
 
   private runLoop(): Effect.Effect<never> {

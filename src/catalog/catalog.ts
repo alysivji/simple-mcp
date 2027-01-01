@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { type Config, cacheDir, type Profile } from "../config/config.js";
+import { type Config, cacheDir, type McpProfile } from "../config/config.js";
 import {
   type ConnectOptions,
   connectUpstream,
@@ -26,7 +26,7 @@ export type CachedCatalog = {
 };
 
 /** Deterministic hash of a profile's launch definition (unexpanded). */
-export function profileCacheKey(profile: Profile): string {
+export function profileCacheKey(profile: McpProfile): string {
   if (profile.url !== undefined) {
     const sortedHeaders = profile.headers
       ? Object.fromEntries(Object.entries(profile.headers).sort(([a], [b]) => a.localeCompare(b)))
@@ -48,11 +48,11 @@ export function profileCacheKey(profile: Profile): string {
   return createHash("sha256").update(payload).digest("hex").slice(0, 16);
 }
 
-export function cacheFilePath(profile: Profile): string {
+export function cacheFilePath(profile: McpProfile): string {
   return join(cacheDir(), `${profileCacheKey(profile)}.json`);
 }
 
-export async function readCachedTools(profile: Profile): Promise<Tool[] | null> {
+export async function readCachedTools(profile: McpProfile): Promise<Tool[] | null> {
   try {
     const raw = await readFile(cacheFilePath(profile), "utf8");
     const parsed = JSON.parse(raw) as CachedCatalog;
@@ -63,7 +63,7 @@ export async function readCachedTools(profile: Profile): Promise<Tool[] | null> 
   }
 }
 
-export async function writeCachedTools(profile: Profile, tools: Tool[]): Promise<void> {
+export async function writeCachedTools(profile: McpProfile, tools: Tool[]): Promise<void> {
   const dir = cacheDir();
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const entry: CachedCatalog = {
@@ -78,7 +78,7 @@ export async function writeCachedTools(profile: Profile, tools: Tool[]): Promise
 
 export async function indexProfile(
   name: string,
-  profile: Profile,
+  profile: McpProfile,
   connectOpts?: ConnectOptions,
 ): Promise<Tool[]> {
   const upstream = await connectUpstream(name, profile, connectOpts);
