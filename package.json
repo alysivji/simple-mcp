@@ -1,14 +1,32 @@
 {
-  "name": "@alysivji/simple-mcp",
-  "version": "0.1.0",
-  "private": true,
+  "name": "@simple-mcp/cli",
+  "version": "0.0.1",
   "description": "MCP configuration made easy and dynamic. Set up your MCP servers once, use them in every agent, and change them without restarting.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/alysivji/simple-mcp"
+  },
+  "bugs": {
+    "url": "https://github.com/alysivji/simple-mcp/issues"
+  },
+  "homepage": "https://github.com/alysivji/simple-mcp#readme",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "mcp-gateway",
+    "claude-code",
+    "codex",
+    "cli"
+  ],
   "type": "module",
   "bin": {
-    "simple-mcp": "./dist/cli/main.js"
+    "simple-mcp": "dist/cli/main.js"
   },
   "files": [
-    "dist"
+    "dist/**/*.js",
+    "LICENSE",
+    "README.md"
   ],
   "engines": {
     "node": ">=22"
@@ -21,7 +39,9 @@
     "lint": "biome check .",
     "format": "biome check --write .",
     "check": "npm run lint && npm run typecheck && npm run build && npm test",
-    "main": "npm run build --silent && node dist/cli/main.js"
+    "main": "npm run build --silent && node dist/cli/main.js",
+    "pack:check": "npm pack --dry-run",
+    "prepack": "npm run build"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.3",
@@ -36,5 +56,7 @@
     "typescript": "7.1.2",
     "vitest": "5.1.2"
   },
-  "license": "MIT"
+  "publishConfig": {
+    "access": "public"
+  }
 }

@@ -14,6 +14,7 @@ Read `AGENTS.md` first for the project rules. Read `docs/architecture.md` for ho
 - `npm run format` applies Biome fixes.
 - `npm run main -- <args>` builds, then runs the CLI: for example `npm run main -- --help`.
 - `npm link` puts `simple-mcp` on your PATH, for trying it in a real agent.
+- To test the package as users install it (`npx -y @simple-mcp/cli`) against a throwaway local registry, use the `simple-mcp-sandbox` skill.
 - Tests run the **built** CLI (`dist/cli/main.js`). Several suites call `npm run build` in `beforeAll`. If you run the CLI by hand, rebuild first.
 
 ## Running things locally

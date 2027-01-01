@@ -1,0 +1,14 @@
+{
+  "name": "@sandbox/hello-mcp",
+  "version": "0.0.0",
+  "description": "Sandbox-only hello-world MCP server for simple-mcp release rehearsals. Never publish to npmjs.",
+  "private": false,
+  "type": "module",
+  "bin": { "hello-mcp": "server.js" },
+  "files": ["server.js"],
+  "publishConfig": { "registry": "http://127.0.0.1:4873/" },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "zod": "4.6.7"
+  }
+}

@@ -1,0 +1,26 @@
+# Sandbox-only registry. Packages under @simple-mcp and @sandbox are served
+# only from this registry (never proxied), so the real npm versions can't
+# shadow what you just published. Everything else is proxied from npmjs.
+storage: ./storage
+auth:
+  htpasswd:
+    file: ./htpasswd
+    max_users: 1000
+uplinks:
+  npmjs:
+    url: https://registry.npmjs.org/
+packages:
+  "@simple-mcp/*":
+    access: $all
+    publish: $all
+    unpublish: $all
+  "@sandbox/*":
+    access: $all
+    publish: $all
+    unpublish: $all
+  "**":
+    access: $all
+    publish: $authenticated
+    proxy: npmjs
+listen: 127.0.0.1:4873
+log: { type: file, path: ./verdaccio.log, level: warn }
