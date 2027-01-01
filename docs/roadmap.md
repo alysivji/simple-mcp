@@ -96,6 +96,13 @@ Found by walking a new user through install → setup → add → check → swit
 - [ ] Optional smoke call in `test` to prove the thing behind the server (browser, dev server) is reachable.
 - [x] `--help` prints the npx cache path in USAGE; show `simple-mcp <command>` instead.
 
+### 1.5 — Config-write and catalog correctness
+
+Land these as two focused PRs, starting with config-write safety.
+
+- [ ] **Protect config edits during apply and rollback.** A file can change after the batch's initial preview check. Recheck each target before replacing it. On partial failure, restore a file only if it still contains the version simple-mcp wrote, and report which files were restored or need manual recovery, with backup locations. Add deterministic tests for an edit between preflight and write, a later write failure, and an edit to an already-written file before rollback. Refresh the architecture's config-write description.
+- [ ] **Tie catalog data and validation to the execution context.** Identical profile templates can resolve to different upstreams and currently share a cache slot. Isolate incompatible catalogs without storing resolved secrets, publish cache updates atomically, and preserve offline search and describe. Perform authoritative validation against the upstream generation selected to execute the call. Add fixture tests for different resolved launches sharing a template, a profile switch between catalog lookup and dispatch, and readers observing only complete cache entries during writes. Align the roadmap's search limits and the architecture's catalog description with the implementation.
+
 **Release criterion:** a developer can add one simple-mcp entry per repo in Claude Code, Codex, or `agy`, author `.simple-mcp/config.toml` with schema/CLI/skill support, reach Tilt and Chrome through search, switch profiles or edit the config without restarting the agent, and get actionable errors when setup is broken. Automated tests use fixtures only; live Tilt, Chrome, and agent runs stay opt-in.
 
 ## Later
@@ -105,7 +112,7 @@ Found by walking a new user through install → setup → add → check → swit
 Keep upstream servers running after an agent session ends so open Chrome pages survive an agent restart and there is no second cold start. When a new session starts, reconnect to a running server if its final launch settings (including resolved environment variables) are unchanged, or start a new one if they changed.
 
 Needs its own ADR. Open design questions to settle:
-- What owns the upstream processes in the background.
+- Define a lifecycle contract for serving upstreams, background indexers, and single-server mode. Specify who owns cancellation, PID recording, and cleanup before adding persistent processes.
 - Whether two sessions may share one server (for example, the same Chrome tabs).
 - When unused servers stop.
 - How a person inspects and stops them.
