@@ -11,6 +11,7 @@ import {
 } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { stringify as stringifyToml } from "smol-toml";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { writeCachedTools } from "../src/catalog/catalog.js";
 import { isPidAlive } from "../src/runtime/sessions.js";
 
 const run = promisify(execFile);
@@ -380,5 +381,63 @@ describe("gateway spike (0.3)", () => {
       forceKill(gcPid);
       external.kill("SIGKILL");
     }
+  }, 20_000);
+
+  it("caps search_tools results by default and respects an explicit limit", async () => {
+    const profile = {
+      command: process.execPath,
+      args: fixtureArgs(profileFixture, "many-tools"),
+      agentSelectable: true,
+    };
+    const prevCacheDir = process.env.SIMPLE_MCP_CACHE_DIR;
+    process.env.SIMPLE_MCP_CACHE_DIR = env.SIMPLE_MCP_CACHE_DIR;
+    try {
+      await writeCachedTools(
+        profile,
+        Array.from({ length: 15 }, (_, i) => ({
+          name: `tool_${i + 1}`,
+          description: `Browser action number ${i + 1}`,
+          inputSchema: { type: "object", properties: {} },
+        })),
+      );
+    } finally {
+      if (prevCacheDir === undefined) delete process.env.SIMPLE_MCP_CACHE_DIR;
+      else process.env.SIMPLE_MCP_CACHE_DIR = prevCacheDir;
+    }
+
+    await writeFile(
+      configPath,
+      `
+version = 1
+
+[servers.chrome]
+default = "headless"
+
+[servers.chrome.profiles.headless]
+command = ${JSON.stringify(profile.command)}
+args = ${JSON.stringify(profile.args)}
+`,
+    );
+
+    const client = await connectGateway("limit-agent");
+    const def = JSON.parse(
+      (await callGateway(client, "search_tools", { query: "browser" })).text,
+    ) as { results: unknown[]; totalMatches?: number; truncated?: boolean };
+    expect(def.results).toHaveLength(10);
+    expect(def.totalMatches).toBe(15);
+    expect(def.truncated).toBe(true);
+
+    const small = JSON.parse(
+      (await callGateway(client, "search_tools", { query: "browser", limit: 3 })).text,
+    ) as { results: unknown[]; totalMatches?: number; truncated?: boolean };
+    expect(small.results).toHaveLength(3);
+    expect(small.totalMatches).toBe(15);
+    expect(small.truncated).toBe(true);
+
+    const all = JSON.parse(
+      (await callGateway(client, "search_tools", { query: "browser", limit: 20 })).text,
+    ) as { results: unknown[]; totalMatches?: number; truncated?: boolean };
+    expect(all.results).toHaveLength(15);
+    expect(all.truncated).toBeUndefined();
   }, 20_000);
 });
