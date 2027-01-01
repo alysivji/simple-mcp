@@ -89,6 +89,7 @@ Read `AGENTS.md` first for the project rules. Read `docs/architecture.md` for ho
 
 ### Tests
 
+- **Spawned CLI and `serve` processes must get the isolated home.** `test/setup.ts` sets `SIMPLE_MCP_HOME` in the test process, but `getDefaultEnvironment()` only copies a short allowlist (HOME, PATH, …). A child built from it reads the real `~/.simple-mcp/config.toml`, and tests fail only on machines that have one (a gateway test saw 3 tools instead of 1). Always add `SIMPLE_MCP_HOME: process.env.SIMPLE_MCP_HOME as string` to child envs.
 - **Background indexing launches extra upstream instances.** `serve` indexes uncached profiles on startup, which spawns the fixture again. Any test that reads a PID file written by a fixture must run `simple-mcp index` first, or the indexing copy overwrites the file.
 - **Poll, don't sleep.** Use `expect.poll`, and give it a realistic timeout. The default 1s fits only one or two CLI spawns under load. Give tests that spawn several CLI processes a per-test timeout, for example `}, 20_000);`.
 - **Put the observed state in failure messages** (for example the last session record) so CI failures can be diagnosed from the log.
@@ -104,6 +105,18 @@ Read `AGENTS.md` first for the project rules. Read `docs/architecture.md` for ho
 
 ### Tooling
 - **Biome also formats Markdown,** except in `docs/`, `.agents/` and `.claude/` (Biome follows the symlink), which `biome.json` excludes. It would insert a blank line inside skill frontmatter and break it. Run `npm run format` after editing README or other root-level Markdown.
+
+### CLI output
+
+- **Errors have two audiences.** `formatSetupError(err)` is the agent text (gateway tools, `check --json`, `status`); `formatSetupError(err, "user")` is for CLI text and uses `userFix`. Throw `setupFailure(err)` rather than `new Error(formatSetupError(err))` so the CLI can re-render it for a person. Keep `--json` on the agent wording: tests assert it matches the gateway.
+- **Formatters take a `Style`** (`src/config/style.ts`). Pass `terminalStyle()` only from `src/cli/main.ts`; tests and `--json` use `plainStyle`, so output assertions never see escape codes. Use basic ANSI colours only, so light and dark terminal themes both work.
+- **Command errors print without stacks** (`withPlainErrors` in `main.ts`). Use `SIMPLE_MCP_DEBUG=1` to see the stack.
+
+### Walking through the published package
+
+- **`SIMPLE_MCP_HOME` does not sandbox agent configs.** `setup` and `install` write to `~/.claude.json` and `~/.codex/config.toml` regardless. And an agent launched normally runs `serve` without your override, so servers imported into a temp home are invisible to it. To practise setup end to end, either use the real home (with the user's consent; setup writes backups under `~/.simple-mcp/backups/`) or stick to `init`/`add`/`check`/`test`.
+- **In zsh, `B="node …/main.js"; $B test` fails** ("no such file or directory"): zsh does not split unquoted variables. Use a function: `B() { node …/dist/cli/main.js "$@"; }`.
+- **`claude mcp list` shows only the current folder's servers** (user scope plus local scope for the cwd). Folder-specific ("local") servers for other folders live under `projects["<path>"].mcpServers` in `~/.claude.json`.
 
 ### TypeScript
 

@@ -19,6 +19,7 @@ Use this skill whenever a user asks to configure MCP servers for a repository, d
    simple-mcp list            # see active config files and server sources
    ```
    `init` creates a starter config with comments and the `#:schema` header, and never overwrites an existing file. `add` previews the diff, preserves comments and `${VAR}` templates, rejects literal secrets in `--header` or query params, and asks before writing.
+   `add` only creates **new** servers. To add a second profile to an existing server (for example `headless` next to `my-chrome`), or to rename a profile or change `default`, edit the TOML directly. Back up the file first and show the user the diff.
 
 2. **Read the exact schema before editing:**
    ```sh
@@ -36,6 +37,8 @@ Use this skill whenever a user asks to configure MCP servers for a repository, d
    - Keep committed files portable and secret-free: never hardcode secrets or machine-specific paths.
    - Declare configurable settings under `[servers.<name>.settings.<key>]` (`description`, `env`, `default`, `type`, `allowed`, `secret`, `agentSettable`) and reference them as `${settings.<key>}` in profile `args`, `env`, `url`, and `headers`. Agent-settable settings are allowed in a remote `url`'s path or query, never its scheme, host, or port.
    - Use `secret = true` for tokens/passwords (blocks agent access and always redacts).
+   - Give every server and profile a `description`. Agents read them to pick a server and profile, and `check` nudges about missing ones. Name profiles after what they do (`headless`, `my-chrome`, `main`), not `default`, and make the safe, isolated option the default.
+   - Turn literal values that vary per machine (ports, URLs) into declared settings with a `default`, so they can be changed with `env set`, `set`, or `configure` without editing the file.
    - `${VAR}` and `${VAR:-default}` also work in profile `args`, `env`, `url`, and `headers` and resolve from `process.env`, repo `.simple-mcp/.env`, and global `~/.simple-mcp/.env`. Templates are not expanded in `command`.
 
 4. **Declare settings and secrets cleanly:**
@@ -62,9 +65,17 @@ Use this skill whenever a user asks to configure MCP servers for a repository, d
    ```
    Use `simple-mcp check --json` when you want structured output. Fix every reported error and re-run until `simple-mcp check` prints `OK`.
 
+6. **Start each server once:**
+   ```sh
+   simple-mcp test                      # every server and profile
+   simple-mcp test <server> --profile <p>
+   simple-mcp test --json               # structured; exits 1 if any profile fails
+   ```
+   `test` starts each profile, lists its tools, stops it, and shows each setting's resolved value and source. It catches what `check` cannot, such as a misspelled npm package (`check` only sees that `npx` exists). It proves simple-mcp can start and talk to the server, not that what the server talks to is reachable: Chrome DevTools and Tilt only connect to the browser or Tilt on their first tool call. A wrong port shows up on a real call, not in `test`.
+
 ## Handling setup errors
 
-When `simple-mcp check`, `status`, or a gateway tool returns a `SIMPLE-MCP SETUP ERROR`:
+When `simple-mcp check`, `test`, `status`, or a gateway tool reports a setup error (`SIMPLE-MCP SETUP ERROR` in gateway tools and `--json`; `Error: … is not set up correctly` in CLI text, which leads with commands for the person to run):
 - **Stop and tell the user first:** explain what is wrong (using the error's `Problem`, `Where`, and `Fix` lines) and your proposed fix **before** editing `.simple-mcp/config.toml`.
 - **Never work around it:** do not silently switch to another profile or fall back to a different tool to bypass a broken config.
 - **Do not retry:** retrying the same call will not fix a setup error.
@@ -79,6 +90,7 @@ Once the user agrees (or when the user asked you to repair the config), use the 
   - If the setting is agent-settable and you know the value, call `configure(server, settings)` (or `use_profile(server, profile, settings)`). Otherwise ask the user for it.
   - If the setting is a secret (`secret = true`), never ask the user to pass it in a tool call — tell them to run `simple-mcp env set <VAR>=<value> [--global]` (or export it in their shell).
 - **Invalid setting (`invalid_setting`):**
+  - The error says where the bad value came from (shell, repo `.env`, global `.env`, runtime override, or config default). Fix it there: a bad shell value keeps winning over `.env` files until the user unsets it.
   - If the setting is agent-settable, call `configure(server, settings)` with a valid value matching its `type` (`string`, `integer`, `boolean`) and `allowed` list.
   - Otherwise tell the user to update the env var in `.simple-mcp/.env`, `~/.simple-mcp/.env`, or their shell.
 - **Missing environment variable (`missing_env_var`):**
@@ -87,6 +99,7 @@ Once the user agrees (or when the user asked you to repair the config), use the 
     1. Which variable name is missing and which profile needs it.
     2. To run `simple-mcp env set <VAR>=<value>` (or `--global` for `~/.simple-mcp/.env`; reloads automatically without restarting), or set it in their shell and restart the agent.
 - **Command not found (`command_not_found`):** Check for a typo in `command`. If the executable is simply not installed, tell the user what to install.
+- **npm package not found:** fix the package name or version in the profile's `args`, then run `simple-mcp test <server>`.
 - **Server failed to start or tool returned an error with default fallback:** Read the reported stderr lines, active profile, and any variables that fell back to defaults. Fix wrong flags in `.simple-mcp/config.toml`, or tell the user what external service/variable needs attention (for example, `TILT_PORT`).
 
 ## Reloads vs. restarts

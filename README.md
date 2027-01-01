@@ -73,6 +73,8 @@ simple-mcp add deepwiki --global --url https://mcp.deepwiki.com/mcp
 simple-mcp add github --global --url https://api.githubcopilot.com/mcp/ --header 'Authorization: Bearer ${GITHUB_PERSONAL_ACCESS_TOKEN}'
 ```
 
+`simple-mcp add` creates new servers only. To add another profile to an existing server (for example `headless` next to `my-chrome`), rename a profile, or change the `default`, edit the TOML directly, then run `simple-mcp check` and `simple-mcp test`.
+
 `simple-mcp add --url` rejects literal secrets in `--header` or query parameters — pass a `${VAR}` template in single quotes instead and save the value with `simple-mcp env set` (you can declare `[servers.<name>.settings.<key>]` afterwards by editing the TOML).
 
 Or start from the Tilt + Chrome example in [examples/config.toml](examples/config.toml).
