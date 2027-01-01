@@ -3,10 +3,10 @@ import { lstat, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { version } from "../version.js";
-import { ConfigSchema, globalConfigPath } from "./config.js";
+import { ConfigSchema, findGitRoot, globalConfigPath } from "./config.js";
 import { globalEnvPath, planEnvFileUpdate } from "./env-file.js";
 import { formatSafeParseError } from "./errors.js";
-import { STARTER_CONFIG } from "./init.js";
+import { newConfigWithServers, starterConfig } from "./init.js";
 import {
   buildServeEntry,
   editCodexTable,
@@ -28,7 +28,7 @@ import {
   hasChanges,
   type PlannedFileChange,
 } from "./safe-write.js";
-import { extractTemplateVarNames } from "./templates.js";
+import { extractTemplateVarNames, isValidEnvName } from "./templates.js";
 
 export interface DiscoveredServer {
   name: string;
@@ -36,6 +36,8 @@ export interface DiscoveredServer {
   scope: "user" | "local";
   directory?: string;
   folderExists?: boolean;
+  /** Git repository root containing `directory`, when the folder is inside a git repo. */
+  repoRoot?: string;
   configPath: string;
   transport: "stdio" | "remote" | "unsupported";
   command?: string;
@@ -124,6 +126,7 @@ function parseServerEntry(
     scope: "user" | "local";
     directory?: string;
     folderExists?: boolean;
+    repoRoot?: string;
     configPath: string;
   },
 ): DiscoveredServer {
@@ -133,6 +136,7 @@ function parseServerEntry(
     scope: meta.scope,
     ...(meta.directory !== undefined ? { directory: meta.directory } : {}),
     ...(meta.folderExists !== undefined ? { folderExists: meta.folderExists } : {}),
+    ...(meta.repoRoot !== undefined ? { repoRoot: meta.repoRoot } : {}),
     configPath: meta.configPath,
     args: [],
     env: {},
@@ -408,6 +412,7 @@ function discoverJsonAgentServers(
     for (const [projectPath, proj] of Object.entries(raw.projects)) {
       if (isRecord(proj) && isRecord(proj.mcpServers)) {
         const folderExists = existsSync(projectPath);
+        const repoRoot = folderExists ? findGitRoot(projectPath) : undefined;
         for (const [name, entry] of Object.entries(proj.mcpServers)) {
           if (name === "simple-mcp") {
             continue;
@@ -418,6 +423,7 @@ function discoverJsonAgentServers(
               scope: "local",
               directory: projectPath,
               folderExists,
+              ...(repoRoot ? { repoRoot } : {}),
               configPath,
             }),
           );
@@ -536,10 +542,18 @@ export interface ConvertedServer {
   extractedSecrets: Record<string, string>;
   /** All `${VAR}` names referenced by this server (created or pre-existing). */
   referencedEnvVars: string[];
+  /**
+   * Non-secret literal env values (such as `TILT_PORT = "10350"`) that are written as
+   * declared settings with that default, keyed by setting name. `env` keeps the literal
+   * so existing configs can be compared; rendering swaps in `${settings.<key>}`.
+   */
+  settings: Record<string, { env: string; default: string }>;
 }
 
 export interface PlannedServerImport {
   name: string;
+  /** Server description written to the config (suggested, or supplied by the user). */
+  description: string;
   targetPath: string;
   scope: "global" | "repo";
   directory?: string;
@@ -548,11 +562,20 @@ export interface PlannedServerImport {
   alreadyInConfig: boolean;
 }
 
+export type UnimportedKind =
+  /** Folder-specific server whose folder no longer exists. Never imported. */
+  | "stale"
+  /** Folder-specific server left in the agent (skipped, or could not go where asked). */
+  | "folder"
+  /** Anything else: unsupported, conflicting, or already in simple-mcp with other settings. */
+  | "other";
+
 export interface UnimportedServer {
   name: string;
   harness: HarnessName;
   scope: "user" | "local";
   directory?: string;
+  kind: UnimportedKind;
   reason: string;
 }
 
@@ -772,6 +795,7 @@ export function convertDiscoveredServer(
 
   // Convert env
   const convertedEnv: Record<string, string> = {};
+  const settings: ConvertedServer["settings"] = {};
   for (const [k, v] of Object.entries(server.env)) {
     const existingVars = extractTemplateVarNames(v);
     if (existingVars.length > 0) {
@@ -781,6 +805,10 @@ export function convertDiscoveredServer(
     }
     if (isHarmlessEnvValue(k, v)) {
       convertedEnv[k] = v;
+      if (isValidEnvName(k)) {
+        settings[allocateSettingKey(k, server.name, settings)] = { env: k, default: v };
+        referenced.add(k);
+      }
       continue;
     }
     const baseName = toEnvVarName(k);
@@ -812,7 +840,60 @@ export function convertDiscoveredServer(
     createdEnvVars: [...created].sort(),
     extractedSecrets,
     referencedEnvVars: [...referenced].sort(),
+    settings,
   };
+}
+
+/** `TILT_PORT` on server `tilt` becomes setting `port`; other names are lowercased. */
+function allocateSettingKey(
+  envKey: string,
+  serverName: string,
+  taken: Record<string, unknown>,
+): string {
+  const lower = envKey.toLowerCase();
+  const prefix = `${serverName.toLowerCase().replace(/[^a-z0-9]+/g, "_")}_`;
+  const stripped = lower.startsWith(prefix) ? lower.slice(prefix.length) : lower;
+  let base = (stripped || lower).replace(/[^a-z0-9_]+/g, "_");
+  if (!/^[a-z_]/.test(base)) base = `_${base}`;
+  let key = base;
+  for (let i = 2; Object.hasOwn(taken, key); i++) key = `${base}_${i}`;
+  return key;
+}
+
+/** Profile name for imported servers. Setup can't tell what a profile is for, only where it came from. */
+export const IMPORTED_PROFILE = "imported";
+
+const AGENT_LABELS: Record<HarnessName, string> = {
+  "claude-code": "Claude Code",
+  codex: "Codex",
+  agy: "Antigravity",
+};
+
+export function agentLabel(harness: HarnessName): string {
+  return AGENT_LABELS[harness];
+}
+
+/** Known packages get a real description; anything else gets an honest placeholder. */
+const KNOWN_PACKAGE_DESCRIPTIONS: ReadonlyArray<[RegExp, string]> = [
+  [/^chrome-devtools-mcp(?:@|$)/, "Chrome browser automation and debugging"],
+  [/^@0xbigboss\/tilt-mcp(?:@|$)/, "Tilt dev environment: resources, status and logs"],
+];
+
+export function suggestServerDescription(
+  server: Pick<ConvertedServer, "name" | "command" | "args">,
+): string {
+  const words = [server.command, ...server.args];
+  for (const word of words) {
+    for (const [re, description] of KNOWN_PACKAGE_DESCRIPTIONS) {
+      if (re.test(word)) return description;
+    }
+  }
+  return `${server.name} MCP server (imported by setup; describe what it is for)`;
+}
+
+function importedProfileDescription(sources: readonly DiscoveredServer[]): string {
+  const agents = [...new Set(sources.map((s) => agentLabel(s.harness)))];
+  return `As configured in ${agents.join(" and ")} before simple-mcp setup`;
 }
 
 function sameRawDiscoveredServer(a: DiscoveredServer, b: DiscoveredServer): boolean {
@@ -861,25 +942,44 @@ function formatTomlKey(key: string): string {
   return /^[A-Za-z0-9_-]+$/.test(key) ? key : JSON.stringify(key);
 }
 
-function renderConvertedServerBlock(server: ConvertedServer): string {
+function renderConvertedServerBlock(imp: PlannedServerImport): string {
+  const server = imp.converted;
   const serverKey = formatTomlKey(server.name);
+  const profileKey = `[servers.${serverKey}.profiles.${IMPORTED_PROFILE}]`;
   const lines: string[] = [
     `[servers.${serverKey}]`,
-    'default = "default"',
+    `description = ${JSON.stringify(imp.description)}`,
+    `default = ${JSON.stringify(IMPORTED_PROFILE)}`,
     ...(server.startTimeout !== undefined ? [`startTimeout = ${server.startTimeout}`] : []),
-    "",
-    `[servers.${serverKey}.profiles.default]`,
-    `command = ${JSON.stringify(server.command)}`,
   ];
+  const settingByEnv = new Map<string, string>();
+  for (const [key, setting] of Object.entries(server.settings)) {
+    settingByEnv.set(setting.env, key);
+    lines.push(
+      "",
+      `[servers.${serverKey}.settings.${formatTomlKey(key)}]`,
+      `description = ${JSON.stringify(`Sets ${setting.env}. Override with the ${setting.env} environment variable or at runtime.`)}`,
+      `env = ${JSON.stringify(setting.env)}`,
+      `default = ${JSON.stringify(setting.default)}`,
+    );
+  }
+  lines.push(
+    "",
+    profileKey,
+    `description = ${JSON.stringify(importedProfileDescription(imp.sources))}`,
+    `command = ${JSON.stringify(server.command)}`,
+  );
   if (server.args.length > 0) {
     lines.push(`args = [${server.args.map((a) => JSON.stringify(a)).join(", ")}]`);
   }
   const envEntries = Object.entries(server.env).sort(([a], [b]) => a.localeCompare(b));
   if (envEntries.length > 0) {
     lines.push("");
-    lines.push(`[servers.${serverKey}.profiles.default.env]`);
+    lines.push(`[servers.${serverKey}.profiles.${IMPORTED_PROFILE}.env]`);
     for (const [k, v] of envEntries) {
-      lines.push(`${formatTomlKey(k)} = ${JSON.stringify(v)}`);
+      const settingKey = settingByEnv.get(k);
+      const value = settingKey ? `\${settings.${settingKey}}` : v;
+      lines.push(`${formatTomlKey(k)} = ${JSON.stringify(value)}`);
     }
   }
   return `${lines.join("\n")}\n`;
@@ -903,10 +1003,15 @@ function readExistingProfile(
   const args = Array.isArray(profile.args)
     ? profile.args.filter((a): a is string => typeof a === "string")
     : [];
+  const declared = isRecord(entry.settings) ? entry.settings : {};
   const env: Record<string, string> = {};
   if (isRecord(profile.env)) {
     for (const [k, v] of Object.entries(profile.env)) {
-      if (typeof v === "string") env[k] = v;
+      if (typeof v !== "string") continue;
+      // Setup writes imported literals as `${settings.<key>}` with the literal as default.
+      const ref = /^\$\{settings\.([A-Za-z0-9_-]+)\}$/.exec(v);
+      const setting = ref?.[1] ? declared[ref[1]] : undefined;
+      env[k] = isRecord(setting) && typeof setting.default === "string" ? setting.default : v;
     }
   }
   const startTimeout = typeof entry.startTimeout === "number" ? entry.startTimeout : undefined;
@@ -921,6 +1026,7 @@ function readExistingProfile(
       createdEnvVars: [],
       extractedSecrets: {},
       referencedEnvVars: [],
+      settings: {},
     },
   };
 }
@@ -935,6 +1041,8 @@ export async function planServerConversions(options: {
   env?: NodeJS.ProcessEnv;
   servers: readonly DiscoveredServer[];
   folderPlacements?: Readonly<Record<string, FolderPlacement>>;
+  /** Server descriptions keyed by server name; missing ones get `suggestServerDescription`. */
+  descriptions?: Readonly<Record<string, string>>;
 }): Promise<ConversionResult> {
   const env = { ...(options.env ?? process.env), SIMPLE_MCP_HOME: options.homeDir };
   const globalPath = globalConfigPath({ env });
@@ -959,6 +1067,7 @@ export async function planServerConversions(options: {
         harness: server.harness,
         scope: server.scope,
         ...(server.directory ? { directory: server.directory } : {}),
+        kind: "other",
         reason: server.unsupportedReason ?? "unsupported server",
       });
       continue;
@@ -970,31 +1079,34 @@ export async function planServerConversions(options: {
 
     if (server.scope === "local") {
       const dir = server.directory ?? "";
-      const placement = folderPlacements[folderServerKey(dir, server.name)] ?? "skip";
-      if (placement === "skip") {
+      const leaveInAgent = (kind: UnimportedKind, reason: string) => {
         unimported.push({
           name: server.name,
           harness: server.harness,
           scope: server.scope,
           directory: dir,
-          reason: "skipped",
+          kind,
+          reason,
         });
+      };
+      // A folder that no longer exists makes the server dead: never import it, whatever was asked.
+      if (server.folderExists === false) {
+        leaveInAgent("stale", "stale: folder no longer exists");
+        continue;
+      }
+      const placement = folderPlacements[folderServerKey(dir, server.name)] ?? "skip";
+      if (placement === "skip") {
+        leaveInAgent("folder", "folder-specific, skipped");
         continue;
       }
       if (placement === "repo") {
-        if (server.folderExists === false) {
-          unimported.push({
-            name: server.name,
-            harness: server.harness,
-            scope: server.scope,
-            directory: dir,
-            reason: "folder no longer exists",
-          });
+        if (!server.repoRoot) {
+          leaveInAgent("folder", "folder-specific, not inside a git repo");
           continue;
         }
-        targetPath = join(dir, ".simple-mcp", "config.toml");
+        targetPath = join(server.repoRoot, ".simple-mcp", "config.toml");
         scope = "repo";
-        targetDir = dir;
+        targetDir = server.repoRoot;
       }
     }
 
@@ -1054,6 +1166,7 @@ export async function planServerConversions(options: {
           harness: src.harness,
           scope: src.scope,
           ...(src.directory ? { directory: src.directory } : {}),
+          kind: "other",
           reason: `conflicting definitions across agents (${agents})`,
         });
       }
@@ -1122,6 +1235,7 @@ export async function planServerConversions(options: {
               harness: src.harness,
               scope: src.scope,
               ...(src.directory ? { directory: src.directory } : {}),
+              kind: "other",
               reason: `already exists in ${group.targetPath} with different settings`,
             });
           }
@@ -1146,8 +1260,10 @@ export async function planServerConversions(options: {
     }
     for (const v of converted.referencedEnvVars) referencedEnvVars.add(v);
 
+    const description = options.descriptions?.[group.name]?.trim();
     imports.push({
       name: group.name,
+      description: description || suggestServerDescription(converted),
       targetPath: group.targetPath,
       scope: group.scope,
       ...(group.directory ? { directory: group.directory } : {}),
@@ -1169,10 +1285,11 @@ export async function planServerConversions(options: {
   const configChanges: PlannedFileChange[] = [];
   for (const [targetPath, fileImports] of importsByFile) {
     const before = existingContents.get(targetPath) ?? null;
-    const blocks = fileImports.map((imp) => renderConvertedServerBlock(imp.converted)).join("\n");
+    const blocks = fileImports.map((imp) => renderConvertedServerBlock(imp)).join("\n");
+    const fileScope = targetPath === globalPath ? "global" : "repo";
     let after: string;
     if (before === null) {
-      after = `${STARTER_CONFIG.trimEnd()}\n\n${blocks}`;
+      after = newConfigWithServers(fileScope, blocks);
     } else if (before.trim().length === 0) {
       after = `version = 1\n\n${blocks}`;
     } else {
@@ -1217,6 +1334,8 @@ export interface SetupPlanOptions {
   selectedAgents?: readonly HarnessName[];
   /** Placement choices for folder-specific servers, keyed by `folderServerKey(dir, name)`. */
   folderPlacements?: Readonly<Record<string, FolderPlacement>>;
+  /** Descriptions for imported servers, keyed by server name (defaults are suggested). */
+  descriptions?: Readonly<Record<string, string>>;
   /** Save extracted secret values into `~/.simple-mcp/.env` (mode 0600) so imported servers keep working. */
   saveSecretsToEnv?: boolean;
   /** Override package version for pinned npx URL (used in tests). */
@@ -1548,6 +1667,7 @@ export async function planSetup(options: SetupPlanOptions = {}): Promise<SetupPl
     ...(options.env ? { env: options.env } : {}),
     servers: candidateServers,
     ...(options.folderPlacements ? { folderPlacements: options.folderPlacements } : {}),
+    ...(options.descriptions ? { descriptions: options.descriptions } : {}),
   });
 
   // Ensure a starter global config exists if no global config exists and none was planned
@@ -1561,7 +1681,7 @@ export async function planSetup(options: SetupPlanOptions = {}): Promise<SetupPl
       configChanges.push({
         path: gPath,
         before: null,
-        after: STARTER_CONFIG,
+        after: starterConfig("global"),
         description: "Create starter global config",
       });
     }

@@ -7,7 +7,7 @@ import {
   type ResolveConfigOptions,
 } from "./config.js";
 import { formatSafeParseError } from "./errors.js";
-import { STARTER_CONFIG } from "./init.js";
+import { newConfigWithServers } from "./init.js";
 import type { PlannedFileChange } from "./safe-write.js";
 import {
   parseTemplate,
@@ -381,7 +381,7 @@ export async function planAddServer(options: AddServerOptions): Promise<PlannedA
 
   let after: string;
   if (before === null) {
-    after = `${STARTER_CONFIG.trimEnd()}\n\n${block}`;
+    after = newConfigWithServers(scope, block);
   } else if (before.trim().length === 0) {
     after = `version = 1\n\n${block}`;
   } else {

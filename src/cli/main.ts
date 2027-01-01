@@ -82,7 +82,7 @@ export const main = defineCommand({
         "folder-servers": {
           type: "string",
           description:
-            "Placement for folder-specific servers: global, repo, or skip (default: skip with --yes)",
+            "Where folder-specific servers (Claude Code local scope) go: global, repo (only for folders inside a git repo), or skip (default). Servers whose folder no longer exists are always left alone",
         },
         "save-secrets": {
           type: "boolean",
@@ -92,7 +92,8 @@ export const main = defineCommand({
         yes: {
           type: "boolean",
           alias: "y",
-          description: "Apply changes without prompting",
+          description:
+            "Apply changes without prompting (uses the suggested server descriptions, same as pressing Enter)",
           default: false,
         },
       },
