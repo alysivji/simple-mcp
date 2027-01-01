@@ -86,6 +86,7 @@ Found by walking a new user through install → setup → add → check → swit
 - [x] Write CLI errors for people (commands to run, no agent guidance, no stack traces) while gateway tools and `--json` keep the agent wording. Say where a setting's value came from, point setting errors at the declaration, and name missing npm packages.
 - [x] Make `check` say what it checked (server and profile counts, descriptions) and nudge about undocumented servers and profiles, since agents read descriptions to choose.
 - [x] Semantic colours in terminal output (basic ANSI, off when piped or `NO_COLOR`).
+- [x] Add a user-facing `simple-mcp-onboarding` skill, built from the walkthrough (alongside `simple-mcp-config`).
 - [ ] `setup`: open with a plain summary ("found N servers: …; each agent ends up with one simple-mcp entry; backups at …"), say when a server is identical in several agents and imported once, ask global vs repo up front, and skip stale folder-specific servers without a prompt.
 - [ ] `setup`: give the generated global config a global header (not the repo "commit this file" header), drop the commented examples next to imported servers, name imported profiles meaningfully instead of `default`, and import literal values such as `TILT_PORT = "10350"` as declared settings.
 - [ ] `add`: add or replace a profile on an existing server (`--profile` works only for new servers today), and add ways to rename a profile, set the default, and remove a server or profile.

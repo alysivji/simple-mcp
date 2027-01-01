@@ -7,6 +7,8 @@ description: Set up, edit, or repair .simple-mcp/config.toml, declared settings,
 
 Use this skill whenever a user asks to configure MCP servers for a repository, declare settings or secrets, manage `.simple-mcp/.env` / `~/.simple-mcp/.env`, override settings at runtime, or fix a `SIMPLE-MCP SETUP ERROR`.
 
+For a first-time setup or the end-to-end journey (import from agents, add, confirm, switch, recover), follow the `simple-mcp-onboarding` skill; it hands off here for TOML details.
+
 ## Workflow
 
 1. **Create or add to the config:**
