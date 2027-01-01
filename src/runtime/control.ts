@@ -19,13 +19,14 @@ export const RequestSchema = z.discriminatedUnion("op", [
     server: z.string().min(1),
     settings: z.record(z.string(), z.string().nullable()),
   }),
+  z.object({ op: z.literal("shutdown") }),
 ]);
 export type ControlRequest = z.infer<typeof RequestSchema>;
 export type ControlResponse = { ok: true; result: unknown } | { ok: false; error: string };
 
 export async function listenControlSocket(
   path: string,
-  handle: (req: ControlRequest) => Promise<unknown>,
+  handle: (req: ControlRequest, afterResponse: (fn: () => void) => void) => Promise<unknown>,
 ): Promise<Server> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   await rm(path, { force: true });
@@ -37,14 +38,27 @@ export async function listenControlSocket(
       buf += chunk;
       const nl = buf.indexOf("\n");
       if (nl === -1) return;
+      const callbacks: Array<() => void> = [];
       let res: ControlResponse;
       try {
         const req = RequestSchema.parse(JSON.parse(buf.slice(0, nl)));
-        res = { ok: true, result: await handle(req) };
+        res = {
+          ok: true,
+          result: await handle(req, (fn) => {
+            callbacks.push(fn);
+          }),
+        };
       } catch (err) {
         res = { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
-      sock.end(`${JSON.stringify(res)}\n`);
+      let ran = false;
+      const runCallbacks = () => {
+        if (ran) return;
+        ran = true;
+        for (const fn of callbacks) fn();
+      };
+      sock.once("close", runCallbacks);
+      sock.end(`${JSON.stringify(res)}\n`, runCallbacks);
     });
     sock.on("error", () => {});
   });

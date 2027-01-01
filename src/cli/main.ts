@@ -812,6 +812,16 @@ export const main = defineCommand({
         );
       },
     }),
+    shutdown: defineCommand({
+      meta: {
+        description:
+          "Gracefully shut down a running simple-mcp serve session and its owned upstreams",
+      },
+      args: { ...sessionArg },
+      async run({ args }) {
+        await control(undefined, { op: "shutdown" }, args.session);
+      },
+    }),
     switch: defineCommand({
       meta: { description: "Switch a running session's server to another profile" },
       args: {

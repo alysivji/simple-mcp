@@ -132,6 +132,10 @@ flowchart TB
 
 **Cleanup rule:** for local stdio profiles, simple-mcp only ever signals the process it spawned and that process's descendants, which the supervisor tracks throughout MCP initialization, when the upstream becomes ready, and after each successful tool call. It never matches processes by name. A browser that an upstream merely *connects to* is not a descendant (its parent is launchd), so it is never touched. Before any signal, each PID is checked against its recorded start time, to guard against PID reuse. Remote HTTP profiles have no child process to track or signal; closing them terminates the HTTP session and closes the transport.
 
+Gateway shutdown cancels background catalog indexing and waits for its upstream cleanup and any in-progress config reload before removing the session record. The session record combines supervised process trees with background indexers, including while an indexer is initializing or listing tools. After a `SIGKILL`, the next session prune can reap the processes from the last recorded snapshot.
+
+Single-server shutdown cancels an initializing replacement and waits for its cleanup. It also closes the current upstream and any retired upstreams still draining calls.
+
 ## Upstream lifecycle
 
 ```mermaid

@@ -332,6 +332,22 @@ export function createGateway(
   let staleFileErrors: SetupError[] = [];
 
   const trackedUpstreams: Record<string, SessionTrackedUpstream> = {};
+  const trackedIndexers = new Map<
+    string,
+    { serverName: string; tracked: SessionTrackedUpstream }
+  >();
+
+  function publishTrackedProcesses() {
+    if (!opts?.onTrackedProcessesChange) return;
+    const combined = { ...trackedUpstreams };
+    for (const { serverName, tracked } of trackedIndexers.values()) {
+      combined[serverName] = {
+        processes: [...(combined[serverName]?.processes ?? []), ...tracked.processes],
+      };
+    }
+    opts.onTrackedProcessesChange(combined);
+  }
+
   const supervisors = new Map<string, ServerSupervisor>();
 
   function rawTextForServer(name: string): string | undefined {
@@ -357,7 +373,7 @@ export function createGateway(
           } else {
             delete trackedUpstreams[name];
           }
-          opts?.onTrackedProcessesChange?.({ ...trackedUpstreams });
+          publishTrackedProcesses();
         },
       }),
     );
@@ -368,6 +384,8 @@ export function createGateway(
   }
 
   const indexing = new Set<string>();
+  const indexJobs = new Set<Promise<void>>();
+  const activeIndexers = new Map<string, AbortController>();
   const searchService = new SearchService(new BM25SearchStrategy());
   let closed = false;
   let reloadInFlight: Promise<ReloadNotice | null> | null = null;
@@ -490,8 +508,6 @@ export function createGateway(
         await sup.markConfigBroken();
       } else {
         supervisors.delete(name);
-        delete trackedUpstreams[name];
-        opts?.onTrackedProcessesChange?.({ ...trackedUpstreams });
         await sup.close();
       }
     }
@@ -583,8 +599,6 @@ export function createGateway(
         await sup.markConfigBroken();
       } else {
         supervisors.delete(name);
-        delete trackedUpstreams[name];
-        opts?.onTrackedProcessesChange?.({ ...trackedUpstreams });
         await sup.close();
       }
     }
@@ -933,8 +947,8 @@ export function createGateway(
 
     if (targets.length === 0) return;
 
-    void (async () => {
-      for (const { key, profileName, profile, settings } of targets) {
+    const job = (async () => {
+      for (const { key, serverName, profileName, profile, settings } of targets) {
         if (closed) {
           indexing.delete(key);
           continue;
@@ -942,20 +956,33 @@ export function createGateway(
         try {
           const cached = await readCachedTools(profile);
           if (!cached && !closed) {
+            const controller = new AbortController();
+            activeIndexers.set(key, controller);
             await indexProfile(profileName, profile, {
+              signal: controller.signal,
+              onTrackedProcesses: (processes) => {
+                trackedIndexers.set(key, { serverName, tracked: { processes } });
+                publishTrackedProcesses();
+              },
               ...(settings ? { settings } : {}),
               repoEnv,
               globalEnv,
             });
           }
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          process.stderr.write(`[simple-mcp] background index failed for ${key}: ${msg}\n`);
+          if (!closed) {
+            const msg = err instanceof Error ? err.message : String(err);
+            process.stderr.write(`[simple-mcp] background index failed for ${key}: ${msg}\n`);
+          }
         } finally {
+          activeIndexers.delete(key);
+          if (trackedIndexers.delete(key)) publishTrackedProcesses();
           indexing.delete(key);
         }
       }
     })();
+    indexJobs.add(job);
+    void job.then(() => indexJobs.delete(job));
   }
 
   /** Index any uncached server/profile in the background without blocking startup. */
@@ -975,8 +1002,13 @@ export function createGateway(
     configureServer,
     close: async () => {
       closed = true;
+      for (const controller of activeIndexers.values()) controller.abort();
       await server.close().catch(() => {});
-      await Promise.all([...supervisors.values()].map((s) => s.close()));
+      await reloadInFlight?.catch(() => {});
+      const supervisorClosures = Array.from(supervisors.values(), (supervisor) =>
+        supervisor.close(),
+      );
+      await Promise.all([...indexJobs, ...supervisorClosures]);
     },
   };
 }

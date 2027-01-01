@@ -68,7 +68,7 @@ Make simple-mcp usable day to day in Claude Code, Codex, and Antigravity (`agy`)
 - [x] Only advertise protocol capabilities we implement and validate; in-flight calls keep their target.
 - [x] Reload `.simple-mcp/config.toml` automatically when it changes (checked on call, implemented as a supervisor actor message): restart only servers whose final launch settings changed, keep running servers on the last valid config if the file becomes unparseable, and show load time in `status`.
 - [x] Fix tool search so multi-word queries like `open a web page` find `chrome.new_page`.
-- [ ] Add `shutdown` to the local management interface.
+- [x] Add `shutdown` to the local management interface.
 
 ### 1.3 — Authoring, CLI, and agent validation
 
