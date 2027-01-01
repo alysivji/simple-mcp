@@ -25,6 +25,7 @@ import {
   launchTimeoutError,
   missingEnvVarError,
   missingSettingError,
+  setupFailure,
 } from "../config/errors.js";
 import {
   type DefaultedVar,
@@ -673,19 +674,18 @@ export async function connectUpstream(
     if (opts?.configPath && opts?.serverName) {
       const firstInvalid = expanded.invalidSettings[0];
       if (firstInvalid) {
-        throw new Error(
-          formatSetupError(
-            invalidSettingError({
-              configPath: opts.configPath,
-              server: opts.serverName,
-              profile: name,
-              setting: firstInvalid.setting,
-              reason: firstInvalid.reason,
-              ...(firstInvalid.definition.env ? { envVar: firstInvalid.definition.env } : {}),
-              secret: firstInvalid.definition.secret,
-              agentSettable: isSettingAgentSettable(firstInvalid.definition),
-            }),
-          ),
+        throw setupFailure(
+          invalidSettingError({
+            configPath: opts.configPath,
+            server: opts.serverName,
+            profile: name,
+            setting: firstInvalid.setting,
+            reason: firstInvalid.reason,
+            ...(firstInvalid.definition.env ? { envVar: firstInvalid.definition.env } : {}),
+            secret: firstInvalid.definition.secret,
+            agentSettable: isSettingAgentSettable(firstInvalid.definition),
+            source: firstInvalid.source,
+          }),
         );
       }
       const firstSetting = expanded.missingSettings[0];
@@ -695,23 +695,21 @@ export async function connectUpstream(
           profile: name,
           field: firstSetting.field,
         });
-        throw new Error(
-          formatSetupError(
-            missingSettingError({
-              configPath: opts.configPath,
-              server: opts.serverName,
-              profile: name,
-              field: firstSetting.field,
-              setting: firstSetting.setting,
-              ...(firstSetting.definition.description
-                ? { description: firstSetting.definition.description }
-                : {}),
-              ...(firstSetting.definition.env ? { envVar: firstSetting.definition.env } : {}),
-              secret: firstSetting.definition.secret,
-              agentSettable: isSettingAgentSettable(firstSetting.definition),
-              ...(line !== undefined ? { line } : {}),
-            }),
-          ),
+        throw setupFailure(
+          missingSettingError({
+            configPath: opts.configPath,
+            server: opts.serverName,
+            profile: name,
+            field: firstSetting.field,
+            setting: firstSetting.setting,
+            ...(firstSetting.definition.description
+              ? { description: firstSetting.definition.description }
+              : {}),
+            ...(firstSetting.definition.env ? { envVar: firstSetting.definition.env } : {}),
+            secret: firstSetting.definition.secret,
+            agentSettable: isSettingAgentSettable(firstSetting.definition),
+            ...(line !== undefined ? { line } : {}),
+          }),
         );
       }
       const first = expanded.missing[0];
@@ -721,17 +719,15 @@ export async function connectUpstream(
           profile: name,
           field: first.field,
         });
-        throw new Error(
-          formatSetupError(
-            missingEnvVarError({
-              configPath: opts.configPath,
-              server: opts.serverName,
-              profile: name,
-              field: first.field,
-              variable: first.variable,
-              ...(line !== undefined ? { line } : {}),
-            }),
-          ),
+        throw setupFailure(
+          missingEnvVarError({
+            configPath: opts.configPath,
+            server: opts.serverName,
+            profile: name,
+            field: first.field,
+            variable: first.variable,
+            ...(line !== undefined ? { line } : {}),
+          }),
         );
       }
       if (expanded.invalidUrl) {
@@ -740,16 +736,14 @@ export async function connectUpstream(
           profile: name,
           field: "url",
         });
-        throw new Error(
-          formatSetupError(
-            invalidUrlError({
-              configPath: opts.configPath,
-              server: opts.serverName,
-              profile: name,
-              reason: expanded.invalidUrl,
-              ...(line !== undefined ? { line } : {}),
-            }),
-          ),
+        throw setupFailure(
+          invalidUrlError({
+            configPath: opts.configPath,
+            server: opts.serverName,
+            profile: name,
+            reason: expanded.invalidUrl,
+            ...(line !== undefined ? { line } : {}),
+          }),
         );
       }
       const firstInvalidHeader = expanded.invalidHeaders?.[0];
@@ -759,17 +753,15 @@ export async function connectUpstream(
           profile: name,
           field: "headers",
         });
-        throw new Error(
-          formatSetupError(
-            invalidHeaderError({
-              configPath: opts.configPath,
-              server: opts.serverName,
-              profile: name,
-              headerName: firstInvalidHeader.headerName,
-              reason: firstInvalidHeader.reason,
-              ...(line !== undefined ? { line } : {}),
-            }),
-          ),
+        throw setupFailure(
+          invalidHeaderError({
+            configPath: opts.configPath,
+            server: opts.serverName,
+            profile: name,
+            headerName: firstInvalidHeader.headerName,
+            reason: firstInvalidHeader.reason,
+            ...(line !== undefined ? { line } : {}),
+          }),
         );
       }
     }
@@ -963,46 +955,40 @@ export async function connectUpstream(
     });
 
     if (timedOut) {
-      return new Error(
-        formatSetupError(
-          launchTimeoutError({
-            configPath: opts.configPath,
-            server: opts.serverName,
-            profile: name,
-            timeoutMs: opts.startTimeoutMs ?? 0,
-            ...(output ? { output } : {}),
-            ...(line !== undefined ? { line } : {}),
-          }),
-        ),
+      return setupFailure(
+        launchTimeoutError({
+          configPath: opts.configPath,
+          server: opts.serverName,
+          profile: name,
+          timeoutMs: opts.startTimeoutMs ?? 0,
+          ...(output ? { output } : {}),
+          ...(line !== undefined ? { line } : {}),
+        }),
       );
     }
 
     const errno = (err as NodeJS.ErrnoException)?.code;
     if (errno === "ENOENT" || redactedMsg.includes("ENOENT")) {
-      return new Error(
-        formatSetupError(
-          commandNotFoundError({
-            configPath: opts.configPath,
-            server: opts.serverName,
-            profile: name,
-            command,
-            ...(line !== undefined ? { line } : {}),
-          }),
-        ),
-      );
-    }
-
-    return new Error(
-      formatSetupError(
-        launchExitError({
+      return setupFailure(
+        commandNotFoundError({
           configPath: opts.configPath,
           server: opts.serverName,
           profile: name,
-          reason: redactedMsg,
-          ...(output ? { output } : {}),
+          command,
           ...(line !== undefined ? { line } : {}),
         }),
-      ),
+      );
+    }
+
+    return setupFailure(
+      launchExitError({
+        configPath: opts.configPath,
+        server: opts.serverName,
+        profile: name,
+        reason: redactedMsg,
+        ...(output ? { output } : {}),
+        ...(line !== undefined ? { line } : {}),
+      }),
     );
   };
 

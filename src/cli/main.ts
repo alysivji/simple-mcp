@@ -361,7 +361,8 @@ export const main = defineCommand({
         if (args.json) {
           console.log(JSON.stringify(result, null, 2));
         } else {
-          console.log(formatCheckResult(result));
+          const { terminalStyle } = await import("../config/style.js");
+          console.log(formatCheckResult(result, terminalStyle()));
         }
         if (!result.ok) {
           process.exitCode = 1;
@@ -392,7 +393,7 @@ export const main = defineCommand({
         const loaded = await loadLayeredConfig(args.config);
         const allErrors = [...loaded.fileErrors, ...Object.values(loaded.serverErrors).flat()];
         if (allErrors.length > 0) {
-          throw new Error(formatSetupErrors(allErrors));
+          throw new Error(formatSetupErrors(allErrors, "user"));
         }
         const summary = await indexConfig(loaded.config, args.server, {
           repoEnv: loaded.envFiles.repoValues,
@@ -404,7 +405,7 @@ export const main = defineCommand({
     test: defineCommand({
       meta: {
         description:
-          "Start each profile, list its tools, and stop it (checks that a server connects; add --json for machine-readable output)",
+          "Start each profile, list its tools, and stop it: checks that simple-mcp can start and talk to each server",
       },
       args: {
         server: {
@@ -413,6 +414,7 @@ export const main = defineCommand({
           description: "Logical server name (omit to test every server)",
         },
         profile: { type: "string", description: "Only test this profile" },
+        tools: { type: "boolean", description: "List each profile's tool names", default: false },
         json: { type: "boolean", description: "Print JSON instead of text", default: false },
         ...configArg,
       },
@@ -434,14 +436,29 @@ export const main = defineCommand({
           ...selected.flatMap((name) => loaded.serverErrors[name] ?? []),
         ];
         if (blocking.length > 0) {
-          throw new Error(formatSetupErrors(blocking));
+          throw new Error(formatSetupErrors(blocking, "user"));
         }
         const results = await testProfiles(loaded, {
           ...(args.server ? { server: args.server } : {}),
           ...(args.profile ? { profile: args.profile } : {}),
         });
         console.log(
-          args.json ? JSON.stringify(results, null, 2) : formatProfileTestResults(results),
+          args.json
+            ? JSON.stringify(results, null, 2)
+            : formatProfileTestResults(results, {
+                showTools: args.tools,
+                style: (await import("../config/style.js")).terminalStyle(),
+                envVars: Object.fromEntries(
+                  Object.entries(loaded.config.servers).map(([name, srv]) => [
+                    name,
+                    Object.fromEntries(
+                      Object.entries(srv.settings ?? {}).flatMap(([key, def]) =>
+                        def.env ? [[key, def.env]] : [],
+                      ),
+                    ),
+                  ]),
+                ),
+              }),
         );
         if (results.some((r) => !r.ok)) {
           process.exitCode = 1;
@@ -464,7 +481,7 @@ export const main = defineCommand({
         const loaded = await loadLayeredConfig(args.config);
         const allErrors = [...loaded.fileErrors, ...Object.values(loaded.serverErrors).flat()];
         if (allErrors.length > 0) {
-          throw new Error(formatSetupErrors(allErrors));
+          throw new Error(formatSetupErrors(allErrors, "user"));
         }
         const server = getServer(loaded.config, args.server);
         for (const [name, p] of Object.entries(server.profiles)) {
@@ -711,4 +728,33 @@ async function control(
   console.log(JSON.stringify(res.result));
 }
 
+/**
+ * Print errors as plain messages rather than Node stack traces: CLI errors are
+ * written for the person at the terminal. Set SIMPLE_MCP_DEBUG=1 to see stacks.
+ */
+function withPlainErrors(cmd: CommandLike): void {
+  if (cmd.run) {
+    const run = cmd.run;
+    cmd.run = async (ctx) => {
+      try {
+        return await run(ctx);
+      } catch (err) {
+        if (process.env.SIMPLE_MCP_DEBUG) throw err;
+        process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+        process.exit(1);
+      }
+    };
+  }
+  for (const sub of Object.values(cmd.subCommands ?? {})) {
+    withPlainErrors(sub as CommandLike);
+  }
+}
+
+type CommandLike = {
+  // biome-ignore lint/suspicious/noExplicitAny: citty's run context differs per command.
+  run?: (ctx: any) => unknown;
+  subCommands?: Record<string, unknown>;
+};
+
+withPlainErrors(main as CommandLike);
 runMain(main);

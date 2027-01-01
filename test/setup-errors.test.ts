@@ -50,6 +50,8 @@ beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "smcp-err-"));
   env = {
     ...getDefaultEnvironment(),
+    // Keep children on the isolated home from test/setup.ts, not the real ~/.simple-mcp.
+    SIMPLE_MCP_HOME: process.env.SIMPLE_MCP_HOME as string,
     SIMPLE_MCP_RUNTIME_DIR: join(dir, "run"),
     SIMPLE_MCP_CACHE_DIR: join(dir, "cache"),
   };

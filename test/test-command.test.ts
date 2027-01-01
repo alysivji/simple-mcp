@@ -69,9 +69,11 @@ describe("simple-mcp test", () => {
 
     const res = await cli("test");
     expect(res.code, res.stderr).toBe(0);
-    expect(res.stdout).toMatch(/✔ fx\/a \(default\): connected, \d+ tools? in [\d.]+s \(stopped\)/);
-    expect(res.stdout).toMatch(/✔ fx\/b: connected/);
-    expect(res.stdout).toContain("All 2 profiles connected.");
+    expect(res.stdout).toMatch(/^fx$/m);
+    expect(res.stdout).toMatch(/✔ a \(default\) {2}\d+ tools? · [\d.]+s/);
+    expect(res.stdout).toMatch(/✔ b {2}\d+ tools?/);
+    expect(res.stdout).toContain("All 2 profiles started, listed tools, and stopped.");
+    expect(res.stdout).not.toContain("\u001b[");
     expect(await readdir(join(dir, "cache"))).toHaveLength(2);
   }, 30_000);
 
@@ -85,8 +87,8 @@ describe("simple-mcp test", () => {
 
     const res = await cli("test", "fx");
     expect(res.code).toBe(1);
-    expect(res.stdout).toMatch(/✔ fx\/good \(default\): connected/);
-    expect(res.stdout).toMatch(/✘ fx\/broken: failed after/);
+    expect(res.stdout).toMatch(/✔ good \(default\)/);
+    expect(res.stdout).toMatch(/✘ broken {2}failed after/);
     expect(res.stdout).toContain("1 of 2 profiles failed.");
   }, 30_000);
 
@@ -126,10 +128,59 @@ describe("simple-mcp test", () => {
 
     const badServer = await cli("test", "nope");
     expect(badServer.code).not.toBe(0);
-    expect(badServer.stderr).toContain('Unknown server "nope"');
+    expect(badServer.stderr).toContain('Unknown server "nope" (servers: fx)');
+    // Plain message for people, not a Node stack trace.
+    expect(badServer.stderr).not.toMatch(/\n\s+at /);
 
     const badProfile = await cli("test", "fx", "--profile", "zzz");
     expect(badProfile.code).not.toBe(0);
     expect(badProfile.stderr).toContain("profiles: a");
+  }, 30_000);
+
+  it("shows descriptions and where each setting's value came from, and nudges about missing docs", async () => {
+    await writeGlobalConfig({
+      fx: {
+        default: "a",
+        description: "Fixture server",
+        settings: { port: { type: "integer", env: "FX_PORT", default: "10350" } },
+        profiles: {
+          a: { ...fixtureProfile("A"), description: "Profile A", env: { P: "${settings.port}" } },
+          b: fixtureProfile("B"),
+        },
+      },
+    });
+
+    env.FX_PORT = "10351";
+    const res = await cli("test", "--tools");
+    expect(res.code, res.stderr).toBe(0);
+    expect(res.stdout).toContain("fx — Fixture server");
+    expect(res.stdout).toContain("settings: port=10351 from FX_PORT in the shell environment");
+    expect(res.stdout).toContain("✔ a (default) — Profile A");
+    expect(res.stdout).toMatch(/^ {6}whoami$/m);
+    expect(res.stdout).toContain("Tip: add a description to fx/b.");
+  }, 30_000);
+
+  it("explains a bad setting value for a person: which variable, where it came from, what to run", async () => {
+    await writeGlobalConfig({
+      fx: {
+        default: "a",
+        settings: { port: { type: "integer", env: "FX_PORT", default: "10350" } },
+        profiles: { a: { ...fixtureProfile("A"), env: { P: "${settings.port}" } } },
+      },
+    });
+
+    env.FX_PORT = "abc";
+    const res = await cli("test", "fx");
+    expect(res.code).toBe(1);
+    expect(res.stdout).toContain("The value comes from FX_PORT in the shell environment.");
+    expect(res.stdout).toContain("(servers.fx.settings.port)");
+    expect(res.stdout).toContain('"unset FX_PORT"');
+    // The CLI talks to a person, so no agent-only guidance.
+    expect(res.stdout).not.toContain("configure(");
+    expect(res.stdout).not.toContain("ask the user");
+
+    const json = JSON.parse((await cli("test", "fx", "--json")).stdout);
+    expect(json[0]).toMatchObject({ ok: false, code: "invalid_setting" });
+    expect(json[0].settings).toEqual([{ key: "port", secret: false, source: "env", value: "abc" }]);
   }, 30_000);
 });

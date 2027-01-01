@@ -702,8 +702,8 @@ export function createGateway(
           }
 
           const results = searchCatalog(candidates, query);
-          const knownErrors = [...fileErrors, ...Object.values(serverErrors).flat()].map(
-            formatSetupError,
+          const knownErrors = [...fileErrors, ...Object.values(serverErrors).flat()].map((e) =>
+            formatSetupError(e),
           );
           return decorate(
             jsonText({
@@ -831,7 +831,7 @@ export function createGateway(
           server: serverName,
           state: "error",
           ...(source ? { source } : {}),
-          errors: srvErrs.map(formatSetupError),
+          errors: srvErrs.map((e) => formatSetupError(e)),
         };
       }
       return {
@@ -853,7 +853,7 @@ export function createGateway(
         server: name,
         state: "error",
         ...(source ? { source } : {}),
-        errors: errs.map(formatSetupError),
+        errors: errs.map((e) => formatSetupError(e)),
       };
     }
     return {
@@ -866,7 +866,7 @@ export function createGateway(
       ...(useGlobalSource ? { useGlobalSource } : {}),
       ...(replacedServers.length > 0 ? { replacedServers } : {}),
       configLoadedAt: loadedAt,
-      ...(fileErrors.length > 0 ? { errors: fileErrors.map(formatSetupError) } : {}),
+      ...(fileErrors.length > 0 ? { errors: fileErrors.map((e) => formatSetupError(e)) } : {}),
       servers,
     };
   }

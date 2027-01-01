@@ -156,6 +156,8 @@ export type InvalidSetting = {
   setting: string;
   reason: string;
   definition: SettingDefinition;
+  /** Where the invalid value came from. */
+  source: EnvValueSource;
 };
 
 export type InvalidHeader = {
@@ -499,6 +501,7 @@ function expandString(
           setting: token.key,
           reason: resolved.validationError,
           definition: resolved.definition,
+          source: resolved.source,
         });
         continue;
       }

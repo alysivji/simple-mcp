@@ -21,12 +21,20 @@ export type SetupError = {
   profile?: string;
   field?: string;
   fix: string;
+  /** Fix wording for a person at a terminal (CLI), when it differs from the agent-facing `fix`. */
+  userFix?: string;
   /** True when the agent itself can resolve this via `configure(...)` at runtime. */
   agentActionable?: boolean;
 };
 
+/**
+ * Who reads the error: an agent through a gateway tool, or a person running the CLI.
+ * Agents get guidance on what to do next; people get commands they can run.
+ */
+export type ErrorAudience = "agent" | "user";
+
 /** Single source of truth for formatting setup errors across gateway, check, and status. */
-export function formatSetupError(err: SetupError): string {
+export function formatSetupError(err: SetupError, audience: ErrorAudience = "agent"): string {
   const locPath = err.line !== undefined ? `${err.configPath}:${err.line}` : err.configPath;
   const fieldParts = [
     err.server ? `servers.${err.server}` : undefined,
@@ -41,6 +49,14 @@ export function formatSetupError(err: SetupError): string {
   const guidance = err.agentActionable
     ? "You can set this at runtime using the configure tool if you know the value, or ask the user for it."
     : "Retrying will not help. Tell the user what is wrong and how to fix it before changing anything; do not work around it by switching profile or using another tool.";
+  if (audience === "user") {
+    return [
+      `Error: ${err.subject} is not set up correctly.`,
+      `Problem: ${err.problem}`,
+      `Where:   ${where}`,
+      `Fix:     ${err.userFix ?? err.fix}${reloadHint}`,
+    ].join("\n");
+  }
   return [
     `SIMPLE-MCP SETUP ERROR: ${err.subject} is not set up correctly.`,
     `Problem: ${err.problem}`,
@@ -50,8 +66,41 @@ export function formatSetupError(err: SetupError): string {
   ].join("\n");
 }
 
-export function formatSetupErrors(errors: SetupError[]): string {
-  return errors.map(formatSetupError).join("\n\n");
+export function formatSetupErrors(errors: SetupError[], audience: ErrorAudience = "agent"): string {
+  return errors.map((e) => formatSetupError(e, audience)).join("\n\n");
+}
+
+/** An Error whose message is the agent-facing text, carrying the structured error for other audiences. */
+export type SetupFailure = Error & { setupError: SetupError };
+
+export function setupFailure(err: SetupError): SetupFailure {
+  return Object.assign(new Error(formatSetupError(err)), { setupError: err });
+}
+
+/** Format any thrown value for the given audience, using the structured setup error when present. */
+export function formatErrorFor(err: unknown, audience: ErrorAudience): string {
+  const setupError = (err as Partial<SetupFailure> | null)?.setupError;
+  if (setupError) return formatSetupError(setupError, audience);
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** Plain-language description of where a setting's value came from. */
+export function describeValueSource(source: string, envVar?: string): string | undefined {
+  const name = envVar ?? "the variable";
+  switch (source) {
+    case "override":
+      return "a runtime override (simple-mcp set / configure)";
+    case "env":
+      return `${name} in the shell environment`;
+    case "repo_env":
+      return `${name} in .simple-mcp/.env`;
+    case "global_env":
+      return `${name} in ~/.simple-mcp/.env`;
+    case "default":
+      return "the setting's default in the config";
+    default:
+      return undefined;
+  }
 }
 
 export function configMissingError(
@@ -140,6 +189,9 @@ export function missingSettingError(opts: {
     : opts.secret
       ? `${envHint} (secret setting; never pass secrets to the agent).`
       : `run "simple-mcp set ${opts.server} ${opts.setting}=<value>"${opts.envVar ? `, or ${envHint}` : ""}.`;
+  const userFix = opts.envVar
+    ? `run "simple-mcp env set ${opts.envVar}=<value> --global" to save it for every folder (drop --global for just this repo), or "simple-mcp set ${opts.server} ${opts.setting}=<value>" for a running session only.`
+    : `add default = "<value>" under [servers.${opts.server}.settings.${opts.setting}] in ${opts.configPath}, or run "simple-mcp set ${opts.server} ${opts.setting}=<value>" for a running session.`;
   return {
     code: "missing_setting",
     subject: `"${opts.server}"`,
@@ -150,6 +202,11 @@ export function missingSettingError(opts: {
     profile: opts.profile,
     field: opts.field,
     fix,
+    ...(opts.secret && opts.envVar
+      ? {
+          userFix: `run "simple-mcp env set ${opts.envVar}=<value> --global" (stored with mode 0600; never commit it).`,
+        }
+      : { userFix }),
     agentActionable: opts.agentSettable,
   };
 }
@@ -163,8 +220,11 @@ export function invalidSettingError(opts: {
   envVar?: string;
   secret: boolean;
   agentSettable: boolean;
+  /** Where the invalid value came from (override, env, repo_env, global_env, default). */
+  source?: string;
   line?: number;
 }): SetupError {
+  const from = opts.source ? describeValueSource(opts.source, opts.envVar) : undefined;
   const envHint = opts.envVar
     ? `update ${opts.envVar} in .simple-mcp/.env, ~/.simple-mcp/.env, or your shell`
     : `fix setting "${opts.setting}" in ${opts.configPath}`;
@@ -174,15 +234,39 @@ export function invalidSettingError(opts: {
   return {
     code: "invalid_setting",
     subject: `"${opts.server}"`,
-    problem: `setting "${opts.setting}" is invalid: ${opts.reason}.`,
+    problem: `setting "${opts.setting}"${opts.profile ? ` (used by profile "${opts.profile}")` : ""} is invalid: ${opts.reason}${from ? `. The value comes from ${from}` : ""}.`,
     configPath: opts.configPath,
     ...(opts.line !== undefined ? { line: opts.line } : {}),
     server: opts.server,
-    ...(opts.profile ? { profile: opts.profile } : {}),
+    // Settings are declared per server, so point at the declaration, not the profile.
     field: `settings.${opts.setting}`,
     fix,
+    userFix: invalidSettingUserFix(opts, from),
     agentActionable: opts.agentSettable,
   };
+}
+
+function invalidSettingUserFix(
+  opts: { server: string; setting: string; envVar?: string; source?: string; configPath: string },
+  from: string | undefined,
+): string {
+  const v = opts.envVar;
+  switch (opts.source) {
+    case "env":
+      return `fix or unset ${v} in your shell (for example "unset ${v}"), then run the command again.`;
+    case "repo_env":
+      return `run "simple-mcp env set ${v}=<value>" in this repo, or "simple-mcp env unset ${v}".`;
+    case "global_env":
+      return `run "simple-mcp env set ${v}=<value> --global", or "simple-mcp env unset ${v} --global".`;
+    case "override":
+      return `run "simple-mcp set ${opts.server} ${opts.setting}=<value>", or "simple-mcp set ${opts.server} --unset ${opts.setting}".`;
+    case "default":
+      return `fix the default under [servers.${opts.server}.settings.${opts.setting}] in ${opts.configPath}.`;
+    default:
+      return v
+        ? `set ${v} to a valid value with "simple-mcp env set ${v}=<value>"${from ? "" : " or in your shell"}.`
+        : `fix setting "${opts.setting}" in ${opts.configPath}.`;
+  }
 }
 
 export function invalidUrlError(opts: {
@@ -243,6 +327,7 @@ export function commandNotFoundError(opts: {
     profile: opts.profile,
     field: "command",
     fix: `install "${opts.command}" or update the command path for profile "${opts.profile}" in ${opts.configPath}.`,
+    userFix: `check the spelling of "${opts.command}" on the reported line, or install it (it must be on the PATH the agent starts with).`,
   };
 }
 
@@ -255,6 +340,21 @@ export function launchExitError(opts: {
   line?: number;
 }): SetupError {
   const detail = opts.output ? `${opts.reason}\nLast output:\n${opts.output}` : opts.reason;
+  const missingPackage = opts.output ? findMissingNpmPackage(opts.output) : undefined;
+  if (missingPackage) {
+    return {
+      code: "launch_exit",
+      subject: `"${opts.server}"`,
+      problem: `npm package "${missingPackage}" for profile "${opts.profile}" was not found (npm returned 404).`,
+      configPath: opts.configPath,
+      ...(opts.line !== undefined ? { line: opts.line } : {}),
+      server: opts.server,
+      profile: opts.profile,
+      field: "args",
+      fix: `check the package name and version in "args" for profile "${opts.profile}" in ${opts.configPath}.`,
+      userFix: `check the spelling of "${missingPackage}" in "args" for profile "${opts.profile}" (search npm: "npm search ${missingPackage.replace(/@[^@/]*$/, "")}").`,
+    };
+  }
   return {
     code: "launch_exit",
     subject: `"${opts.server}"`,
@@ -265,6 +365,18 @@ export function launchExitError(opts: {
     profile: opts.profile,
     fix: `check the command, args, and env for profile "${opts.profile}" in ${opts.configPath}.`,
   };
+}
+
+/** Recognise npx/npm "package not found" output and return the package spec it failed on. */
+export function findMissingNpmPackage(output: string): string | undefined {
+  if (!/npm (error|ERR!) (code )?E404/.test(output) && !/404 Not Found/.test(output)) {
+    return undefined;
+  }
+  const quoted = output.match(/'([^'\s]+)' (is not in this registry|could not be found)/);
+  if (quoted?.[1]) return quoted[1].replace(/@\*$/, "");
+  const url = output.match(/404 Not Found - GET https?:\/\/\S+?\/(@?[^\s/]+(?:%2[fF][^\s/]+)?)\b/);
+  if (url?.[1]) return decodeURIComponent(url[1]);
+  return undefined;
 }
 
 export function launchTimeoutError(opts: {
