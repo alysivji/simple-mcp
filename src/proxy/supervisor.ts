@@ -34,6 +34,7 @@ import {
   type ConfigChangeResult,
   type CoreConfig,
   type Effect as CoreEffect,
+  formatTransition,
   initialState,
   type Msg,
   serverState,
@@ -90,6 +91,8 @@ export type SupervisorOptions = {
   repoEnv?: Record<string, string>;
   globalEnv?: Record<string, string>;
   onTrackedProcessesChange?: (tracked: { processes: TrackedProcess[] } | null) => void;
+  /** Emit opt-in `msg -> effects` transition logs to stderr. Defaults to `SIMPLE_MCP_DEBUG=1`. */
+  debug?: boolean;
 };
 
 const DEFAULT_START_TIMEOUT_MS = 30_000;
@@ -169,6 +172,7 @@ export function createServerSupervisor(
   opts?: SupervisorOptions,
 ) {
   const now = opts?.now ?? Date.now;
+  const debug = opts?.debug ?? process.env.SIMPLE_MCP_DEBUG === "1";
   let currentConfig = initialConfig;
   let currentRawText = opts?.rawText;
   let currentRepoEnv = opts?.repoEnv;
@@ -208,20 +212,6 @@ export function createServerSupervisor(
     calls.delete(id);
     if ("error" in outcome) reply.reject(outcome.error);
     else reply.resolve(outcome.value);
-  }
-
-  function notifyTracked() {
-    if (!opts?.onTrackedProcessesChange) return;
-    const up = state.current === null ? undefined : live.get(state.current)?.upstream;
-    if (!up || up.closed || up.kind !== "local") {
-      opts.onTrackedProcessesChange(null);
-      return;
-    }
-    const processes = [...up.trackedProcesses.entries()].map(([pid, startTime]) => ({
-      pid,
-      startTime,
-    }));
-    opts.onTrackedProcessesChange({ processes });
   }
 
   function getProfile(name: string): Profile {
@@ -303,6 +293,9 @@ export function createServerSupervisor(
             ...(globalEnv ? { globalEnv } : {}),
             ...(settings ? { settings } : {}),
             ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
+            onTrackedProcesses: (processes) => {
+              send({ type: "trackedProcesses", gen, processes });
+            },
           }).then(
             (upstream) => ({ ok: true as const, upstream }),
             (err: unknown) => ({
@@ -323,6 +316,13 @@ export function createServerSupervisor(
 
       const upstream = acquired.upstream;
       live.set(gen, { upstream, scope });
+      if (upstream.kind === "local" && upstream.trackedProcesses.size > 0) {
+        const processes = [...upstream.trackedProcesses.entries()].map(([pid, startTime]) => ({
+          pid,
+          startTime,
+        }));
+        send({ type: "trackedProcesses", gen, processes });
+      }
       let lastError: string | undefined;
       upstream.client.onerror = (err) => {
         lastError = err.message || String(err);
@@ -372,7 +372,10 @@ export function createServerSupervisor(
             timeout: CALL_TIMEOUT_MS,
           },
         );
-        if (!upstream.closed && upstream.kind === "local") await refreshTrackedProcesses(upstream);
+        if (!upstream.closed && upstream.kind === "local") {
+          const processes = await refreshTrackedProcesses(upstream);
+          send({ type: "trackedProcesses", gen, processes });
+        }
         const finalResult = annotateToolError(serverName, upstream, result);
         settle(id, { value: finalResult });
         send({ type: "callDone", gen, id, ok: true });
@@ -432,6 +435,12 @@ export function createServerSupervisor(
         });
       case "log":
         return Effect.sync(() => log(e.message));
+      case "syncTrackedProcesses":
+        return Effect.sync(() => {
+          opts?.onTrackedProcessesChange?.(
+            e.processes.length > 0 ? { processes: e.processes } : null,
+          );
+        });
     }
   }
 
@@ -509,9 +518,11 @@ export function createServerSupervisor(
         }
       }
       const [next, effects] = step(state, msg, core, { now: now() });
+      if (debug) {
+        process.stderr.write(`${formatTransition(serverName, msg, effects)}\n`);
+      }
       state = next;
       for (const e of effects) yield* run(e);
-      if (msg.type !== "call" && msg.type !== "switch") notifyTracked();
     }
   });
   const loopFiber: Fiber.Fiber<unknown> = Effect.runSync(Effect.forkIn(loop, root));

@@ -37,7 +37,7 @@ Validate [ADR 003](decisions/003-gateway-with-tool-search.md) before building it
 - [x] Generated `instructions` and per-server `usage` notes in search results.
 - [x] Session registration plus `simple-mcp sessions` and `switch --session`.
 - [x] Rebuild the supervisor as an actor ([ADR 004](decisions/004-actor-supervisor.md)): pure core plus Effect runtime. Fixes the close-during-switch leak; measured in the [spike notes](spike-0.3.md).
-- [ ] Follow-ups from ADR 004: record tracked PIDs for every live upstream (not only the current one, closing the SIGKILL-during-switch gap), and a debug log of `msg → effects` per transition.
+- [x] Follow-ups from ADR 004: record tracked PIDs for every live upstream (not only the current one, closing the SIGKILL-during-switch gap), and a debug log of `msg → effects` per transition.
 - [x] Run Claude Code, Codex, and Antigravity (`agy`) on a fixed task set. Record whether each follows search → describe → call, extra round trips, behavior on `tools/list_changed`, and initial tool-context size with and without the gateway. (Initial tool-context size recorded in [spike notes](spike-0.3.md); live agent runs recorded in [agent validation](agent-validation.md), ADR 003 accepted.)
 
 **Done when:** the measurements are recorded, and ADR 003 is accepted, revised, or rejected based on them.
@@ -64,7 +64,7 @@ Make simple-mcp usable day to day in Claude Code, Codex, and Antigravity (`agy`)
 - [x] Provide multiple logical servers behind one gateway endpoint with independent profile choices and `server.tool` namespacing.
 - [x] Enforce `agentSelectable` profile policy and argument validation against cached schemas.
 - [x] Keep upstream sessions and resources isolated per session, and document the model.
-- [x] Handle SIGINT/SIGTERM and process/connection failures without orphaning owned subprocesses (the SIGKILL-during-switch gap is tracked under 0.3 follow-ups).
+- [x] Handle SIGINT/SIGTERM and process/connection failures without orphaning owned subprocesses.
 - [x] Only advertise protocol capabilities we implement and validate; in-flight calls keep their target.
 - [x] Reload `.simple-mcp/config.toml` automatically when it changes (checked on call, implemented as a supervisor actor message): restart only servers whose final launch settings changed, keep running servers on the last valid config if the file becomes unparseable, and show load time in `status`.
 - [x] Fix tool search so multi-word queries like `open a web page` find `chrome.new_page`.
