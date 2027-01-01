@@ -23,7 +23,7 @@ import {
   validateSettingValue,
 } from "../config/config.js";
 import type { EnvValueSource } from "../config/env-file.js";
-import { formatSetupErrors } from "../config/errors.js";
+import { describeValueSource, formatSetupErrors } from "../config/errors.js";
 import {
   type ExpandOptions,
   resolveServerSettings,
@@ -99,10 +99,20 @@ const log = (msg: string) => process.stderr.write(`[simple-mcp] ${msg}\n`);
 
 function formatToolErrorContext(serverName: string, upstream: Upstream): string {
   const parts = [`server "${serverName}"`, `profile "${upstream.profile}"`];
-  if (upstream.defaultedVars.length > 0) {
-    const defaults = upstream.defaultedVars
-      .map((d) => `${d.variable}=${d.defaultValue}`)
+  if (upstream.resolvedSettings.length > 0) {
+    const settingsText = upstream.resolvedSettings
+      .map((s) => {
+        const src = describeValueSource(s.source, s.env) ?? s.source;
+        return `${s.key}=${s.value} (from ${src})`;
+      })
       .join(", ");
+    parts.push(`settings: ${settingsText}`);
+  }
+  const nonSettingDefaults = upstream.defaultedVars.filter(
+    (d) => !d.variable.startsWith("settings."),
+  );
+  if (nonSettingDefaults.length > 0) {
+    const defaults = nonSettingDefaults.map((d) => `${d.variable}=${d.defaultValue}`).join(", ");
     parts.push(`defaulted variables: ${defaults}`);
   }
   return `[simple-mcp context: ${parts.join(", ")}]`;

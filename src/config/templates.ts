@@ -188,12 +188,21 @@ export type ExpandOptions = {
   overrides?: Record<string, string>;
 };
 
+export type ResolvedPublicSetting = {
+  key: string;
+  value: string;
+  source: ResolvedSetting["source"];
+  env?: string;
+};
+
 export type ExpandedProfile = {
   args: string[];
   env: Record<string, string>;
   url?: string;
   headers?: Record<string, string>;
   defaulted: DefaultedVar[];
+  /** Non-secret declared settings that resolved to a value, with their source. */
+  resolvedSettings: ResolvedPublicSetting[];
   /** Sensitive values read from environment / `.env` / secret settings, used to redact logs/errors. */
   envValues: string[];
 };
@@ -681,6 +690,18 @@ export function expandProfileTemplates(
     };
   }
 
+  const publicSettings: ResolvedPublicSetting[] = [];
+  for (const [key, resolved] of Object.entries(resolvedSettings)) {
+    if (resolved.definition.secret) continue;
+    if (resolved.value === undefined || resolved.validationError) continue;
+    publicSettings.push({
+      key,
+      value: resolved.value,
+      source: resolved.source,
+      ...(resolved.definition.env ? { env: resolved.definition.env } : {}),
+    });
+  }
+
   return {
     ok: true,
     args,
@@ -688,6 +709,7 @@ export function expandProfileTemplates(
     ...(resolvedUrl !== undefined ? { url: resolvedUrl } : {}),
     ...(resolvedHeaders !== undefined ? { headers: resolvedHeaders } : {}),
     defaulted,
+    resolvedSettings: publicSettings,
     envValues,
   };
 }

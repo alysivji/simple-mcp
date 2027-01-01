@@ -31,6 +31,7 @@ import {
   type DefaultedVar,
   expandProfileTemplates,
   MissingTemplateVariablesError,
+  type ResolvedPublicSetting,
 } from "../config/templates.js";
 import { isPidAlive } from "../runtime/sessions.js";
 import { version } from "../version.js";
@@ -47,6 +48,7 @@ type UpstreamBase = {
   client: Client;
   shutdownGraceMs: number;
   defaultedVars: DefaultedVar[];
+  resolvedSettings: ResolvedPublicSetting[];
   envValues: string[];
   inFlight: number;
   retired: boolean;
@@ -894,6 +896,7 @@ export async function connectUpstream(
       url: remoteUrl,
       shutdownGraceMs: graceMs,
       defaultedVars: expanded.defaulted,
+      resolvedSettings: expanded.resolvedSettings,
       envValues: expanded.envValues,
       inFlight: 0,
       retired: false,
@@ -1030,6 +1033,7 @@ export async function connectUpstream(
     shutdownGraceMs: graceMs,
     trackedProcesses: new Map(),
     defaultedVars: expanded.defaulted,
+    resolvedSettings: expanded.resolvedSettings,
     envValues: expanded.envValues,
     inFlight: 0,
     retired: false,
