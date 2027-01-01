@@ -78,7 +78,9 @@ export async function indexProfile(
 ): Promise<Tool[]> {
   const upstream = await connectUpstream(name, profile, connectOpts);
   try {
-    const { tools } = await upstream.client.listTools();
+    const signal = connectOpts?.signal;
+    const { tools } = await upstream.client.listTools(undefined, signal ? { signal } : undefined);
+    signal?.throwIfAborted();
     await writeCachedTools(profile, tools);
     return tools;
   } finally {

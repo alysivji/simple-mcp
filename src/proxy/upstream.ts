@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { addAbortListener } from "node:events";
 import { promisify } from "node:util";
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -75,6 +76,7 @@ export type RemoteUpstream = UpstreamBase & {
 export type Upstream = LocalUpstream | RemoteUpstream;
 
 export type ConnectOptions = {
+  signal?: AbortSignal;
   startTimeoutMs?: number;
   shutdownGraceMs?: number;
   env?: NodeJS.ProcessEnv;
@@ -662,6 +664,26 @@ export async function terminateUpstream(upstream: Upstream, graceMs?: number): P
   });
 }
 
+async function connectClient(
+  client: Client,
+  transport: StdioClientTransport | StreamableHTTPClientTransport,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!signal) return client.connect(transport);
+  signal.throwIfAborted();
+  let listener: ReturnType<typeof addAbortListener> | undefined;
+  try {
+    await Promise.race([
+      client.connect(transport),
+      new Promise<never>((_, reject) => {
+        listener = addAbortListener(signal, () => reject(signal.reason));
+      }),
+    ]);
+  } finally {
+    listener?.[Symbol.dispose]();
+  }
+}
+
 export async function connectUpstream(
   name: string,
   profile: Profile,
@@ -835,7 +857,7 @@ export async function connectUpstream(
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           await Promise.race([
-            client.connect(transport),
+            connectClient(client, transport, opts.signal),
             new Promise<never>((_, reject) => {
               timer = setTimeout(() => {
                 timedOut = true;
@@ -848,7 +870,7 @@ export async function connectUpstream(
           if (timer) clearTimeout(timer);
         }
       } else {
-        await client.connect(transport);
+        await connectClient(client, transport, opts?.signal);
       }
     };
 
@@ -1016,9 +1038,9 @@ export async function connectUpstream(
   const reportTracked = opts?.onTrackedProcesses;
   let pendingSnapshot: Promise<void> | undefined;
   const pollTracked = () => {
-    if (pendingSnapshot || !reportTracked || !transport.pid) return;
+    if (pendingSnapshot || !transport.pid) return;
     pendingSnapshot = refreshTrackedProcesses(upstream)
-      .then(reportTracked)
+      .then((processes) => reportTracked?.(processes))
       .catch(() => {})
       .finally(() => {
         pendingSnapshot = undefined;
@@ -1030,8 +1052,8 @@ export async function connectUpstream(
   let trackingInterval: ReturnType<typeof setInterval> | undefined;
   try {
     try {
-      const connectPromise = client.connect(transport);
-      if (reportTracked) {
+      const connectPromise = connectClient(client, transport, opts?.signal);
+      if (reportTracked || opts?.signal) {
         pollTracked();
         trackingInterval = setInterval(pollTracked, 100).unref();
       }

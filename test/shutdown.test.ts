@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { access, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,18 +41,17 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
-async function connectServe(...serveArgs: string[]): Promise<Client> {
+async function connectServe(...serveArgs: string[]) {
   const client = new Client({ name: "shutdown-test", version: "0.0.0" });
-  await client.connect(
-    new StdioClientTransport({
-      command: process.execPath,
-      args: [bin, "serve", ...serveArgs, "--config", configPath],
-      env,
-      stderr: "ignore",
-    }),
-  );
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [bin, "serve", ...serveArgs, "--config", configPath],
+    env,
+    stderr: "ignore",
+  });
   openClients.push(client);
-  return client;
+  await client.connect(transport);
+  return { client, pid: transport.pid };
 }
 
 async function listSessionsCli(): Promise<SessionRecord[]> {
@@ -68,6 +67,7 @@ beforeEach(async () => {
     ...getDefaultEnvironment(),
     SIMPLE_MCP_HOME: process.env.SIMPLE_MCP_HOME as string,
     SIMPLE_MCP_RUNTIME_DIR: runtimeDir,
+    SIMPLE_MCP_CACHE_DIR: join(dir, "cache"),
   };
   const config = {
     version: 1,
@@ -93,8 +93,9 @@ afterEach(async () => {
 
 describe("simple-mcp shutdown", () => {
   it("shuts down one gateway session, reaps its upstreams and files, and leaves the other session serving", async () => {
-    const client1 = await connectServe();
-    const client2 = await connectServe();
+    await cli("index", "--config", configPath);
+    const { client: client1, pid: pid1 } = await connectServe();
+    const { client: client2, pid: pid2 } = await connectServe();
 
     // Call a tool on both gateway sessions so each starts an owned upstream process.
     const res1 = (await client1.callTool({
@@ -112,19 +113,21 @@ describe("simple-mcp shutdown", () => {
     // Wait until both sessions record their tracked upstream PIDs.
     let sessions: SessionRecord[] = [];
     await expect
-      .poll(async () => {
-        sessions = await listSessionsCli();
-        return (
-          sessions.length === 2 &&
-          sessions.every((s) => (s.trackedUpstreams?.fx?.processes.length ?? 0) > 0)
-        );
-      })
+      .poll(
+        async () => {
+          sessions = await listSessionsCli();
+          return (
+            sessions.length === 2 &&
+            sessions.every((s) => (s.trackedUpstreams?.fx?.processes.length ?? 0) > 0)
+          );
+        },
+        { timeout: 5_000 },
+      )
       .toBe(true);
 
-    const [target, survivor] = sessions;
-    expect(target).toBeDefined();
-    expect(survivor).toBeDefined();
-    if (!target || !survivor) return;
+    const target = sessions.find((session) => session.pid === pid1);
+    const survivor = sessions.find((session) => session.pid === pid2);
+    if (!target || !survivor) throw new Error("Could not associate clients with session records");
 
     const targetUpstreamPids = target.trackedUpstreams?.fx?.processes.map((p) => p.pid) ?? [];
     expect(targetUpstreamPids.length).toBeGreaterThan(0);
@@ -155,10 +158,10 @@ describe("simple-mcp shutdown", () => {
       arguments: { name: "fx.whoami", arguments: {} },
     })) as { content: { text: string }[] };
     expect(afterRes.content[0]?.text).toBe("A");
-  });
+  }, 15_000);
 
   it("shuts down a single-server session gracefully", async () => {
-    const client = await connectServe("fx");
+    const { client } = await connectServe("fx");
     const res = (await client.callTool({ name: "whoami" })) as { content: { text: string }[] };
     expect(res.content[0]?.text).toBe("A");
 
@@ -175,6 +178,70 @@ describe("simple-mcp shutdown", () => {
     await expect.poll(() => exists(target.socketPath)).toBe(false);
     expect(await listSessionsCli()).toEqual([]);
   });
+
+  it("reaps a cold gateway's background indexer and its child during initialization", async () => {
+    const pidFile = join(dir, "indexer-pids.json");
+    await writeFile(
+      configPath,
+      stringifyToml({
+        version: 1,
+        servers: {
+          fx: {
+            default: "a",
+            profiles: {
+              a: {
+                command: process.execPath,
+                args: [
+                  "--input-type=module",
+                  "-e",
+                  `
+                    import { spawn } from "node:child_process";
+                    import { writeFileSync } from "node:fs";
+                    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], {
+                      stdio: "ignore",
+                    });
+                    writeFileSync(process.argv[1], JSON.stringify([process.pid, child.pid]));
+                    process.on("SIGTERM", () => {});
+                    setInterval(() => {}, 60000);
+                  `,
+                  pidFile,
+                ],
+              },
+            },
+          },
+        },
+      }),
+    );
+
+    const { pid: servePid } = await connectServe();
+    let indexerPids: number[] = [];
+    try {
+      await expect
+        .poll(
+          async () => {
+            try {
+              indexerPids = JSON.parse(await readFile(pidFile, "utf8")) as number[];
+            } catch {
+              return false;
+            }
+            return indexerPids.length === 2 && indexerPids.every(isPidAlive);
+          },
+          { timeout: 5_000 },
+        )
+        .toBe(true);
+      const target = (await listSessionsCli()).find((session) => session.pid === servePid);
+      if (!target) throw new Error("Could not find the cold gateway session");
+
+      const { stdout } = await cli("shutdown", "--session", target.id);
+      expect(JSON.parse(stdout)).toEqual({ session: target.id, shuttingDown: true });
+      await expect.poll(() => isPidAlive(target.pid), { timeout: 5_000 }).toBe(false);
+      expect(indexerPids.filter(isPidAlive)).toEqual([]);
+    } finally {
+      for (const pid of indexerPids.filter(isPidAlive)) {
+        process.kill(pid, "SIGKILL");
+      }
+    }
+  }, 15_000);
 
   it("returns a clear error for an unknown or stale session ID", async () => {
     await expect(cli("shutdown", "--session", "doesnotexist")).rejects.toThrow(
