@@ -401,6 +401,53 @@ export const main = defineCommand({
         console.log(JSON.stringify(summary));
       },
     }),
+    test: defineCommand({
+      meta: {
+        description:
+          "Start each profile, list its tools, and stop it (checks that a server connects; add --json for machine-readable output)",
+      },
+      args: {
+        server: {
+          type: "positional",
+          required: false,
+          description: "Logical server name (omit to test every server)",
+        },
+        profile: { type: "string", description: "Only test this profile" },
+        json: { type: "boolean", description: "Print JSON instead of text", default: false },
+        ...configArg,
+      },
+      async run({ args }) {
+        const { loadLayeredConfig } = await import("../config/config.js");
+        const { formatSetupErrors } = await import("../config/errors.js");
+        const { formatProfileTestResults, testProfiles } = await import(
+          "../catalog/test-profiles.js"
+        );
+        if (args.profile && !args.server) {
+          throw new Error(
+            "--profile needs a server name: simple-mcp test <server> --profile <name>",
+          );
+        }
+        const loaded = await loadLayeredConfig(args.config);
+        const selected = args.server ? [args.server] : Object.keys(loaded.serverErrors);
+        const blocking = [
+          ...loaded.fileErrors,
+          ...selected.flatMap((name) => loaded.serverErrors[name] ?? []),
+        ];
+        if (blocking.length > 0) {
+          throw new Error(formatSetupErrors(blocking));
+        }
+        const results = await testProfiles(loaded, {
+          ...(args.server ? { server: args.server } : {}),
+          ...(args.profile ? { profile: args.profile } : {}),
+        });
+        console.log(
+          args.json ? JSON.stringify(results, null, 2) : formatProfileTestResults(results),
+        );
+        if (results.some((r) => !r.ok)) {
+          process.exitCode = 1;
+        }
+      },
+    }),
     sessions: defineCommand({
       meta: { description: "List active simple-mcp serve sessions (JSON)" },
       async run() {
