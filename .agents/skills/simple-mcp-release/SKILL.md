@@ -5,14 +5,16 @@ description: Maintainer-only. Use when cutting a new simple-mcp release to npm (
 
 # Releasing simple-mcp
 
-`@simple-mcp/cli` is published to npm from GitHub Actions. Nobody runs `npm publish` from a laptop. The flow matches fhir-zod's: you run two workflows by hand, with a PR in between.
+`@simple-mcp/cli` is published to npm from GitHub Actions through npm trusted publishing (OIDC). There is no npm token anywhere. Nobody runs `npm publish` from a laptop; 0.0.1 was the one-time exception, because a trusted publisher can only be added to a package that already exists. The flow matches fhir-zod's: you run two workflows by hand, with a PR in between.
 
 ## One-time setup (already done unless a step fails)
 
 - The npm org `simple-mcp` owns `@simple-mcp/cli`.
-- These repository secrets are set:
-  - `NPM_TOKEN`: an npm token that can publish to `@simple-mcp`
-  - `APP_ID` and `APP_PRIVATE_KEY`: a GitHub App, so that CI runs on the version-bump PR. The default `GITHUB_TOKEN` doesn't trigger `pull_request` events.
+- `@simple-mcp/cli` has a trusted publisher on npmjs.com (package Settings, then Trusted publishing): GitHub Actions, user `alysivji`, repo `simple-mcp`, workflow `release.yml`, no environment, with **publish** allowed. Trusted publishers created after Sep 3, 2026 allow only `npm stage publish` by default, and a plain `npm publish` is rejected without publish allowed. The same setting from the terminal: `npm trust github @simple-mcp/cli --file release.yml --repo alysivji/simple-mcp --allow-publish` (needs npm 11.15 or newer).
+- A new trusted publisher must publish successfully within 2 days, or it expires and has to be deleted and recreated. npm doesn't check the settings when they're saved; the first release is the test.
+- `release.yml` needs `permissions: id-token: write`, npm 11.5.1 or newer (checked in the workflow), and `repository.url` in `package.json` pointing at this repo (`git+https://github.com/alysivji/simple-mcp.git`, the form npm normalizes to). Don't rename `release.yml` without updating the trusted publisher.
+- Publishing access is set to "Require 2FA and disallow tokens".
+- Optional: `APP_ID` and `APP_PRIVATE_KEY` secrets, for the version-bump workflow (a GitHub App token, so CI runs on its PR). Without them, bump `version` in a normal PR.
 
 ## Steps
 
@@ -33,7 +35,7 @@ description: Maintainer-only. Use when cutting a new simple-mcp release to npm (
    gh run watch "$(gh run list --workflow release.yml --limit 1 --json databaseId -q '.[0].databaseId')"
    ```
 
-   It runs `npm run check`, `pack:check` and an `npx` smoke test, refuses to continue if the tag already exists, then tags `vX.Y.Z` and runs `npm publish --provenance --ignore-scripts`. If the publish fails, it deletes the tag. Finally, it creates the GitHub release with generated notes.
+   It runs `npm run check`, `pack:check` and an `npx` smoke test, refuses to continue if the tag already exists, then tags `vX.Y.Z` and runs `npm publish --provenance --ignore-scripts` (authenticated through trusted publishing). If the publish fails, it deletes the tag. Finally, it creates the GitHub release with generated notes.
 6. **Verify from a clean directory:**
 
    ```sh
@@ -45,6 +47,7 @@ description: Maintainer-only. Use when cutting a new simple-mcp release to npm (
 
 ## If something goes wrong
 
+- **The publish step fails with 401/403/404 (`ENEEDAUTH`, "not in this registry"):** the trusted publisher doesn't match. Check the repo, the workflow file name (`release.yml`, not the path), that publish is allowed, not just stage publish, and that it hasn't expired. The workflow deletes the tag, so fix it on npmjs.com and rerun.
 - **The release workflow failed before publishing:** fix the problem on `main` and rerun it. The tag was either never created or was deleted.
 - **The publish succeeded but a later step failed** (for example, `gh release create`): don't rerun the workflow, because the tag check will stop it. Create the GitHub release by hand with `gh release create vX.Y.Z --generate-notes`.
 - **A bad version reached npm:** npm never allows a version number to be reused. Use `npm deprecate @simple-mcp/cli@X.Y.Z "reason"` and ship a patch. Only unpublish within 72 hours and as a last resort.

@@ -2,7 +2,9 @@ name: Release
 
 # Manual release, same flow as fhir-zod: bump the version with the
 # "Prepare Version Bump" workflow, merge that PR, then run this on main.
-# Needs the NPM_TOKEN repository secret.
+# Publishes with npm trusted publishing (OIDC): no npm token or secret.
+# npm trusts this workflow file (release.yml) in alysivji/simple-mcp; renaming
+# the file breaks publishing until the trusted publisher on npmjs.com is updated.
 on:
   workflow_dispatch:
     inputs:
@@ -37,6 +39,11 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
           registry-url: https://registry.npmjs.org
+
+      - name: Check npm supports trusted publishing
+        run: |
+          npm --version
+          node -e 'const [a,b,c]=process.argv[1].split(".").map(Number); if (a<11||(a===11&&(b<5||(b===5&&c<1)))) { console.error("npm >= 11.5.1 is required for trusted publishing"); process.exit(1) }' "$(npm --version)"
 
       - name: Install dependencies
         run: npm ci
@@ -76,8 +83,6 @@ jobs:
           fi
 
       - name: Publish release artifacts
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
