@@ -73,6 +73,8 @@ simple-mcp add deepwiki --global --url https://mcp.deepwiki.com/mcp
 simple-mcp add github --global --url https://api.githubcopilot.com/mcp/ --header 'Authorization: Bearer ${GITHUB_PERSONAL_ACCESS_TOKEN}'
 ```
 
+`simple-mcp add` creates new servers only. To add another profile to an existing server (for example `headless` next to `my-chrome`), rename a profile, or change the `default`, edit the TOML directly, then run `simple-mcp check` and `simple-mcp test`.
+
 `simple-mcp add --url` rejects literal secrets in `--header` or query parameters — pass a `${VAR}` template in single quotes instead and save the value with `simple-mcp env set` (you can declare `[servers.<name>.settings.<key>]` afterwards by editing the TOML).
 
 Or start from the Tilt + Chrome example in [examples/config.toml](examples/config.toml).
@@ -88,6 +90,21 @@ Validate both global and repo configs (checks syntax, unknown keys, missing env 
 ```sh
 simple-mcp check         # add --json for machine-readable output
 ```
+
+`check` lists every server and profile with its description, and points out any that have none. Descriptions are what agents read to choose a server and profile, so the config doubles as documentation.
+
+Then make sure simple-mcp can actually start and talk to each server. `test` starts each profile, lists its tools, and stops it, without needing an agent:
+
+```sh
+simple-mcp test                                   # every server and profile
+simple-mcp test chrome-devtools --profile headless
+simple-mcp test tilt --tools                      # also list tool names
+simple-mcp test --json                            # for agents and scripts; exits 1 if any profile fails
+```
+
+`test` shows each server's resolved settings and where each value came from (for example `port=10351 from TILT_PORT in the shell environment`; secrets are never shown). It catches problems `check` cannot, such as a misspelled npm package. It proves the MCP server starts, not that whatever it talks to is reachable: most servers (Chrome DevTools, Tilt) only connect to the browser or dev server on their first tool call.
+
+CLI errors are written for the person at the terminal, with commands you can run. The same problems reported to agents through gateway tools keep their agent-facing wording. Set `SIMPLE_MCP_DEBUG=1` to see stack traces. Output uses your terminal's own colours and turns them off when piped or when `NO_COLOR` is set.
 
 > **Trust note:** Repo `.simple-mcp/config.toml` files are not gated by an approval prompt. Opening an agent in a cloned repository can run commands defined in that repo's config without asking — including after a `git pull` — because `simple-mcp serve` indexes uncached profiles in the background. See [ADR 005](docs/decisions/005-global-and-repo-config.md).
 

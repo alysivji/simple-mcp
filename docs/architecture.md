@@ -47,7 +47,7 @@ flowchart LR
 
     U1["Upstream: local stdio server<br/>(active profile)"]
     U2["Upstream: remote Streamable HTTP server<br/>(https://... + headers)"]
-    CLI["simple-mcp CLI<br/>setup / install / add / init / list / check / schema / sessions / status / switch / set / env / index"]
+    CLI["simple-mcp CLI<br/>setup / install / add / init / list / check / test / schema / sessions / status / switch / set / env / index"]
 
     M <-- "stdio JSON-RPC<br/>6 gateway tools" --> G
     G --> S1 & S2
@@ -71,7 +71,9 @@ flowchart LR
 | `src/config/list.ts` | Offline inspection for `simple-mcp list` (config files in use, per-server source, replaced global servers; never exposes `env` values). |
 | `src/config/env-file.ts` | Parses, loads, and safely updates `0600` `.env` files (`~/.simple-mcp/.env` and gitignored `.simple-mcp/.env`), checks gitignore/tracking status, and computes live-reload keys. |
 | `src/config/templates.ts` | Launch-time single-pass `${settings.<key>}`, `${VAR}`, and `${VAR:-default}` expansion in `args`, `env`, `url`, and `headers` (never `command`, never cached), HTTPS/localhost and host-restriction validation for remote URLs, precedence resolution (`override > process.env > repo .env > global .env > default`), and `sameLaunchSettings` comparison without exposing secret values. |
-| `src/config/errors.ts` | Single setup-error format (`Problem`, `Where`, `Fix`, no-retry notice) shared by the gateway, `status`, and `check`. |
+| `src/config/errors.ts` | Single setup-error format (`Problem`, `Where`, `Fix`) shared by the gateway, `status`, `check`, and `test`. Two audiences: agents get the no-retry or `configure` guidance; people at the CLI get commands to run (`userFix`). `setupFailure` carries the structured error on thrown errors so the CLI can re-render it. |
+| `src/config/style.ts` | Semantic CLI colours via Node's `util.styleText` (basic ANSI only, off for non-TTY and `NO_COLOR`). Formatters take a `Style`; tests and `--json` use the plain one. |
+| `src/catalog/test-profiles.ts` | `simple-mcp test`: start each profile through `indexProfile`, list tools, stop, and report resolved settings with their sources. |
 | `src/config/schema.ts` | Generates `schema/v1.json` from the Zod schema for editor validation and `simple-mcp schema`. |
 | `src/config/init.ts` | Creates a commented starter `.simple-mcp/config.toml` (repo or `--global`) without overwriting existing files. |
 | `src/config/check.ts` | Offline validation for `simple-mcp check` across both global and repo configs (syntax, schema, unknown keys, missing env vars, remote URL/header rules, missing local commands) without making network requests, naming the file behind each problem. |

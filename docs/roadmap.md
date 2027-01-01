@@ -78,6 +78,23 @@ Make simple-mcp usable day to day in Claude Code, Codex, and Antigravity (`agy`)
 - [x] Add a skill usable by all three agents covering authoring `.simple-mcp/config.toml`, running `check`, and handling setup errors.
 - [x] Run end-to-end validation in Claude Code, Codex, and `agy` with Tilt and Chrome (profile switching, live config edit, and broken config); record results and settle ADR 003.
 
+### 1.4 — New-user experience
+
+Found by walking a new user through install → setup → add → check → switch → break it with the published 0.0.2 (session notes kept outside the repo; the findings are summarized here).
+
+- [x] Add `simple-mcp test [server] [--profile] [--tools] [--json]`: start each profile, list its tools, stop it, and show resolved settings with their sources. It answers "did I connect this properly?" without an agent and catches what `check` cannot (for example a misspelled npm package).
+- [x] Write CLI errors for people (commands to run, no agent guidance, no stack traces) while gateway tools and `--json` keep the agent wording. Say where a setting's value came from, point setting errors at the declaration, and name missing npm packages.
+- [x] Make `check` say what it checked (server and profile counts, descriptions) and nudge about undocumented servers and profiles, since agents read descriptions to choose.
+- [x] Semantic colours in terminal output (basic ANSI, off when piped or `NO_COLOR`).
+- [x] Add a user-facing `simple-mcp-onboarding` skill, built from the walkthrough (alongside `simple-mcp-config`).
+- [ ] `setup`: open with a plain summary ("found N servers: …; each agent ends up with one simple-mcp entry; backups at …"), say when a server is identical in several agents and imported once, ask global vs repo up front, and skip stale folder-specific servers without a prompt.
+- [ ] `setup`: give the generated global config a global header (not the repo "commit this file" header), drop the commented examples next to imported servers, name imported profiles meaningfully instead of `default`, and import literal values such as `TILT_PORT = "10350"` as declared settings.
+- [ ] `add`: add or replace a profile on an existing server (`--profile` works only for new servers today), and add ways to rename a profile, set the default, and remove a server or profile.
+- [ ] Attach resolved non-secret settings and their sources to upstream tool-call errors (for example `port=10399 from a runtime override`), since reachability problems only show up on calls. Today the context lists settings only when they fell back to a default.
+- [ ] Cap `search_tools` results (it returned all 38 Chrome tools for "open a web page", with the right one first) to save agent context.
+- [ ] Optional smoke call in `test` to prove the thing behind the server (browser, dev server) is reachable.
+- [ ] `--help` prints the npx cache path in USAGE; show `simple-mcp <command>` instead.
+
 **Release criterion:** a developer can add one simple-mcp entry per repo in Claude Code, Codex, or `agy`, author `.simple-mcp/config.toml` with schema/CLI/skill support, reach Tilt and Chrome through search, switch profiles or edit the config without restarting the agent, and get actionable errors when setup is broken. Automated tests use fixtures only; live Tilt, Chrome, and agent runs stay opt-in.
 
 ## Later
@@ -96,6 +113,8 @@ Needs its own ADR. Open design questions to settle:
 ### Terminal UI (much later)
 
 Add an interactive terminal UI after the MVP and persistent servers, calling the same management operations as the CLI (lazy-loaded, with headless tests and non-TTY CLI equivalents). `scriptc` is dropped.
+
+The new-user walkthrough suggested two uses: onboarding (a checklist of detected servers per agent, a plain summary, then confirm; the same steps as `setup`) and a browser (servers, profiles, cached tools, a "test" button that calls the same operation as `simple-mcp test`, and switching). Show cached tool lists by default so browsing never starts a server by surprise.
 
 ### Other deferred items
 

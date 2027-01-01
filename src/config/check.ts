@@ -21,6 +21,7 @@ import {
   missingSettingError,
   type SetupError,
 } from "./errors.js";
+import { highlightCommands, plainStyle, type Style } from "./style.js";
 import { expandProfileTemplates } from "./templates.js";
 
 export type CheckResult = {
@@ -161,6 +162,7 @@ export function checkProfileSetup(opts: {
           ...(inv.definition.env ? { envVar: inv.definition.env } : {}),
           secret: inv.definition.secret,
           agentSettable: isSettingAgentSettable(inv.definition),
+          source: inv.source,
         }),
       );
     }
@@ -241,7 +243,7 @@ export async function checkConfig(
     ok: errors.length === 0,
     configPath,
     errors,
-    formatted: errors.map(formatSetupError),
+    formatted: errors.map((e) => formatSetupError(e)),
   };
 }
 
@@ -253,6 +255,16 @@ export type LayeredCheckResult = CheckResult & {
   useGlobal: boolean;
   useGlobalSource?: string;
   warnings: string[];
+  /** What was checked: every server with its profiles and descriptions. */
+  servers: CheckedServer[];
+};
+
+export type CheckedServer = {
+  name: string;
+  scope?: "global" | "repo";
+  description?: string;
+  defaultProfile: string;
+  profiles: { name: string; description?: string }[];
 };
 
 /**
@@ -322,19 +334,33 @@ export async function checkLayeredConfig(
     useGlobal: loaded.useGlobal,
     ...(loaded.useGlobalSource ? { useGlobalSource: loaded.useGlobalSource } : {}),
     warnings,
+    servers: Object.entries(loaded.config.servers).map(([name, srv]) => ({
+      name,
+      ...(loaded.serverSources[name]?.scope ? { scope: loaded.serverSources[name].scope } : {}),
+      ...(srv.description ? { description: srv.description } : {}),
+      defaultProfile: srv.default,
+      profiles: Object.entries(srv.profiles).map(([p, prof]) => ({
+        name: p,
+        ...(prof.description ? { description: prof.description } : {}),
+      })),
+    })),
     errors,
-    formatted: errors.map(formatSetupError),
+    formatted: errors.map((e) => formatSetupError(e)),
   };
 }
 
 /** Format a `LayeredCheckResult` for readable terminal output. */
-export function formatCheckResult(result: LayeredCheckResult): string {
+export function formatCheckResult(result: LayeredCheckResult, st: Style = plainStyle): string {
   const warningBlock =
     result.warnings.length > 0
-      ? `${result.warnings.map((w) => `Warning: ${w}`).join("\n")}\n\n`
+      ? `${result.warnings.map((w) => `${st.warn("Warning:")} ${w}`).join("\n")}\n\n`
       : "";
   if (!result.ok) {
-    return `${warningBlock}${result.formatted.join("\n\n")}`;
+    // `formatted` keeps the agent wording (it matches the gateway); people get commands to run.
+    return `${warningBlock}${result.errors
+      .map((e) => formatSetupError(e, "user"))
+      .map((f) => highlightCommands(f.replace(/^Error:/, st.fail("Error:")), st))
+      .join("\n\n")}`;
   }
   const checked: string[] = [];
   if (result.useGlobal && result.globalConfig.exists) {
@@ -349,5 +375,28 @@ export function formatCheckResult(result: LayeredCheckResult): string {
   if (checked.length === 0) {
     return `${warningBlock}OK: no config files found (global or repo)${suffix}`;
   }
-  return `${warningBlock}OK (${checked.join(", ")})${suffix}`;
+  const profileCount = result.servers.reduce((n, s) => n + s.profiles.length, 0);
+  const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
+  const lines = [
+    `${warningBlock}${st.ok("OK:")} ${plural(result.servers.length, "server")}, ${plural(profileCount, "profile")} (${checked.join(", ")})${suffix}`,
+  ];
+  const undocumented: string[] = [];
+  for (const srv of result.servers) {
+    lines.push(`  ${st.name(srv.name)}${srv.description ? st.dim(` — ${srv.description}`) : ""}`);
+    if (!srv.description) undocumented.push(srv.name);
+    for (const p of srv.profiles) {
+      const mark = p.name === srv.defaultProfile ? " (default)" : "";
+      lines.push(`    ${p.name}${mark}${p.description ? st.dim(` — ${p.description}`) : ""}`);
+      if (!p.description) undocumented.push(`${srv.name}/${p.name}`);
+    }
+  }
+  if (undocumented.length > 0) {
+    lines.push(
+      `${st.warn("Tip:")} add a description to ${undocumented.join(", ")}. Agents read descriptions to pick the right server and profile.`,
+    );
+  }
+  lines.push(
+    st.dim(`Checked config only; run "${st.cmd("simple-mcp test")}" to start each server.`),
+  );
+  return lines.join("\n");
 }

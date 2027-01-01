@@ -37,7 +37,11 @@ const whoami = async (tool = "whoami") => {
 
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "smcp-"));
-  env = { ...getDefaultEnvironment(), SIMPLE_MCP_RUNTIME_DIR: join(dir, "run") };
+  env = {
+    ...getDefaultEnvironment(),
+    SIMPLE_MCP_HOME: process.env.SIMPLE_MCP_HOME as string,
+    SIMPLE_MCP_RUNTIME_DIR: join(dir, "run"),
+  };
   const config = {
     version: 1,
     servers: {

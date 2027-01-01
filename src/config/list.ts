@@ -59,7 +59,7 @@ export async function listConfigs(
       profiles: srv ? Object.keys(srv.profiles) : [],
       ...(srv?.description ? { description: srv.description } : {}),
       ...(replacedGlobal ? { replacedGlobal } : {}),
-      ...(errs && errs.length > 0 ? { errors: errs.map(formatSetupError) } : {}),
+      ...(errs && errs.length > 0 ? { errors: errs.map((e) => formatSetupError(e)) } : {}),
     });
   }
 
@@ -70,7 +70,7 @@ export async function listConfigs(
     ...(loaded.useGlobalSource ? { useGlobalSource: loaded.useGlobalSource } : {}),
     servers,
     replacedServers: loaded.replacedServers,
-    errors: loaded.fileErrors.map(formatSetupError),
+    errors: loaded.fileErrors.map((e) => formatSetupError(e)),
   };
 }
 
