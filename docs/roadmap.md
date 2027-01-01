@@ -89,7 +89,8 @@ Found by walking a new user through install → setup → add → check → swit
 - [ ] `setup`: open with a plain summary ("found N servers: …; each agent ends up with one simple-mcp entry; backups at …"), say when a server is identical in several agents and imported once, ask global vs repo up front, and skip stale folder-specific servers without a prompt.
 - [ ] `setup`: give the generated global config a global header (not the repo "commit this file" header), drop the commented examples next to imported servers, name imported profiles meaningfully instead of `default`, and import literal values such as `TILT_PORT = "10350"` as declared settings.
 - [ ] `add`: add or replace a profile on an existing server (`--profile` works only for new servers today), and add ways to rename a profile, set the default, and remove a server or profile.
-- [ ] Attach resolved non-secret settings and their sources to upstream tool-call errors (for example `port=10399 from TILT_PORT`), since reachability problems only show up on calls.
+- [ ] Attach resolved non-secret settings and their sources to upstream tool-call errors (for example `port=10399 from a runtime override`), since reachability problems only show up on calls. Today the context lists settings only when they fell back to a default.
+- [ ] Cap `search_tools` results (it returned all 38 Chrome tools for "open a web page", with the right one first) to save agent context.
 - [ ] Optional smoke call in `test` to prove the thing behind the server (browser, dev server) is reachable.
 - [ ] `--help` prints the npx cache path in USAGE; show `simple-mcp <command>` instead.
 
