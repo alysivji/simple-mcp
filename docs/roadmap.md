@@ -121,7 +121,7 @@ The new-user walkthrough suggested two uses: onboarding (a checklist of detected
 
 - Community-provided server definitions and reusable templates.
 - Additional CLI commands: `doctor` and `uninstall` (currently `setup`, `install <harness-name>`, `add`, `list`, `check`, `init --global`, `set`, and `env set/unset` are implemented).
-- Remote/HTTP upstream connections: Streamable HTTP with header auth is implemented; OAuth browser login ([ADR 006](decisions/006-oauth-login.md), proposed) and `simple-mcp setup` import for remote servers are planned next.
+- Remote/HTTP upstream connections: Streamable HTTP with header auth is implemented; OAuth browser login is designed and planned next ([ADR 006](decisions/006-oauth-login.md#implementation-plan)). `simple-mcp setup` import for remote servers comes later.
 - Config writes, pinned servers, and per-tool allow rules.
 - Agents other than Claude Code, Codex, and `agy`.
 - Listing the published JSON Schema in the public SchemaStore catalog.
