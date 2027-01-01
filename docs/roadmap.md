@@ -90,11 +90,11 @@ Found by walking a new user through install → setup → add → check → swit
 - [x] `setup`: open with a plain summary ("found N servers: …; each agent ends up with one simple-mcp entry; backups at …"), say when a server is identical in several agents and imported once, ask global vs repo up front, and skip stale folder-specific servers without a prompt.
 - [x] `setup`: give the generated global config a global header (not the repo "commit this file" header), drop the commented examples next to imported servers, name imported profiles meaningfully instead of `default`, and import literal values such as `TILT_PORT = "10350"` as declared settings. Decisions and what's left out are in [ADR 007](decisions/007-setup-imports.md).
 - [ ] `setup`: show agent-config diffs in one format (today `- remove server …` prose sits next to JSON/TOML `+` lines), and say whether `SIMPLE_MCP_HOME` affects the agent entries (it doesn't; a custom home silently diverges).
-- [ ] `add`: add or replace a profile on an existing server (`--profile` works only for new servers today), and add ways to rename a profile, set the default, and remove a server or profile.
-- [ ] Attach resolved non-secret settings and their sources to upstream tool-call errors (for example `port=10399 from a runtime override`), since reachability problems only show up on calls. Today the context lists settings only when they fell back to a default.
-- [ ] Cap `search_tools` results (it returned all 38 Chrome tools for "open a web page", with the right one first) to save agent context.
+- [x] `add`: add or replace a profile on an existing server (`--profile`, `--replace`, `--default`), plus `profile rename`, `profile default`, `profile remove`, and `remove`.
+- [x] Attach resolved non-secret settings and their sources to upstream tool-call errors (for example `port=10399 (from a runtime override ...)`), since reachability problems only show up on calls.
+- [x] Cap `search_tools` results (default 10, configurable up to 50 via `limit`, with `totalMatches` and `truncated` when capped) to save agent context.
 - [ ] Optional smoke call in `test` to prove the thing behind the server (browser, dev server) is reachable.
-- [ ] `--help` prints the npx cache path in USAGE; show `simple-mcp <command>` instead.
+- [x] `--help` prints the npx cache path in USAGE; show `simple-mcp <command>` instead.
 
 **Release criterion:** a developer can add one simple-mcp entry per repo in Claude Code, Codex, or `agy`, author `.simple-mcp/config.toml` with schema/CLI/skill support, reach Tilt and Chrome through search, switch profiles or edit the config without restarting the agent, and get actionable errors when setup is broken. Automated tests use fixtures only; live Tilt, Chrome, and agent runs stay opt-in.
 

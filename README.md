@@ -77,7 +77,7 @@ simple-mcp add deepwiki --global --url https://mcp.deepwiki.com/mcp
 simple-mcp add github --global --url https://api.githubcopilot.com/mcp/ --header 'Authorization: Bearer ${GITHUB_PERSONAL_ACCESS_TOKEN}'
 ```
 
-`simple-mcp add` creates new servers only. To add another profile to an existing server (for example `headless` next to `my-chrome`), rename a profile, or change the `default`, edit the TOML directly, then run `simple-mcp check` and `simple-mcp test`.
+`simple-mcp add` also manages profiles on existing servers: pass `--profile <name>` to add a profile (with `--replace` to overwrite an existing one, and `--default` to make it the default). Use `simple-mcp profile rename <server> <old> <new>`, `simple-mcp profile default <server> <profile>`, `simple-mcp profile remove <server> <profile>`, and `simple-mcp remove <server>` (add `--global` for `~/.simple-mcp/config.toml`) to maintain entries without hand-editing TOML. Then run `simple-mcp check` and `simple-mcp test`.
 
 `simple-mcp add --url` rejects literal secrets in `--header` or query parameters — pass a `${VAR}` template in single quotes instead and save the value with `simple-mcp env set` (you can declare `[servers.<name>.settings.<key>]` afterwards by editing the TOML).
 

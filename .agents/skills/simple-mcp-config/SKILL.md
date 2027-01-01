@@ -17,7 +17,11 @@ For a first-time setup or the end-to-end journey (import from agents, add, confi
    simple-mcp init --global   # create global ~/.simple-mcp/config.toml
    simple-mcp add <name> -- <command...>          # add local stdio server to repo config
    simple-mcp add <name> --global -- <command...> # add local stdio server to global config
+   simple-mcp add <name> --profile <p> [--replace] [--default] -- <command...> # add or replace a profile
    simple-mcp add <name> --url https://... [--header 'Authorization: Bearer ${TOKEN}'] [--global]
+   simple-mcp profile rename <server> <old> <new> [--global]
+   simple-mcp profile default <server> <profile> [--global]
+   simple-mcp remove <server> [--profile <p>] [--global]
    simple-mcp list            # see active config files and server sources
    ```
    `init` creates a starter config with comments and the `#:schema` header, and never overwrites an existing file. `add` previews the diff, preserves comments and `${VAR}` templates, rejects literal secrets in `--header` or query params, and asks before writing.

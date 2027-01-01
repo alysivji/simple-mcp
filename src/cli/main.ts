@@ -211,11 +211,23 @@ export const main = defineCommand({
         },
         profile: {
           type: "string",
-          description: "Profile name (default: default)",
+          description:
+            "Profile name (default: default); adds a profile when the server already exists",
+        },
+        replace: {
+          type: "boolean",
+          description: "Replace an existing profile on an existing server",
+          default: false,
+        },
+        default: {
+          type: "boolean",
+          description: "Set the added or replaced profile as the server's default",
+          default: false,
         },
         description: {
           type: "string",
-          description: "Short description of the server",
+          description:
+            "Short description (server description for a new server, profile description when adding a profile)",
         },
         yes: {
           type: "boolean",
@@ -286,6 +298,8 @@ export const main = defineCommand({
             global: args.global,
             ...(args.config ? { config: args.config } : {}),
             ...(args.profile ? { profile: args.profile } : {}),
+            ...(args.replace ? { replace: true } : {}),
+            ...(args.default ? { setDefault: true } : {}),
             ...(args.description ? { description: args.description } : {}),
           });
 
@@ -313,11 +327,307 @@ export const main = defineCommand({
           }
 
           await applyPlannedChange(plan.change);
-          console.log(`Added "${args.name}" to ${plan.targetPath}`);
+          if (plan.action === "add-server") {
+            console.log(`Added "${args.name}" to ${plan.targetPath}`);
+          } else {
+            const verb = plan.action === "replace-profile" ? "Replaced" : "Added";
+            const defaultNote = plan.setDefault ? " (set as default)" : "";
+            console.log(
+              `${verb} profile "${plan.profile}" on "${args.name}"${defaultNote} in ${plan.targetPath}`,
+            );
+          }
         } catch (err) {
           console.error(err instanceof Error ? err.message : String(err));
           process.exitCode = 1;
         }
+      },
+    }),
+    remove: defineCommand({
+      meta: {
+        description:
+          "Remove a server (or one of its profiles with --profile) from repo or global config",
+      },
+      args: {
+        server: {
+          type: "positional",
+          required: true,
+          description: "Logical server name",
+        },
+        profile: {
+          type: "string",
+          description: "Remove only this profile instead of the whole server",
+        },
+        ...configArg,
+        global: {
+          type: "boolean",
+          description: "Edit the global config at ~/.simple-mcp/config.toml",
+          default: false,
+        },
+        yes: {
+          type: "boolean",
+          alias: "y",
+          description: "Apply changes without prompting",
+          default: false,
+        },
+      },
+      async run({ args }) {
+        const { planRemoveServerOrProfile } = await import("../config/add.js");
+        const { applyPlannedChange, formatChangePreview } = await import("../config/safe-write.js");
+        const { confirmAction } = await import("./confirm.js");
+
+        try {
+          const plan = await planRemoveServerOrProfile({
+            server: args.server,
+            ...(args.profile ? { profile: args.profile } : {}),
+            global: args.global,
+            ...(args.config ? { config: args.config } : {}),
+          });
+
+          console.log(`Update ${plan.scope} config: ${plan.targetPath}`);
+          console.log("");
+          console.log(formatChangePreview(plan.change));
+          console.log("");
+
+          const decision = await confirmAction({
+            yes: args.yes,
+            prompt: `Update ${plan.targetPath}? [y/N] `,
+          });
+          if (!decision.confirmed) {
+            console.error(decision.message);
+            process.exitCode = 1;
+            return;
+          }
+
+          await applyPlannedChange(plan.change);
+          if (plan.removedKind === "profile") {
+            console.log(
+              `Removed profile "${args.profile}" from "${args.server}" in ${plan.targetPath}`,
+            );
+          } else {
+            console.log(`Removed "${args.server}" from ${plan.targetPath}`);
+          }
+        } catch (err) {
+          console.error(err instanceof Error ? err.message : String(err));
+          process.exitCode = 1;
+        }
+      },
+    }),
+    profile: defineCommand({
+      meta: {
+        description: "Manage server profiles in config.toml (`rename`, `default`, `remove`)",
+      },
+      subCommands: {
+        rename: defineCommand({
+          meta: {
+            description: "Rename a profile on a server (updates default if needed)",
+          },
+          args: {
+            server: {
+              type: "positional",
+              required: true,
+              description: "Logical server name",
+            },
+            from: {
+              type: "positional",
+              required: true,
+              description: "Existing profile name",
+            },
+            to: {
+              type: "positional",
+              required: true,
+              description: "New profile name",
+            },
+            ...configArg,
+            global: {
+              type: "boolean",
+              description: "Edit the global config at ~/.simple-mcp/config.toml",
+              default: false,
+            },
+            yes: {
+              type: "boolean",
+              alias: "y",
+              description: "Apply changes without prompting",
+              default: false,
+            },
+          },
+          async run({ args }) {
+            const { planRenameProfile } = await import("../config/add.js");
+            const { applyPlannedChange, formatChangePreview } = await import(
+              "../config/safe-write.js"
+            );
+            const { confirmAction } = await import("./confirm.js");
+
+            try {
+              const plan = await planRenameProfile({
+                server: args.server,
+                from: args.from,
+                to: args.to,
+                global: args.global,
+                ...(args.config ? { config: args.config } : {}),
+              });
+
+              console.log(`Update ${plan.scope} config: ${plan.targetPath}`);
+              console.log("");
+              console.log(formatChangePreview(plan.change));
+              console.log("");
+
+              const decision = await confirmAction({
+                yes: args.yes,
+                prompt: `Update ${plan.targetPath}? [y/N] `,
+              });
+              if (!decision.confirmed) {
+                console.error(decision.message);
+                process.exitCode = 1;
+                return;
+              }
+
+              await applyPlannedChange(plan.change);
+              const defaultNote = plan.updatedDefault ? " (updated default)" : "";
+              console.log(
+                `Renamed profile "${args.from}" to "${args.to}" on "${args.server}"${defaultNote} in ${plan.targetPath}`,
+              );
+            } catch (err) {
+              console.error(err instanceof Error ? err.message : String(err));
+              process.exitCode = 1;
+            }
+          },
+        }),
+        default: defineCommand({
+          meta: {
+            description: "Set a server's default profile in config.toml",
+          },
+          args: {
+            server: {
+              type: "positional",
+              required: true,
+              description: "Logical server name",
+            },
+            profile: {
+              type: "positional",
+              required: true,
+              description: "Profile name to make default",
+            },
+            ...configArg,
+            global: {
+              type: "boolean",
+              description: "Edit the global config at ~/.simple-mcp/config.toml",
+              default: false,
+            },
+            yes: {
+              type: "boolean",
+              alias: "y",
+              description: "Apply changes without prompting",
+              default: false,
+            },
+          },
+          async run({ args }) {
+            const { planSetDefaultProfile } = await import("../config/add.js");
+            const { applyPlannedChange, formatChangePreview } = await import(
+              "../config/safe-write.js"
+            );
+            const { confirmAction } = await import("./confirm.js");
+
+            try {
+              const plan = await planSetDefaultProfile({
+                server: args.server,
+                profile: args.profile,
+                global: args.global,
+                ...(args.config ? { config: args.config } : {}),
+              });
+
+              console.log(`Update ${plan.scope} config: ${plan.targetPath}`);
+              console.log("");
+              console.log(formatChangePreview(plan.change));
+              console.log("");
+
+              const decision = await confirmAction({
+                yes: args.yes,
+                prompt: `Update ${plan.targetPath}? [y/N] `,
+              });
+              if (!decision.confirmed) {
+                console.error(decision.message);
+                process.exitCode = 1;
+                return;
+              }
+
+              await applyPlannedChange(plan.change);
+              console.log(
+                `Set default profile of "${args.server}" to "${args.profile}" in ${plan.targetPath}`,
+              );
+            } catch (err) {
+              console.error(err instanceof Error ? err.message : String(err));
+              process.exitCode = 1;
+            }
+          },
+        }),
+        remove: defineCommand({
+          meta: {
+            description: "Remove a profile from a server in config.toml",
+          },
+          args: {
+            server: {
+              type: "positional",
+              required: true,
+              description: "Logical server name",
+            },
+            profile: {
+              type: "positional",
+              required: true,
+              description: "Profile name to remove",
+            },
+            ...configArg,
+            global: {
+              type: "boolean",
+              description: "Edit the global config at ~/.simple-mcp/config.toml",
+              default: false,
+            },
+            yes: {
+              type: "boolean",
+              alias: "y",
+              description: "Apply changes without prompting",
+              default: false,
+            },
+          },
+          async run({ args }) {
+            const { planRemoveServerOrProfile } = await import("../config/add.js");
+            const { applyPlannedChange, formatChangePreview } = await import(
+              "../config/safe-write.js"
+            );
+            const { confirmAction } = await import("./confirm.js");
+
+            try {
+              const plan = await planRemoveServerOrProfile({
+                server: args.server,
+                profile: args.profile,
+                global: args.global,
+                ...(args.config ? { config: args.config } : {}),
+              });
+
+              console.log(`Update ${plan.scope} config: ${plan.targetPath}`);
+              console.log("");
+              console.log(formatChangePreview(plan.change));
+              console.log("");
+
+              const decision = await confirmAction({
+                yes: args.yes,
+                prompt: `Update ${plan.targetPath}? [y/N] `,
+              });
+              if (!decision.confirmed) {
+                console.error(decision.message);
+                process.exitCode = 1;
+                return;
+              }
+
+              await applyPlannedChange(plan.change);
+              console.log(
+                `Removed profile "${args.profile}" from "${args.server}" in ${plan.targetPath}`,
+              );
+            } catch (err) {
+              console.error(err instanceof Error ? err.message : String(err));
+              process.exitCode = 1;
+            }
+          },
+        }),
       },
     }),
     list: defineCommand({
@@ -733,7 +1043,10 @@ async function control(
  * Print errors as plain messages rather than Node stack traces: CLI errors are
  * written for the person at the terminal. Set SIMPLE_MCP_DEBUG=1 to see stacks.
  */
-function withPlainErrors(cmd: CommandLike): void {
+function withPlainErrors(cmd: CommandLike, name?: string): void {
+  if (name && cmd.meta && !cmd.meta.name) {
+    cmd.meta.name = name;
+  }
   if (cmd.run) {
     const run = cmd.run;
     cmd.run = async (ctx) => {
@@ -746,12 +1059,13 @@ function withPlainErrors(cmd: CommandLike): void {
       }
     };
   }
-  for (const sub of Object.values(cmd.subCommands ?? {})) {
-    withPlainErrors(sub as CommandLike);
+  for (const [subName, sub] of Object.entries(cmd.subCommands ?? {})) {
+    withPlainErrors(sub as CommandLike, subName);
   }
 }
 
 type CommandLike = {
+  meta?: { name?: string };
   // biome-ignore lint/suspicious/noExplicitAny: citty's run context differs per command.
   run?: (ctx: any) => unknown;
   subCommands?: Record<string, unknown>;

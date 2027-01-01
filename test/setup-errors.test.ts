@@ -253,6 +253,68 @@ env = { TILT_PORT = "\${TILT_PORT:-10350}", API_SECRET = "\${API_SECRET}" }
     expect(fullText).toContain("[REDACTED]");
   });
 
+  it("attaches resolved non-secret settings and their sources to upstream tool errors without leaking secrets", async () => {
+    const errServerPath = join(dir, "err-settings-server.mjs");
+    await writeFile(
+      errServerPath,
+      `
+import { Server } from ${JSON.stringify(join(root, "node_modules/@modelcontextprotocol/sdk/dist/esm/server/index.js"))};
+import { StdioServerTransport } from ${JSON.stringify(join(root, "node_modules/@modelcontextprotocol/sdk/dist/esm/server/stdio.js"))};
+import { CallToolRequestSchema, ListToolsRequestSchema } from ${JSON.stringify(join(root, "node_modules/@modelcontextprotocol/sdk/dist/esm/types.js"))};
+const server = new Server({ name: "err-settings", version: "0.0.0" }, { capabilities: { tools: {} } });
+server.setRequestHandler(ListToolsRequestSchema, async () => ({
+  tools: [{ name: "fail", description: "Always fails", inputSchema: { type: "object", properties: {} } }],
+}));
+server.setRequestHandler(CallToolRequestSchema, async () => ({
+  isError: true,
+  content: [{ type: "text", text: "Connection refused on port " + process.env.TILT_PORT }],
+}));
+await server.connect(new StdioServerTransport());
+`,
+    );
+
+    const cfgPath = join(dir, "tilt-settings-err.toml");
+    const secret = "super-secret-setting-9999";
+    await writeFile(
+      cfgPath,
+      `
+version = 1
+
+[servers.tilt]
+default = "local"
+[servers.tilt.settings.port]
+type = "integer"
+env = "TILT_PORT"
+default = "10350"
+[servers.tilt.settings.token]
+type = "string"
+env = "TILT_TOKEN"
+secret = true
+[servers.tilt.profiles.local]
+command = ${JSON.stringify(process.execPath)}
+args = [${JSON.stringify(errServerPath)}]
+env = { TILT_PORT = "\${settings.port}", TILT_TOKEN = "\${settings.token}" }
+`,
+    );
+
+    const client = await connectGateway(cfgPath, { TILT_TOKEN: secret });
+    await client.callTool({
+      name: "configure",
+      arguments: { server: "tilt", settings: { port: "10399" } },
+    });
+    const res = (await client.callTool({
+      name: "call_tool",
+      arguments: { name: "tilt.fail", arguments: {} },
+    })) as { isError?: boolean; content: { text: string }[] };
+    const fullText = res.content.map((c) => c.text).join("\n");
+
+    expect(res.isError).toBe(true);
+    expect(fullText).toContain("Connection refused on port 10399");
+    expect(fullText).toContain("port=10399 (from a runtime override");
+    expect(fullText).not.toContain("token=");
+    expect(fullText).not.toContain(secret);
+  });
+
   it("init creates a valid config without overwriting, and serve uses it with no flags", async () => {
     const repoDir = join(dir, "empty-repo");
     const initRes = await run(process.execPath, [bin, "init", "--config", repoDir], { env });

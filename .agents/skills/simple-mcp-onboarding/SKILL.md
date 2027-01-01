@@ -64,7 +64,7 @@ If an agent prints a warning after setup, check the backup before blaming simple
 
 Imported servers arrive with a description (a suggestion, or what they typed), one profile called `imported`, and non-secret literal env values turned into declared settings (for example `TILT_PORT = "10350"` becomes `[servers.tilt.settings.port]`, `env = "TILT_PORT"`, `default = "10350"`). Offer to finish the job by editing the TOML, after a backup:
 
-- **Rename `imported` after what it does:** `headless`, `my-chrome`, `main`. Rename both the table and the server's `default`.
+- **Rename `imported` after what it does:** `simple-mcp profile rename <server> imported <name> --global` (for example `headless`, `my-chrome`, `main`). It renames the table and updates `default`.
 - **Add a `description`** to every server and profile. `check` points out any that are missing.
 - **Make the safe option the default.** For Chrome, use an isolated headless browser rather than attaching to their own.
 - **Replace placeholder descriptions** ("… imported by setup; describe what it is for").
@@ -79,7 +79,7 @@ Saving the file is enough. Running agents pick up changes on their next tool cal
   simple-mcp add chrome-devtools --global -- npx -y chrome-devtools-mcp@latest --headless --isolated --no-usage-statistics
   ```
   `add` previews and asks. Use `--global` for every folder; leave it out to put the server in this repo's `.simple-mcp/config.toml`.
-- **Another profile on an existing server** (for example `headless` next to `my-chrome`): `add` refuses ("Server … already exists … Edit the file directly"). Add a `[servers.<name>.profiles.<profile>]` table by hand. The same goes for renaming a profile or changing `default`.
+- **Another profile on an existing server** (for example `headless` next to `my-chrome`): pass `--profile <name>` to `simple-mcp add` (with `--replace` to overwrite an existing profile, and `--default` to make it the default). Use `simple-mcp profile rename`, `simple-mcp profile default`, `simple-mcp profile remove`, and `simple-mcp remove` to maintain profiles and servers.
 - **Chrome profiles worth offering:**
   - `headless` (`--headless --isolated`) is a fresh, throwaway browser. It's a good default.
   - `my-chrome` (`--autoConnect`) attaches to their running Chrome, which needs remote debugging enabled. It acts on their real tabs and logins, so say so.

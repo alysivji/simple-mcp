@@ -31,6 +31,9 @@ import type { SessionTrackedUpstream } from "../runtime/sessions.js";
 import { version } from "../version.js";
 import { createServerSupervisor, type ServerSupervisor } from "./supervisor.js";
 
+const DEFAULT_SEARCH_LIMIT = 10;
+const MAX_SEARCH_LIMIT = 50;
+
 const GATEWAY_TOOLS: Tool[] = [
   {
     name: "search_tools",
@@ -42,6 +45,10 @@ const GATEWAY_TOOLS: Tool[] = [
         query: {
           type: "string",
           description: "Keywords to match against tool names and descriptions (empty lists all).",
+        },
+        limit: {
+          type: "integer",
+          description: `Maximum number of results to return (default: ${DEFAULT_SEARCH_LIMIT}, max: ${MAX_SEARCH_LIMIT}).`,
         },
       },
       required: ["query"],
@@ -701,13 +708,21 @@ export function createGateway(
             }
           }
 
-          const results = searchCatalog(candidates, query);
+          const allResults = searchCatalog(candidates, query);
+          const rawLimit =
+            typeof args.limit === "number" && Number.isFinite(args.limit)
+              ? Math.floor(args.limit)
+              : DEFAULT_SEARCH_LIMIT;
+          const limit = Math.max(1, Math.min(MAX_SEARCH_LIMIT, rawLimit));
+          const truncated = allResults.length > limit;
+          const results = truncated ? allResults.slice(0, limit) : allResults;
           const knownErrors = [...fileErrors, ...Object.values(serverErrors).flat()].map((e) =>
             formatSetupError(e),
           );
           return decorate(
             jsonText({
               results,
+              ...(truncated ? { totalMatches: allResults.length, truncated: true } : {}),
               ...(knownErrors.length > 0 ? { errors: knownErrors } : {}),
               ...(stillIndexing.length > 0
                 ? {

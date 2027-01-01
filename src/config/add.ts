@@ -16,6 +16,14 @@ import {
   validateExpandedRemoteUrl,
 } from "./templates.js";
 
+import {
+  formatTomlKey,
+  removeSectionsByPrefix,
+  renameProfileInToml,
+  setServerDefaultInToml,
+  upsertProfileInToml,
+} from "./toml-edit.js";
+
 export interface AddServerOptions {
   name: string;
   command?: string;
@@ -25,17 +33,37 @@ export interface AddServerOptions {
   global?: boolean;
   config?: string;
   profile?: string;
+  replace?: boolean;
+  setDefault?: boolean;
   description?: string;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
 }
 
+export type PlannedAddAction = "add-server" | "add-profile" | "replace-profile";
+
 export interface PlannedAddResult {
   targetPath: string;
   scope: "global" | "repo";
   creatingFile: boolean;
+  action: PlannedAddAction;
+  profile: string;
+  setDefault: boolean;
   replacesGlobal: boolean;
   globalPath?: string;
+  change: PlannedFileChange;
+}
+
+export interface ConfigTargetOptions {
+  global?: boolean;
+  config?: string;
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface PlannedConfigEditResult {
+  targetPath: string;
+  scope: "global" | "repo";
   change: PlannedFileChange;
 }
 
@@ -101,8 +129,66 @@ function toEnvVarName(raw: string): string {
   return /^[0-9]/.test(cleaned) ? `_${cleaned}` : cleaned;
 }
 
-function formatTomlKey(key: string): string {
-  return /^[A-Za-z0-9_-]+$/.test(key) ? key : JSON.stringify(key);
+function renderProfileBlock(options: {
+  name: string;
+  profile: string;
+  command?: string;
+  args?: string[];
+  url?: string;
+  headers?: Record<string, string>;
+  description?: string;
+}): string {
+  const serverKey = formatTomlKey(options.name);
+  const profileKey = formatTomlKey(options.profile);
+  const lines: string[] = [`[servers.${serverKey}.profiles.${profileKey}]`];
+  if (options.description) {
+    lines.push(`description = ${JSON.stringify(options.description)}`);
+  }
+  if (options.url !== undefined) {
+    lines.push(`url = ${JSON.stringify(options.url)}`);
+    const headerEntries = Object.entries(options.headers ?? {});
+    if (headerEntries.length > 0) {
+      const pairs = headerEntries.map(([k, v]) => `${formatTomlKey(k)} = ${JSON.stringify(v)}`);
+      lines.push(`headers = { ${pairs.join(", ")} }`);
+    }
+  } else {
+    lines.push(`command = ${JSON.stringify(options.command ?? "")}`);
+    if (options.args && options.args.length > 0) {
+      lines.push(`args = [${options.args.map((a) => JSON.stringify(a)).join(", ")}]`);
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function renderServerBlock(options: {
+  name: string;
+  profile: string;
+  command?: string;
+  args?: string[];
+  url?: string;
+  headers?: Record<string, string>;
+  description?: string;
+}): string {
+  const serverKey = formatTomlKey(options.name);
+  const lines: string[] = [
+    `[servers.${serverKey}]`,
+    `default = ${JSON.stringify(options.profile)}`,
+  ];
+  if (options.description) {
+    lines.push(`description = ${JSON.stringify(options.description)}`);
+  }
+  lines.push("");
+  const profileBlock = renderProfileBlock({
+    name: options.name,
+    profile: options.profile,
+    ...(options.url !== undefined
+      ? { url: options.url, ...(options.headers ? { headers: options.headers } : {}) }
+      : {
+          command: options.command ?? "",
+          ...(options.args ? { args: options.args } : {}),
+        }),
+  });
+  return `${lines.join("\n")}\n${profileBlock}`;
 }
 
 /**
@@ -213,42 +299,6 @@ function assertNoLiteralSecretsInRemote(
   }
 }
 
-function renderServerBlock(options: {
-  name: string;
-  profile: string;
-  command?: string;
-  args?: string[];
-  url?: string;
-  headers?: Record<string, string>;
-  description?: string;
-}): string {
-  const serverKey = formatTomlKey(options.name);
-  const profileKey = formatTomlKey(options.profile);
-  const lines: string[] = [
-    `[servers.${serverKey}]`,
-    `default = ${JSON.stringify(options.profile)}`,
-  ];
-  if (options.description) {
-    lines.push(`description = ${JSON.stringify(options.description)}`);
-  }
-  lines.push("");
-  lines.push(`[servers.${serverKey}.profiles.${profileKey}]`);
-  if (options.url !== undefined) {
-    lines.push(`url = ${JSON.stringify(options.url)}`);
-    const headerEntries = Object.entries(options.headers ?? {});
-    if (headerEntries.length > 0) {
-      const pairs = headerEntries.map(([k, v]) => `${formatTomlKey(k)} = ${JSON.stringify(v)}`);
-      lines.push(`headers = { ${pairs.join(", ")} }`);
-    }
-  } else {
-    lines.push(`command = ${JSON.stringify(options.command ?? "")}`);
-    if (options.args && options.args.length > 0) {
-      lines.push(`args = [${options.args.map((a) => JSON.stringify(a)).join(", ")}]`);
-    }
-  }
-  return `${lines.join("\n")}\n`;
-}
-
 async function readOptionalFile(filePath: string): Promise<string | null> {
   try {
     return await readFile(filePath, "utf8");
@@ -260,18 +310,97 @@ async function readOptionalFile(filePath: string): Promise<string | null> {
   }
 }
 
-function hasServerName(rawToml: string, name: string): boolean {
+interface ParsedServerInfo {
+  defaultProfile?: string;
+  profiles: string[];
+}
+
+function getParsedServer(rawToml: string, name: string): ParsedServerInfo | null {
   const parsed = parseToml(rawToml) as Record<string, unknown>;
   const servers = parsed.servers;
   if (!servers || typeof servers !== "object" || Array.isArray(servers)) {
-    return false;
+    return null;
   }
-  return Object.hasOwn(servers, name);
+  if (!Object.hasOwn(servers, name)) {
+    return null;
+  }
+  const server = (servers as Record<string, unknown>)[name];
+  if (!server || typeof server !== "object" || Array.isArray(server)) {
+    return { profiles: [] };
+  }
+  const record = server as Record<string, unknown>;
+  const profilesObj = record.profiles;
+  const profiles =
+    profilesObj && typeof profilesObj === "object" && !Array.isArray(profilesObj)
+      ? Object.keys(profilesObj as Record<string, unknown>)
+      : [];
+  return {
+    ...(typeof record.default === "string" ? { defaultProfile: record.default } : {}),
+    profiles,
+  };
+}
+
+function hasServerName(rawToml: string, name: string): boolean {
+  return getParsedServer(rawToml, name) !== null;
+}
+
+function resolveEditTarget(
+  options: ConfigTargetOptions,
+  actionHint: string,
+): { targetPath: string; scope: "global" | "repo"; resolveOpts: ResolveConfigOptions } {
+  const resolveOpts: ResolveConfigOptions = {
+    ...(options.cwd ? { cwd: options.cwd } : {}),
+    ...(options.env ? { env: options.env } : {}),
+  };
+
+  if (options.global) {
+    return {
+      targetPath: globalConfigPath(resolveOpts),
+      scope: "global",
+      resolveOpts,
+    };
+  }
+
+  const discovery = discoverConfigPath(options.config, resolveOpts);
+  if (discovery.explicit || discovery.found || discovery.repoRoot) {
+    return {
+      targetPath: discovery.configPath,
+      scope: "repo",
+      resolveOpts,
+    };
+  }
+
+  throw new Error(
+    `Not inside a git repository and no .simple-mcp/config.toml found in this folder. Pass --global to ${actionHint} ~/.simple-mcp/config.toml, or --config <path>.`,
+  );
+}
+
+async function readExistingConfigForEdit(
+  options: ConfigTargetOptions,
+  actionHint: string,
+): Promise<{ targetPath: string; scope: "global" | "repo"; before: string }> {
+  const { targetPath, scope } = resolveEditTarget(options, actionHint);
+  const before = await readOptionalFile(targetPath);
+  if (before === null) {
+    throw new Error(`Config file not found at ${targetPath}.`);
+  }
+  return { targetPath, scope, before };
+}
+
+function validateGeneratedToml(after: string, targetPath: string): void {
+  const parsedAfter = parseToml(after);
+  const validated = ConfigSchema.safeParse(parsedAfter);
+  if (!validated.success) {
+    throw new Error(
+      `Generated config for ${targetPath} failed validation: ${validated.error.issues[0]?.message ?? "invalid config"}`,
+    );
+  }
 }
 
 /**
- * Plan adding a server entry to the closest repo config or the global config.
- * Preserves existing comments and formatting by appending the new TOML block.
+ * Plan adding a server entry (or adding/replacing a profile on an existing server)
+ * in the closest repo config or the global config.
+ * Preserves existing comments and formatting.
  * Never executes the server command and never writes to disk.
  */
 export async function planAddServer(options: AddServerOptions): Promise<PlannedAddResult> {
@@ -307,55 +436,79 @@ export async function planAddServer(options: AddServerOptions): Promise<PlannedA
     }
     assertNoLiteralSecretsInRemote(name, url, headers, Boolean(options.global));
   }
-  const profile = options.profile?.trim() || "default";
-  const resolveOpts: ResolveConfigOptions = {
-    ...(options.cwd ? { cwd: options.cwd } : {}),
-    ...(options.env ? { env: options.env } : {}),
-  };
-
-  let targetPath: string;
-  let scope: "global" | "repo";
-
-  if (options.global) {
-    targetPath = globalConfigPath(resolveOpts);
-    scope = "global";
-  } else {
-    const discovery = discoverConfigPath(options.config, resolveOpts);
-    if (discovery.explicit || discovery.found) {
-      targetPath = discovery.configPath;
-      scope = "repo";
-    } else if (discovery.repoRoot) {
-      targetPath = discovery.configPath;
-      scope = "repo";
-    } else {
-      throw new Error(
-        "Not inside a git repository and no .simple-mcp/config.toml found in this folder. Pass --global to add to ~/.simple-mcp/config.toml, or --config <path>.",
-      );
-    }
-  }
+  const explicitProfile = options.profile?.trim();
+  const profile = explicitProfile || "default";
+  const { targetPath, scope, resolveOpts } = resolveEditTarget(options, "add to");
 
   const before = await readOptionalFile(targetPath);
   const creatingFile = before === null;
 
+  let existingServer: ParsedServerInfo | null = null;
   if (before !== null) {
-    let exists: boolean;
     try {
-      exists = hasServerName(before, name);
+      existingServer = getParsedServer(before, name);
     } catch (err) {
       throw new Error(
         `Cannot edit ${targetPath}: existing file has ${formatSafeParseError("TOML", err)}.`,
       );
     }
-    if (exists) {
+  }
+
+  const scopeFlag = scope === "global" ? " --global" : "";
+  let action: PlannedAddAction;
+  let after: string;
+
+  if (existingServer !== null) {
+    const profileExists = existingServer.profiles.includes(profile);
+    if (!explicitProfile && !options.replace) {
       throw new Error(
-        `Server "${name}" already exists in ${targetPath}. Edit the file directly to change it.`,
+        `Server "${name}" already exists in ${targetPath} (profiles: ${existingServer.profiles.join(", ") || "none"}). Pass --profile <name> to add a profile, or --profile <name> --replace to replace an existing one.`,
       );
+    }
+    if (profileExists && !options.replace) {
+      throw new Error(
+        `Profile "${profile}" already exists on server "${name}" in ${targetPath}. Pass --replace to overwrite it, or choose another name with --profile <name>.`,
+      );
+    }
+
+    action = profileExists ? "replace-profile" : "add-profile";
+    const profileBlock = renderProfileBlock({
+      name,
+      profile,
+      ...(url
+        ? { url, ...(hasHeaders ? { headers } : {}) }
+        : { command, args: options.args ?? [] }),
+      ...(options.description ? { description: options.description } : {}),
+    });
+
+    after = upsertProfileInToml(before ?? "", name, profile, profileBlock, profileExists);
+    if (options.setDefault) {
+      after = setServerDefaultInToml(after, name, profile);
+    }
+  } else {
+    action = "add-server";
+    const block = renderServerBlock({
+      name,
+      profile,
+      ...(url
+        ? { url, ...(hasHeaders ? { headers } : {}) }
+        : { command, args: options.args ?? [] }),
+      ...(options.description ? { description: options.description } : {}),
+    });
+
+    if (before === null) {
+      after = newConfigWithServers(scope, block);
+    } else if (before.trim().length === 0) {
+      after = `version = 1\n\n${block}`;
+    } else {
+      const normalized = before.endsWith("\n") ? before : `${before}\n`;
+      after = `${normalized}\n${block}`;
     }
   }
 
   let replacesGlobal = false;
   let globalPath: string | undefined;
-  if (scope === "repo") {
+  if (scope === "repo" && action === "add-server") {
     const gPath = globalConfigPath(resolveOpts);
     if (gPath !== targetPath) {
       const globalRaw = await readOptionalFile(gPath);
@@ -372,36 +525,16 @@ export async function planAddServer(options: AddServerOptions): Promise<PlannedA
     }
   }
 
-  const block = renderServerBlock({
-    name,
-    profile,
-    ...(url ? { url, ...(hasHeaders ? { headers } : {}) } : { command, args: options.args ?? [] }),
-    ...(options.description ? { description: options.description } : {}),
-  });
-
-  let after: string;
-  if (before === null) {
-    after = newConfigWithServers(scope, block);
-  } else if (before.trim().length === 0) {
-    after = `version = 1\n\n${block}`;
-  } else {
-    const normalized = before.endsWith("\n") ? before : `${before}\n`;
-    after = `${normalized}\n${block}`;
-  }
-
-  // Validate the resulting TOML before returning the plan.
-  const parsedAfter = parseToml(after);
-  const validated = ConfigSchema.safeParse(parsedAfter);
-  if (!validated.success) {
-    throw new Error(
-      `Generated config for ${targetPath} failed validation: ${validated.error.issues[0]?.message ?? "invalid config"}`,
-    );
-  }
+  void scopeFlag;
+  validateGeneratedToml(after, targetPath);
 
   return {
     targetPath,
     scope,
     creatingFile,
+    action,
+    profile,
+    setDefault: action === "add-server" || Boolean(options.setDefault),
     replacesGlobal,
     ...(globalPath ? { globalPath } : {}),
     change: {
@@ -409,6 +542,186 @@ export async function planAddServer(options: AddServerOptions): Promise<PlannedA
       before,
       after,
       description: creatingFile ? `Create ${scope} config` : `Update ${scope} config`,
+    },
+  };
+}
+
+export interface RenameProfileOptions extends ConfigTargetOptions {
+  server: string;
+  from: string;
+  to: string;
+}
+
+export async function planRenameProfile(
+  options: RenameProfileOptions,
+): Promise<PlannedConfigEditResult & { updatedDefault: boolean }> {
+  const server = options.server.trim();
+  const from = options.from.trim();
+  const to = options.to.trim();
+  if (!server) throw new Error("Server name is required.");
+  if (!from || !to) throw new Error("Both old and new profile names are required.");
+  if (from === to) throw new Error(`Profile is already named "${to}".`);
+
+  const { targetPath, scope, before } = await readExistingConfigForEdit(options, "edit");
+  let info: ParsedServerInfo | null;
+  try {
+    info = getParsedServer(before, server);
+  } catch (err) {
+    throw new Error(
+      `Cannot edit ${targetPath}: existing file has ${formatSafeParseError("TOML", err)}.`,
+    );
+  }
+  if (!info) {
+    throw new Error(`Server "${server}" not found in ${targetPath}.`);
+  }
+  if (!info.profiles.includes(from)) {
+    throw new Error(
+      `Profile "${from}" not found on server "${server}" in ${targetPath} (available: ${info.profiles.join(", ") || "none"}).`,
+    );
+  }
+  if (info.profiles.includes(to)) {
+    throw new Error(`Profile "${to}" already exists on server "${server}" in ${targetPath}.`);
+  }
+
+  const updatedDefault = info.defaultProfile === from;
+  const after = renameProfileInToml(before, server, from, to, updatedDefault);
+  validateGeneratedToml(after, targetPath);
+
+  return {
+    targetPath,
+    scope,
+    updatedDefault,
+    change: {
+      path: targetPath,
+      before,
+      after,
+      description: `Rename profile ${server}.${from} -> ${to}`,
+    },
+  };
+}
+
+export interface SetDefaultProfileOptions extends ConfigTargetOptions {
+  server: string;
+  profile: string;
+}
+
+export async function planSetDefaultProfile(
+  options: SetDefaultProfileOptions,
+): Promise<PlannedConfigEditResult & { previousDefault?: string }> {
+  const server = options.server.trim();
+  const profile = options.profile.trim();
+  if (!server) throw new Error("Server name is required.");
+  if (!profile) throw new Error("Profile name is required.");
+
+  const { targetPath, scope, before } = await readExistingConfigForEdit(options, "edit");
+  let info: ParsedServerInfo | null;
+  try {
+    info = getParsedServer(before, server);
+  } catch (err) {
+    throw new Error(
+      `Cannot edit ${targetPath}: existing file has ${formatSafeParseError("TOML", err)}.`,
+    );
+  }
+  if (!info) {
+    throw new Error(`Server "${server}" not found in ${targetPath}.`);
+  }
+  if (!info.profiles.includes(profile)) {
+    throw new Error(
+      `Profile "${profile}" not found on server "${server}" in ${targetPath} (available: ${info.profiles.join(", ") || "none"}).`,
+    );
+  }
+  if (info.defaultProfile === profile) {
+    throw new Error(`Profile "${profile}" is already the default for server "${server}".`);
+  }
+
+  const after = setServerDefaultInToml(before, server, profile);
+  validateGeneratedToml(after, targetPath);
+
+  return {
+    targetPath,
+    scope,
+    ...(info.defaultProfile ? { previousDefault: info.defaultProfile } : {}),
+    change: {
+      path: targetPath,
+      before,
+      after,
+      description: `Set default profile of ${server} to ${profile}`,
+    },
+  };
+}
+
+export interface RemoveServerOptions extends ConfigTargetOptions {
+  server: string;
+  profile?: string;
+}
+
+export async function planRemoveServerOrProfile(
+  options: RemoveServerOptions,
+): Promise<PlannedConfigEditResult & { removedKind: "server" | "profile" }> {
+  const server = options.server.trim();
+  const profile = options.profile?.trim();
+  if (!server) throw new Error("Server name is required.");
+
+  const { targetPath, scope, before } = await readExistingConfigForEdit(options, "edit");
+  let info: ParsedServerInfo | null;
+  try {
+    info = getParsedServer(before, server);
+  } catch (err) {
+    throw new Error(
+      `Cannot edit ${targetPath}: existing file has ${formatSafeParseError("TOML", err)}.`,
+    );
+  }
+  if (!info) {
+    throw new Error(`Server "${server}" not found in ${targetPath}.`);
+  }
+
+  const scopeFlag = scope === "global" ? " --global" : "";
+  if (profile) {
+    if (!info.profiles.includes(profile)) {
+      throw new Error(
+        `Profile "${profile}" not found on server "${server}" in ${targetPath} (available: ${info.profiles.join(", ") || "none"}).`,
+      );
+    }
+    if (info.profiles.length <= 1) {
+      throw new Error(
+        `Cannot remove the only profile "${profile}" of server "${server}". To remove the whole server, run: simple-mcp remove ${server}${scopeFlag}`,
+      );
+    }
+    if (info.defaultProfile === profile) {
+      const other = info.profiles.find((p) => p !== profile) ?? "<other>";
+      throw new Error(
+        `Cannot remove the default profile "${profile}" of server "${server}". Set another default first: simple-mcp profile default ${server} ${other}${scopeFlag}`,
+      );
+    }
+
+    const after = removeSectionsByPrefix(before, ["servers", server, "profiles", profile]);
+    validateGeneratedToml(after, targetPath);
+
+    return {
+      targetPath,
+      scope,
+      removedKind: "profile",
+      change: {
+        path: targetPath,
+        before,
+        after,
+        description: `Remove profile ${server}.${profile}`,
+      },
+    };
+  }
+
+  const after = removeSectionsByPrefix(before, ["servers", server]);
+  validateGeneratedToml(after, targetPath);
+
+  return {
+    targetPath,
+    scope,
+    removedKind: "server",
+    change: {
+      path: targetPath,
+      before,
+      after,
+      description: `Remove server ${server}`,
     },
   };
 }
