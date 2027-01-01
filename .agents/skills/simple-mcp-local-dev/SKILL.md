@@ -114,6 +114,9 @@ Read `AGENTS.md` first for the project rules. Read `docs/architecture.md` for ho
 
 ### Walking through the published package
 
+- **asdf's `node` shim exits 126 when `HOME` points at a temp home.** To run the built CLI against a fake home (`HOME=$tmp SIMPLE_MCP_HOME=$tmp node dist/cli/main.js setup`), call the real binary: `"$(asdf which node)"`.
+- **Drive interactive `setup` from a test, not a PTY.** `script` with piped input echoes and sends `^D`. Call `runSetupCli({ isTTY: true, input, output, homeDir, env })` with a `PassThrough` input, and write the next answer whenever the output ends in a prompt (`] ` or `]: `). See the "opens with a plain summary" test in `test/setup-command.test.ts`.
+- **`SIMPLE_MCP_HOME` is the home folder, not the `.simple-mcp` folder.** simple-mcp keeps its files in `$SIMPLE_MCP_HOME/.simple-mcp/`. Pointing it at `…/.simple-mcp` nests them one level too deep.
 - **`SIMPLE_MCP_HOME` does not sandbox agent configs.** `setup` and `install` write to `~/.claude.json` and `~/.codex/config.toml` regardless. And an agent launched normally runs `serve` without your override, so servers imported into a temp home are invisible to it. To practise setup end to end, either use the real home (with the user's consent; setup writes backups under `~/.simple-mcp/backups/`) or stick to `init`/`add`/`check`/`test`.
 - **In zsh, `B="node …/main.js"; $B test` fails** ("no such file or directory"): zsh does not split unquoted variables. Use a function: `B() { node …/dist/cli/main.js "$@"; }`.
 - **`claude mcp list` shows only the current folder's servers** (user scope plus local scope for the cwd). Folder-specific ("local") servers for other folders live under `projects["<path>"].mcpServers` in `~/.claude.json`.

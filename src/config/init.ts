@@ -64,10 +64,13 @@ export function newConfigWithServers(scope: ConfigScope, blocks: string): string
 export const STARTER_CONFIG = starterConfig("repo");
 
 /** Create a starter config file. Never overwrites an existing file. */
-export async function initConfigFile(targetPath: string): Promise<void> {
+export async function initConfigFile(
+  targetPath: string,
+  scope: ConfigScope = "repo",
+): Promise<void> {
   await mkdir(dirname(targetPath), { recursive: true });
   try {
-    await writeFile(targetPath, STARTER_CONFIG, { encoding: "utf8", flag: "wx" });
+    await writeFile(targetPath, starterConfig(scope), { encoding: "utf8", flag: "wx" });
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "EEXIST") {
       throw new Error(`Refusing to overwrite existing config file: ${targetPath}`);

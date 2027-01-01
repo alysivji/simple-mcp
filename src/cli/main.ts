@@ -61,7 +61,7 @@ export const main = defineCommand({
         const { initConfigFile } = await import("../config/init.js");
         const target = args.global ? globalConfigPath() : resolveConfigPath(args.config);
         try {
-          await initConfigFile(target);
+          await initConfigFile(target, args.global ? "global" : "repo");
           console.log(`Created ${target}`);
         } catch (err) {
           console.error(err instanceof Error ? err.message : String(err));

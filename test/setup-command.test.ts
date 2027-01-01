@@ -1109,4 +1109,17 @@ describe("setup regression fixes", () => {
     const plan = await planSetup({ homeDir: yesHome, env: { PATH: "" } });
     expect(formatSetupSummary(plan)).toContain("Backups: ~/.simple-mcp/backups/<timestamp>/");
   });
+
+  it("init writes a global header for the global config and the repo header otherwise", async () => {
+    const { initConfigFile } = await import("../src/config/init.js");
+    const home = await makeTempHome();
+    await initConfigFile(join(home, "g.toml"), "global");
+    await initConfigFile(join(home, "r.toml"));
+    const g = await readFile(join(home, "g.toml"), "utf8");
+    const r = await readFile(join(home, "r.toml"), "utf8");
+    expect(g).toContain("simple-mcp global configuration");
+    expect(g).not.toContain("Commit this file");
+    expect(r).toContain("Commit this file to the repository root");
+    expect(g).toContain("# Example:");
+  });
 });
