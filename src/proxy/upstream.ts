@@ -564,6 +564,36 @@ export async function refreshTrackedProcesses(upstream: Upstream): Promise<Track
   }));
 }
 
+/** Sample a local process tree until the caller drains the last sample. */
+export function monitorTrackedProcesses(
+  upstream: LocalUpstream,
+  report?: (processes: TrackedProcess[]) => void,
+): () => Promise<void> {
+  let pendingSnapshot: Promise<void> | undefined;
+  let previousSnapshot: string | undefined;
+  const poll = () => {
+    if (pendingSnapshot || !(upstream.pid ?? upstream.transport.pid)) return;
+    pendingSnapshot = refreshTrackedProcesses(upstream)
+      .then((processes) => {
+        const snapshot = JSON.stringify(processes);
+        if (snapshot === previousSnapshot) return;
+        previousSnapshot = snapshot;
+        report?.(processes);
+      })
+      .catch(() => {})
+      .finally(() => {
+        pendingSnapshot = undefined;
+      });
+  };
+
+  poll();
+  const interval = setInterval(poll, 100).unref();
+  return async () => {
+    clearInterval(interval);
+    await pendingSnapshot;
+  };
+}
+
 export type TerminateOptions = {
   trackedProcesses?: TrackedProcess[];
 };
@@ -1035,27 +1065,14 @@ export async function connectUpstream(
     closed: false,
   };
 
-  const reportTracked = opts?.onTrackedProcesses;
-  let pendingSnapshot: Promise<void> | undefined;
-  const pollTracked = () => {
-    if (pendingSnapshot || !transport.pid) return;
-    pendingSnapshot = refreshTrackedProcesses(upstream)
-      .then((processes) => reportTracked?.(processes))
-      .catch(() => {})
-      .finally(() => {
-        pendingSnapshot = undefined;
-      });
-  };
-
   let timedOut = false;
   let timeout: ReturnType<typeof setTimeout> | undefined;
-  let trackingInterval: ReturnType<typeof setInterval> | undefined;
+  let stopTracking: (() => Promise<void>) | undefined;
   try {
     try {
       const connectPromise = connectClient(client, transport, opts?.signal);
-      if (reportTracked || opts?.signal) {
-        pollTracked();
-        trackingInterval = setInterval(pollTracked, 100).unref();
+      if (opts?.onTrackedProcesses || opts?.signal) {
+        stopTracking = monitorTrackedProcesses(upstream, opts.onTrackedProcesses);
       }
       const startTimeoutMs = opts?.startTimeoutMs;
       if (startTimeoutMs !== undefined && startTimeoutMs > 0) {
@@ -1073,9 +1090,8 @@ export async function connectUpstream(
       }
     } finally {
       clearTimeout(timeout);
-      clearInterval(trackingInterval);
       // Drain startup sampling before publishing readiness or cleaning up a failed start.
-      await pendingSnapshot;
+      await stopTracking?.();
     }
   } catch (err) {
     const trackedProcesses = [...upstream.trackedProcesses].map(([pid, startTime]) => ({
@@ -1089,11 +1105,4 @@ export async function connectUpstream(
   upstream.pid = transport.pid;
   await refreshTrackedProcesses(upstream);
   return upstream;
-}
-
-export async function closeWhenIdle(upstream: Upstream, graceMs?: number): Promise<void> {
-  upstream.retired = true;
-  if (upstream.inFlight === 0) {
-    await terminateUpstream(upstream, graceMs);
-  }
 }

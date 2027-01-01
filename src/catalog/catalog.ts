@@ -3,7 +3,12 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { type Config, cacheDir, type Profile } from "../config/config.js";
-import { type ConnectOptions, connectUpstream, terminateUpstream } from "../proxy/upstream.js";
+import {
+  type ConnectOptions,
+  connectUpstream,
+  monitorTrackedProcesses,
+  terminateUpstream,
+} from "../proxy/upstream.js";
 import {
   BM25SearchStrategy,
   type SearchCandidate,
@@ -77,6 +82,9 @@ export async function indexProfile(
   connectOpts?: ConnectOptions,
 ): Promise<Tool[]> {
   const upstream = await connectUpstream(name, profile, connectOpts);
+  const report = connectOpts?.onTrackedProcesses;
+  const stopTracking =
+    upstream.kind === "local" && report ? monitorTrackedProcesses(upstream, report) : undefined;
   try {
     const signal = connectOpts?.signal;
     const { tools } = await upstream.client.listTools(undefined, signal ? { signal } : undefined);
@@ -84,6 +92,7 @@ export async function indexProfile(
     await writeCachedTools(profile, tools);
     return tools;
   } finally {
+    await stopTracking?.();
     await terminateUpstream(upstream);
   }
 }

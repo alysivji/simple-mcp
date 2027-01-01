@@ -332,6 +332,22 @@ export function createGateway(
   let staleFileErrors: SetupError[] = [];
 
   const trackedUpstreams: Record<string, SessionTrackedUpstream> = {};
+  const trackedIndexers = new Map<
+    string,
+    { serverName: string; tracked: SessionTrackedUpstream }
+  >();
+
+  function publishTrackedProcesses() {
+    if (!opts?.onTrackedProcessesChange) return;
+    const combined = { ...trackedUpstreams };
+    for (const { serverName, tracked } of trackedIndexers.values()) {
+      combined[serverName] = {
+        processes: [...(combined[serverName]?.processes ?? []), ...tracked.processes],
+      };
+    }
+    opts.onTrackedProcessesChange(combined);
+  }
+
   const supervisors = new Map<string, ServerSupervisor>();
 
   function rawTextForServer(name: string): string | undefined {
@@ -357,7 +373,7 @@ export function createGateway(
           } else {
             delete trackedUpstreams[name];
           }
-          opts?.onTrackedProcessesChange?.({ ...trackedUpstreams });
+          publishTrackedProcesses();
         },
       }),
     );
@@ -492,8 +508,6 @@ export function createGateway(
         await sup.markConfigBroken();
       } else {
         supervisors.delete(name);
-        delete trackedUpstreams[name];
-        opts?.onTrackedProcessesChange?.({ ...trackedUpstreams });
         await sup.close();
       }
     }
@@ -585,8 +599,6 @@ export function createGateway(
         await sup.markConfigBroken();
       } else {
         supervisors.delete(name);
-        delete trackedUpstreams[name];
-        opts?.onTrackedProcessesChange?.({ ...trackedUpstreams });
         await sup.close();
       }
     }
@@ -936,7 +948,7 @@ export function createGateway(
     if (targets.length === 0) return;
 
     const job = (async () => {
-      for (const { key, profileName, profile, settings } of targets) {
+      for (const { key, serverName, profileName, profile, settings } of targets) {
         if (closed) {
           indexing.delete(key);
           continue;
@@ -948,6 +960,10 @@ export function createGateway(
             activeIndexers.set(key, controller);
             await indexProfile(profileName, profile, {
               signal: controller.signal,
+              onTrackedProcesses: (processes) => {
+                trackedIndexers.set(key, { serverName, tracked: { processes } });
+                publishTrackedProcesses();
+              },
               ...(settings ? { settings } : {}),
               repoEnv,
               globalEnv,
@@ -960,6 +976,7 @@ export function createGateway(
           }
         } finally {
           activeIndexers.delete(key);
+          if (trackedIndexers.delete(key)) publishTrackedProcesses();
           indexing.delete(key);
         }
       }
@@ -987,6 +1004,7 @@ export function createGateway(
       closed = true;
       for (const controller of activeIndexers.values()) controller.abort();
       await server.close().catch(() => {});
+      await reloadInFlight?.catch(() => {});
       const supervisorClosures = Array.from(supervisors.values(), (supervisor) =>
         supervisor.close(),
       );

@@ -7,7 +7,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import type { Profile, ServerConfig } from "../config/config.js";
 import { version } from "../version.js";
-import { closeWhenIdle, connectUpstream, terminateUpstream, type Upstream } from "./upstream.js";
+import { connectUpstream, terminateUpstream, type Upstream } from "./upstream.js";
 
 const log = (msg: string) => process.stderr.write(`[simple-mcp] ${msg}\n`);
 
@@ -22,6 +22,20 @@ export async function createProxy(serverName: string, config: ServerConfig) {
     ...(config.shutdownGraceMs !== undefined ? { shutdownGraceMs: config.shutdownGraceMs } : {}),
   });
   let switching: Promise<unknown> = Promise.resolve();
+  const shutdown = new AbortController();
+  const owned = new Map<Upstream, Promise<void> | null>([[current, null]]);
+  let closing: Promise<void> | undefined;
+
+  function stopUpstream(upstream: Upstream): Promise<void> {
+    const pending = owned.get(upstream);
+    if (pending === undefined) return Promise.resolve();
+    if (pending) return pending;
+    const termination = terminateUpstream(upstream).finally(() => {
+      owned.delete(upstream);
+    });
+    owned.set(upstream, termination);
+    return termination;
+  }
 
   const server = new Server(
     { name: serverName, version },
@@ -41,7 +55,7 @@ export async function createProxy(serverName: string, config: ServerConfig) {
       });
     } finally {
       upstream.inFlight--;
-      if (upstream.retired && upstream.inFlight === 0) await closeWhenIdle(upstream);
+      if (upstream.retired && upstream.inFlight === 0) await stopUpstream(upstream);
     }
   });
 
@@ -55,17 +69,22 @@ export async function createProxy(serverName: string, config: ServerConfig) {
   /** Start the new profile first; only swap once it initialized. Serialized. */
   function switchProfile(profileName: string): Promise<{ from: string; to: string }> {
     const run = switching.then(async () => {
+      shutdown.signal.throwIfAborted();
       const profile = getProfile(config, profileName);
       const next = await connectUpstream(profileName, profile, {
+        signal: shutdown.signal,
         ...(config.shutdownGraceMs !== undefined
           ? { shutdownGraceMs: config.shutdownGraceMs }
           : {}),
       });
+      owned.set(next, null);
+      shutdown.signal.throwIfAborted();
       const previous = current;
       current = next;
       watchUpstreamTools(next);
       log(`switched ${serverName}: ${previous.profile} -> ${next.profile}`);
-      await closeWhenIdle(previous);
+      previous.retired = true;
+      if (previous.inFlight === 0) await stopUpstream(previous);
       await server.sendToolListChanged().catch(() => {});
       return { from: previous.profile, to: next.profile };
     });
@@ -82,9 +101,14 @@ export async function createProxy(serverName: string, config: ServerConfig) {
       active: current.profile,
       profiles: Object.keys(config.profiles),
     }),
-    close: async () => {
-      await server.close().catch(() => {});
-      await terminateUpstream(current);
+    close: () => {
+      closing ??= (async () => {
+        shutdown.abort();
+        await server.close().catch(() => {});
+        await switching;
+        await Promise.all(Array.from(owned.keys(), stopUpstream));
+      })();
+      return closing;
     },
   };
 }

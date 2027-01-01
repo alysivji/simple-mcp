@@ -24,6 +24,47 @@ const fixtureProfile = (...args: string[]) => ({
   args: fixtureArgs(fixture, ...args),
 });
 
+function hangingProfile(pidFile: string) {
+  return {
+    command: process.execPath,
+    args: [
+      "--input-type=module",
+      "-e",
+      `
+        import { spawn } from "node:child_process";
+        import { writeFileSync } from "node:fs";
+        const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], {
+          stdio: "ignore",
+        });
+        writeFileSync(process.argv[1], JSON.stringify([process.pid, child.pid]));
+        process.on("SIGTERM", () => {});
+        setInterval(() => {}, 60000);
+      `,
+      pidFile,
+    ],
+  };
+}
+
+async function waitForProcessTree(pidFile: string): Promise<number[]> {
+  let pids: number[] = [];
+  await expect
+    .poll(
+      async () => {
+        pids = await readFile(pidFile, "utf8")
+          .then((raw) => JSON.parse(raw) as number[])
+          .catch(() => []);
+        return pids.length === 2 && pids.every(isPidAlive);
+      },
+      { timeout: 5_000 },
+    )
+    .toBe(true);
+  return pids;
+}
+
+function cleanUpProcesses(pids: number[]) {
+  for (const pid of pids.filter(isPidAlive)) process.kill(pid, "SIGKILL");
+}
+
 let dir: string;
 let runtimeDir: string;
 let configPath: string;
@@ -179,8 +220,52 @@ describe("simple-mcp shutdown", () => {
     expect(await listSessionsCli()).toEqual([]);
   });
 
-  it("reaps a cold gateway's background indexer and its child during initialization", async () => {
-    const pidFile = join(dir, "indexer-pids.json");
+  it.each(["shutdown", "SIGKILL"])(
+    "reaps a cold gateway's indexer and its child after %s during initialization",
+    async (mode) => {
+      const pidFile = join(dir, "indexer-pids.json");
+      await writeFile(
+        configPath,
+        stringifyToml({
+          version: 1,
+          servers: { fx: { default: "a", profiles: { a: hangingProfile(pidFile) } } },
+        }),
+      );
+
+      const { pid: servePid } = await connectServe();
+      const indexerPids = await waitForProcessTree(pidFile);
+      try {
+        const target = (await listSessionsCli()).find((session) => session.pid === servePid);
+        if (!target) throw new Error("Could not find the cold gateway session");
+
+        if (mode === "SIGKILL") {
+          await expect
+            .poll(
+              async () => {
+                const session = (await listSessionsCli()).find(({ pid }) => pid === target.pid);
+                return session?.trackedUpstreams?.fx?.processes.map(({ pid }) => pid) ?? [];
+              },
+              { timeout: 5_000 },
+            )
+            .toEqual(expect.arrayContaining(indexerPids));
+          process.kill(target.pid, "SIGKILL");
+          await expect.poll(() => isPidAlive(target.pid), { timeout: 5_000 }).toBe(false);
+          expect(await listSessionsCli()).toEqual([]);
+        } else {
+          const { stdout } = await cli("shutdown", "--session", target.id);
+          expect(JSON.parse(stdout)).toEqual({ session: target.id, shuttingDown: true });
+          await expect.poll(() => isPidAlive(target.pid), { timeout: 5_000 }).toBe(false);
+        }
+        expect(indexerPids.filter(isPidAlive)).toEqual([]);
+      } finally {
+        cleanUpProcesses(indexerPids);
+      }
+    },
+    15_000,
+  );
+
+  it("cancels an initializing replacement when a single-server session shuts down", async () => {
+    const pidFile = join(dir, "replacement-pids.json");
     await writeFile(
       configPath,
       stringifyToml({
@@ -188,60 +273,78 @@ describe("simple-mcp shutdown", () => {
         servers: {
           fx: {
             default: "a",
-            profiles: {
-              a: {
-                command: process.execPath,
-                args: [
-                  "--input-type=module",
-                  "-e",
-                  `
-                    import { spawn } from "node:child_process";
-                    import { writeFileSync } from "node:fs";
-                    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], {
-                      stdio: "ignore",
-                    });
-                    writeFileSync(process.argv[1], JSON.stringify([process.pid, child.pid]));
-                    process.on("SIGTERM", () => {});
-                    setInterval(() => {}, 60000);
-                  `,
-                  pidFile,
-                ],
-              },
-            },
+            profiles: { a: fixtureProfile("A"), b: hangingProfile(pidFile) },
           },
         },
       }),
     );
-
-    const { pid: servePid } = await connectServe();
-    let indexerPids: number[] = [];
+    const { pid: servePid } = await connectServe("fx");
+    const target = (await listSessionsCli()).find((session) => session.pid === servePid);
+    if (!target) throw new Error("Could not find the single-server session");
+    const switching = cli("switch", "fx", "b", "--session", target.id).catch(() => undefined);
+    const replacementPids = await waitForProcessTree(pidFile);
     try {
-      await expect
-        .poll(
-          async () => {
-            try {
-              indexerPids = JSON.parse(await readFile(pidFile, "utf8")) as number[];
-            } catch {
-              return false;
-            }
-            return indexerPids.length === 2 && indexerPids.every(isPidAlive);
-          },
-          { timeout: 5_000 },
-        )
-        .toBe(true);
-      const target = (await listSessionsCli()).find((session) => session.pid === servePid);
-      if (!target) throw new Error("Could not find the cold gateway session");
-
       const { stdout } = await cli("shutdown", "--session", target.id);
       expect(JSON.parse(stdout)).toEqual({ session: target.id, shuttingDown: true });
       await expect.poll(() => isPidAlive(target.pid), { timeout: 5_000 }).toBe(false);
-      expect(indexerPids.filter(isPidAlive)).toEqual([]);
+      expect(replacementPids.filter(isPidAlive)).toEqual([]);
+      await switching;
     } finally {
-      for (const pid of indexerPids.filter(isPidAlive)) {
-        process.kill(pid, "SIGKILL");
-      }
+      cleanUpProcesses(replacementPids);
     }
   }, 15_000);
+
+  it("waits for a supervisor removed by a concurrent gateway config reload", async () => {
+    await writeFile(
+      configPath,
+      stringifyToml({
+        version: 1,
+        servers: {
+          fx: {
+            default: "a",
+            shutdownGraceMs: 3_000,
+            profiles: { a: fixtureProfile("A", "--ignore-sigterm") },
+          },
+        },
+      }),
+    );
+    await cli("index", "--config", configPath);
+    const { client, pid: servePid } = await connectServe();
+    const result = (await client.callTool({
+      name: "call_tool",
+      arguments: { name: "fx.pid" },
+    })) as { content: { text: string }[] };
+    const upstreamPid = Number(result.content[0]?.text);
+    expect(isPidAlive(upstreamPid)).toBe(true);
+    try {
+      const target = (await listSessionsCli()).find((session) => session.pid === servePid);
+      if (!target) throw new Error("Could not find the gateway session");
+      await writeFile(configPath, stringifyToml({ version: 1, servers: {} }));
+      const reloading = client.callTool({ name: "status" }).catch(() => undefined);
+
+      // When management status stops finding fx, reload has detached the supervisor.
+      await expect
+        .poll(
+          async () => {
+            return cli("status", "fx", "--session", target.id).then(
+              () => "",
+              (err: Error) => err.message,
+            );
+          },
+          { timeout: 5_000 },
+        )
+        .toContain('Unknown server "fx"');
+      expect(isPidAlive(upstreamPid)).toBe(true);
+
+      const { stdout } = await cli("shutdown", "--session", target.id);
+      expect(JSON.parse(stdout)).toEqual({ session: target.id, shuttingDown: true });
+      await expect.poll(() => isPidAlive(target.pid), { timeout: 10_000 }).toBe(false);
+      expect(isPidAlive(upstreamPid)).toBe(false);
+      await reloading;
+    } finally {
+      cleanUpProcesses([upstreamPid]);
+    }
+  }, 25_000);
 
   it("returns a clear error for an unknown or stale session ID", async () => {
     await expect(cli("shutdown", "--session", "doesnotexist")).rejects.toThrow(
