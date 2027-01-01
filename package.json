@@ -1,11 +1,11 @@
 {
   "name": "@simple-mcp/cli",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "MCP configuration made easy and dynamic. Set up your MCP servers once, use them in every agent, and change them without restarting.",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/alysivji/simple-mcp"
+    "url": "git+https://github.com/alysivji/simple-mcp.git"
   },
   "bugs": {
     "url": "https://github.com/alysivji/simple-mcp/issues"
