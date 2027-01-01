@@ -32,7 +32,11 @@ npm install -g @simple-mcp/cli
 simple-mcp setup
 ```
 
-`simple-mcp setup` finds Claude Code, Codex, and Antigravity (`agy`), lets you choose which agents to configure, imports your existing active stdio MCP servers (converting `startup_timeout_sec` to `startTimeout` and replacing secret values in `env` and `args` with distinct `${VAR}` references), optionally saves those imported secrets to `~/.simple-mcp/.env` (`0600`, via prompt or `--save-secrets`) so servers keep working without shell exports, removes the imported entries from each agent with user-only backups, and adds the pinned `simple-mcp` entry. Disabled servers, servers with tool limits or per-tool timeouts, remote/HTTP servers, conflicting definitions, and unsafe inline shell secret assignments are left untouched in the agent config and listed with the reason.
+`simple-mcp setup` finds Claude Code, Codex, and Antigravity (`agy`), lets you choose which agents to configure, imports your existing active stdio MCP servers (converting `startup_timeout_sec` to `startTimeout` and replacing secret values in `env` and `args` with distinct `${VAR}` references), optionally saves those imported secrets to `~/.simple-mcp/.env` (`0600`, via prompt or `--save-secrets`) so servers keep working without shell exports, removes the imported entries from each agent with user-only backups, and adds the pinned `simple-mcp` entry.
+
+Setup opens with a plain summary before it asks anything or shows a diff: how many servers it found, which it imports (and which were identical in several agents and are imported once), which it leaves alone and why, and where backups go. Imported servers get a `description` (a suggestion you can replace when prompted; `--yes` keeps the suggestion), one profile named `imported`, and non-secret literal env values such as `TILT_PORT = "10350"` become declared settings with that default (`[servers.tilt.settings.port]`, `env = "TILT_PORT"`), so you can override them from the shell or at runtime. The global config it writes has no commented starter examples when it imports servers.
+
+Folder-specific servers (Claude Code _local_ scope, stored under `projects["<folder>"]` in `~/.claude.json`) are left in Claude Code unless you choose otherwise. Setup asks `[g]lobal`, `[r]epo` (offered only when the folder is inside a git repo; the server goes into that repo root's `.simple-mcp/config.toml`), or `[s]kip`. A folder-specific server whose folder no longer exists is stale: it is always left alone, without a prompt. Disabled servers, servers with tool limits or per-tool timeouts, remote/HTTP servers, conflicting definitions, and unsafe inline shell secret assignments are left untouched in the agent config and listed with the reason.
 
 > **Note:** The package is `@simple-mcp/cli`. The unscoped `simple-mcp` package on npm is an unrelated project. The installed command is still `simple-mcp`.
 
@@ -255,7 +259,8 @@ Run `simple-mcp setup` to import existing servers and configure all detected age
 
 ```sh
 simple-mcp setup
-# Non-interactive equivalent (skips folder-specific servers unless --folder-servers is set):
+# Non-interactive equivalent of pressing Enter at every prompt (folder-specific servers
+# skipped unless --folder-servers is set; suggested descriptions kept):
 simple-mcp setup --yes --agents claude-code,codex,agy --folder-servers skip
 ```
 

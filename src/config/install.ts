@@ -11,7 +11,7 @@ import {
   type ResolveConfigOptions,
 } from "./config.js";
 import { formatSafeParseError } from "./errors.js";
-import { STARTER_CONFIG } from "./init.js";
+import { starterConfig } from "./init.js";
 import { spliceMcpServerEntry } from "./json-edit.js";
 import { hasChanges, type PlannedFileChange } from "./safe-write.js";
 import { extractTemplateVarNames } from "./templates.js";
@@ -712,7 +712,7 @@ export async function planInstall(options: InstallOptions): Promise<PlannedInsta
     changes.push({
       path: gPath,
       before: null,
-      after: STARTER_CONFIG,
+      after: starterConfig("global"),
       description: "Create starter global config",
     });
   }

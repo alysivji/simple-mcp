@@ -1,7 +1,9 @@
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough, Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
+import { formatSetupSummary, runSetupCli } from "../src/cli/setup.js";
 import { planAddServer } from "../src/config/add.js";
 import { planInstall } from "../src/config/install.js";
 import {
@@ -252,20 +254,28 @@ describe("setup conversion and secret redaction", () => {
     expect(result.unimported.find((u) => u.name === "cwd-srv")?.reason).toMatch(/cwd/i);
   });
 
-  it("places folder-specific servers into global, repo, or skip, and refuses repo for missing folders", async () => {
+  it("places live folder-specific servers into global, repo, or skip; never imports stale ones; repo needs a git repo", async () => {
     const home = await makeTempHome();
     const existingRepo = join(home, "repos", "app");
+    const plainFolder = join(home, ".claude");
     const missingRepo = join(home, "repos", "gone");
-    await mkdir(existingRepo, { recursive: true });
+    await mkdir(join(existingRepo, ".git"), { recursive: true });
+    await mkdir(join(existingRepo, "packages", "web"), { recursive: true });
+    await mkdir(plainFolder, { recursive: true });
 
     await writeFile(
       join(home, ".claude.json"),
       JSON.stringify(
         {
           projects: {
-            [existingRepo]: {
+            [join(existingRepo, "packages", "web")]: {
               mcpServers: {
                 firefox: { type: "stdio", command: "npx", args: ["-y", "firefox-mcp"] },
+              },
+            },
+            [plainFolder]: {
+              mcpServers: {
+                notes: { type: "stdio", command: "npx", args: ["-y", "notes-mcp"] },
               },
             },
             [missingRepo]: {
@@ -282,39 +292,53 @@ describe("setup conversion and secret redaction", () => {
 
     const discovered = await discoverAgents({ homeDir: home, env: { PATH: "" } });
     const allServers = discovered.agents.flatMap((a) => a.servers);
+    const subdir = join(existingRepo, "packages", "web");
+    expect(allServers.find((s) => s.name === "firefox")?.repoRoot).toBe(existingRepo);
+    expect(allServers.find((s) => s.name === "notes")?.repoRoot).toBeUndefined();
 
-    // Default (no placements): both skipped
+    // Default (no placements): all left alone; the missing folder is reported as stale
     const skipped = await planServerConversions({ homeDir: home, servers: allServers });
     expect(skipped.imports).toHaveLength(0);
-    expect(skipped.unimported).toHaveLength(2);
+    expect(Object.fromEntries(skipped.unimported.map((u) => [u.name, u.kind]))).toEqual({
+      firefox: "folder",
+      notes: "folder",
+      tilt: "stale",
+    });
 
-    // Place firefox -> repo, tilt -> global
+    // firefox -> repo lands at the git root; notes -> global; stale tilt -> global is still refused
     const placed = await planServerConversions({
       homeDir: home,
       servers: allServers,
       folderPlacements: {
-        [folderServerKey(existingRepo, "firefox")]: "repo",
+        [folderServerKey(subdir, "firefox")]: "repo",
+        [folderServerKey(plainFolder, "notes")]: "global",
         [folderServerKey(missingRepo, "tilt")]: "global",
       },
     });
-    expect(placed.imports).toHaveLength(2);
+    expect(placed.imports.map((i) => i.name).sort()).toEqual(["firefox", "notes"]);
     expect(placed.imports.find((i) => i.name === "firefox")?.targetPath).toBe(
       join(existingRepo, ".simple-mcp", "config.toml"),
     );
-    expect(placed.imports.find((i) => i.name === "tilt")?.targetPath).toBe(
+    expect(placed.imports.find((i) => i.name === "notes")?.targetPath).toBe(
       join(home, ".simple-mcp", "config.toml"),
     );
+    expect(placed.unimported.find((u) => u.name === "tilt")?.reason).toMatch(/no longer exists/i);
 
-    // Attempting repo for missing folder leaves it unimported
-    const badRepo = await planServerConversions({
+    // A repo config created by setup gets the repo header, without the starter examples
+    const repoChange = placed.configChanges.find((c) => c.path.startsWith(existingRepo));
+    expect(repoChange?.after).toContain("Commit this file to the repository root");
+    expect(repoChange?.after).not.toContain("# Example:");
+
+    // repo for a folder outside any git repo leaves it in the agent
+    const notRepo = await planServerConversions({
       homeDir: home,
       servers: allServers,
-      folderPlacements: {
-        [folderServerKey(missingRepo, "tilt")]: "repo",
-      },
+      folderPlacements: { [folderServerKey(plainFolder, "notes")]: "repo" },
     });
-    expect(badRepo.imports).toHaveLength(0);
-    expect(badRepo.unimported.find((u) => u.name === "tilt")?.reason).toMatch(/no longer exists/i);
+    expect(notRepo.imports).toHaveLength(0);
+    expect(notRepo.unimported.find((u) => u.name === "notes")?.reason).toMatch(
+      /not inside a git repo/,
+    );
   });
 
   it("preserves existing ${VAR} references without flagging them as newly created", () => {
@@ -352,7 +376,7 @@ describe("setup agent edits and idempotency", () => {
   it("removes imported servers, adds pinned simple-mcp, preserves unrelated text, and keeps secrets out of previews", async () => {
     const home = await makeTempHome();
     const repoDir = join(home, "repos", "app");
-    await mkdir(repoDir, { recursive: true });
+    await mkdir(join(repoDir, ".git"), { recursive: true });
     const fakeSecret = "sk-do-not-leak-in-preview-987654";
 
     await writeFile(
@@ -897,7 +921,7 @@ describe("setup regression fixes", () => {
   it("imports shared chrome-devtools and tilt (TILT_PORT=10350) across Claude Code and Codex plus folder-specific firefox, and is idempotent", async () => {
     const home = await makeTempHome();
     const repoDir = join(home, "repos", "web");
-    await mkdir(repoDir, { recursive: true });
+    await mkdir(join(repoDir, ".git"), { recursive: true });
 
     await writeFile(
       join(home, ".claude.json"),
@@ -963,6 +987,30 @@ describe("setup regression fixes", () => {
     const tilt = plan.imports.find((i) => i.name === "tilt");
     expect(tilt?.converted.env.TILT_PORT).toBe("10350");
 
+    // Global config: global header, no starter examples, described servers and profiles,
+    // an `imported` profile, and the literal port as a declared setting with that default.
+    const globalChange = plan.configChanges.find(
+      (c) =>
+        c.path.endsWith(join(".simple-mcp", "config.toml")) &&
+        c.path.startsWith(join(home, ".simple-mcp")),
+    );
+    const globalToml = globalChange?.after ?? "";
+    expect(globalToml).toContain("simple-mcp global configuration");
+    expect(globalToml).not.toContain("Commit this file");
+    expect(globalToml).not.toContain("# Example:");
+    expect(globalToml).toContain('description = "Chrome browser automation and debugging"');
+    expect(globalToml).toContain('default = "imported"');
+    expect(globalToml).toContain(
+      'description = "As configured in Claude Code and Codex before simple-mcp setup"',
+    );
+    expect(globalToml).toContain(
+      '[servers.tilt.settings.port]\ndescription = "Sets TILT_PORT. Override with the TILT_PORT environment variable or at runtime."\nenv = "TILT_PORT"\ndefault = "10350"',
+    );
+    expect(globalToml).toContain('TILT_PORT = "${settings.port}"');
+    // Codex passes TILT_PORT through so the setting can be overridden from the shell
+    const codexChange = plan.agentChanges.find((c) => c.path.endsWith("config.toml"));
+    expect(codexChange?.after).toContain('env_vars = ["TILT_PORT"]');
+
     await applySetupPlan(plan);
 
     const secondPlan = await planSetup({
@@ -972,5 +1020,106 @@ describe("setup regression fixes", () => {
     });
     expect(secondPlan.configChanges).toEqual([]);
     expect(secondPlan.agentChanges).toEqual([]);
+  });
+
+  it("opens with a plain summary, skips stale folders without asking, and --yes matches pressing Enter", async () => {
+    async function makeFixture(): Promise<string> {
+      const home = await makeTempHome();
+      const repo = join(home, "code", "app");
+      await mkdir(join(repo, ".git"), { recursive: true });
+      await mkdir(join(home, ".claude"), { recursive: true });
+      const chrome = ["-y", "chrome-devtools-mcp@latest", "--autoConnect"];
+      await writeFile(
+        join(home, ".claude.json"),
+        JSON.stringify({
+          mcpServers: { "chrome-devtools": { type: "stdio", command: "npx", args: chrome } },
+          projects: {
+            [join(home, "gone")]: {
+              mcpServers: { tilt: { type: "stdio", command: "npx", args: ["-y", "tilt-x"] } },
+            },
+            [join(home, ".claude")]: {
+              mcpServers: { firefox: { type: "stdio", command: "npx", args: ["-y", "ff"] } },
+            },
+            [repo]: {
+              mcpServers: { playwright: { type: "stdio", command: "npx", args: ["-y", "pw"] } },
+            },
+          },
+        }),
+      );
+      await mkdir(join(home, ".codex"), { recursive: true });
+      await writeFile(
+        join(home, ".codex", "config.toml"),
+        `[mcp_servers.chrome-devtools]\ncommand = "npx"\nargs = ${JSON.stringify(chrome)}\n`,
+      );
+      return home;
+    }
+
+    async function drive(home: string, answers: string[] | "yes"): Promise<string> {
+      const input = new PassThrough();
+      const queue = answers === "yes" ? [] : [...answers];
+      let text = "";
+      const output = new Writable({
+        write(chunk, _enc, cb) {
+          const s = chunk.toString();
+          text += s;
+          if (/\] $|\]: $/.test(s)) {
+            const next = queue.shift() ?? "";
+            setImmediate(() => input.write(`${next}\n`));
+          }
+          cb();
+        },
+      });
+      const code = await runSetupCli({
+        homeDir: home,
+        env: { PATH: "", SIMPLE_MCP_HOME: home },
+        agents: "claude-code,codex",
+        isTTY: true,
+        input,
+        output,
+        ...(answers === "yes" ? { yes: true } : {}),
+      });
+      expect(code).toBe(0);
+      return text.replaceAll(home, "~");
+    }
+
+    const interactiveHome = await makeFixture();
+    // firefox (not in a git repo) offers no [r]epo; Enter skips it and playwright, then
+    // Enter keeps the suggested description, then confirm.
+    const interactive = await drive(interactiveHome, ["", "", "", "y"]);
+    const summaryEnd = interactive.indexOf("Backups:");
+    expect(summaryEnd).toBeGreaterThan(0);
+    expect(interactive.indexOf("[g]lobal")).toBeGreaterThan(summaryEnd);
+    expect(interactive).toContain("Found 4 MCP servers in Claude Code and Codex.");
+    expect(interactive).toContain("Import 1 into ~/.simple-mcp/config.toml:");
+    expect(interactive).toContain("chrome-devtools: same in Claude Code and Codex, imported once");
+    expect(interactive).toContain("tilt: folder-specific for ~/gone, folder deleted (stale)");
+    expect(interactive).toContain('under projects["<folder>"] in ~/.claude.json');
+    expect(interactive).toContain("each end up with one simple-mcp entry");
+    expect(interactive).not.toMatch(/tilt \(~\/gone/); // no prompt for the stale server
+    expect(interactive).toMatch(/firefox \(~\/\.claude; npx -y ff\): \[g\]lobal or \[s\]kip\?/);
+    expect(interactive).toMatch(
+      /playwright \(~\/code\/app; npx -y pw\): \[g\]lobal, \[r\]epo, or \[s\]kip\?/,
+    );
+
+    const yesHome = await makeFixture();
+    await drive(yesHome, "yes");
+    const read = (h: string) => readFile(join(h, ".simple-mcp", "config.toml"), "utf8");
+    expect(await read(yesHome)).toBe(await read(interactiveHome));
+
+    const plan = await planSetup({ homeDir: yesHome, env: { PATH: "" } });
+    expect(formatSetupSummary(plan)).toContain("Backups: ~/.simple-mcp/backups/<timestamp>/");
+  });
+
+  it("init writes a global header for the global config and the repo header otherwise", async () => {
+    const { initConfigFile } = await import("../src/config/init.js");
+    const home = await makeTempHome();
+    await initConfigFile(join(home, "g.toml"), "global");
+    await initConfigFile(join(home, "r.toml"));
+    const g = await readFile(join(home, "g.toml"), "utf8");
+    const r = await readFile(join(home, "r.toml"), "utf8");
+    expect(g).toContain("simple-mcp global configuration");
+    expect(g).not.toContain("Commit this file");
+    expect(r).toContain("Commit this file to the repository root");
+    expect(g).toContain("# Example:");
   });
 });

@@ -31,27 +31,22 @@ In the rest of this skill, `simple-mcp …` means either form.
 
 **Goal:** each agent ends up with one `simple-mcp` entry, and the servers it had live in simple-mcp instead, with nothing lost.
 
-**Before running setup, describe what it will do in plain terms:**
-
-- **Which servers each agent has.** If the same server is defined identically in several agents (common for `chrome-devtools`), it's imported **once** and all of them share it. Conflicting definitions are left in the agents.
-- **Where they'll go.** Setup imports into the global config, so they work in every folder.
-- **What's left alone:**
-  - "folder-specific" servers, which Claude Code calls *local* scope, are tied to one folder and stored under `projects["<path>"]` in `~/.claude.json`;
-  - remote/HTTP servers;
-  - disabled servers.
-  
-  `claude mcp list` only shows the current folder's servers, so the person may not recognise a folder-specific server by name. Tell them where it lives. A server whose folder no longer exists is dead. Skipping it is right.
-- **Side effects:**
-  - an agent can *gain* a server the other agent had (after import, both see the union);
-  - the generated config includes commented starter examples, which are not servers.
-
-Then preview. It shows a redacted diff and asks once:
+**Run the preview and read its summary with them.** Setup now opens with a plain summary before it asks anything or shows a diff. It says:
+- how many servers it found;
+- which it imports into `~/.simple-mcp/config.toml`, including servers defined identically in several agents (often `chrome-devtools`), which are imported **once** and shared;
+- which it leaves alone and why: stale folder-specific servers (folder deleted; never imported, no prompt), folder-specific servers you skip, remote/HTTP, disabled, or conflicting servers;
+- where folder-specific servers live (Claude Code *local* scope, `projects["<folder>"]` in `~/.claude.json`);
+- that each agent ends up with one `simple-mcp` entry, and where the backups go.
 
 ```sh
-simple-mcp setup --agents claude-code,codex --folder-servers skip
+simple-mcp setup --agents claude-code,codex
 ```
 
-Answering `n` changes nothing, so it's safe to look first. Start with `--folder-servers skip` unless they want folder servers moved. Add `--save-secrets` if imported servers had secret values, so they keep working without shell exports.
+Answering `n` at the end changes nothing, so it's safe to look first. What to add yourself:
+- **Folder prompts** (`[g]lobal`, `[r]epo`, `[s]kip`; `[r]epo` appears only inside a git repo). Skip is the default and leaves the server in Claude Code. `claude mcp list` shows these only in their folder, so the person may not recognise the name. The prompt shows the folder and command.
+- **Description prompts:** Enter keeps the suggestion. Better text helps agents choose.
+- **Side effects the summary doesn't spell out:** after import, every agent sees the union, so an agent can *gain* a server another agent had. `--autoConnect` on Chrome attaches to their running Chrome, not a headless one.
+- Add `--save-secrets` if imported servers had secret values, so they keep working without shell exports. `--yes --folder-servers skip` is the non-interactive equivalent of pressing Enter at every prompt.
 
 **Check it worked**, using each agent's own view:
 
@@ -67,12 +62,13 @@ If an agent prints a warning after setup, check the backup before blaming simple
 
 **Goal:** the config explains itself to the person and to agents. Agents choose servers and profiles by name and **description**: simple-mcp puts server descriptions into what the agent reads when it connects.
 
-Imported servers arrive bare: a profile called `default`, `default = "default"`, no descriptions, literal values. Offer to tidy them up by editing the TOML, after a backup:
+Imported servers arrive with a description (a suggestion, or what they typed), one profile called `imported`, and non-secret literal env values turned into declared settings (for example `TILT_PORT = "10350"` becomes `[servers.tilt.settings.port]`, `env = "TILT_PORT"`, `default = "10350"`). Offer to finish the job by editing the TOML, after a backup:
 
-- **Name profiles after what they do:** `headless`, `my-chrome`, `main`.
+- **Rename `imported` after what it does:** `headless`, `my-chrome`, `main`. Rename both the table and the server's `default`.
 - **Add a `description`** to every server and profile. `check` points out any that are missing.
 - **Make the safe option the default.** For Chrome, use an isolated headless browser rather than attaching to their own.
-- **Turn machine-specific literals into declared settings** with a default, so they can be changed without editing the file. For example, turn `TILT_PORT = "10350"` into a `port` setting with `env = "TILT_PORT"` and `default = "10350"`. See `simple-mcp-config`.
+- **Replace placeholder descriptions** ("… imported by setup; describe what it is for").
+- **Literal args stay literal** (for example a `--port 9222` flag). Turn those into declared settings by hand if they vary by machine. See `simple-mcp-config`.
 
 Saving the file is enough. Running agents pick up changes on their next tool call, with no restart.
 
