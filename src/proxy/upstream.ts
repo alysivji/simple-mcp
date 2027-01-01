@@ -14,7 +14,11 @@ import {
 } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { McpError } from "@modelcontextprotocol/sdk/types.js";
-import { isSettingAgentSettable, type Profile, type SettingDefinition } from "../config/config.js";
+import {
+  isSettingAgentSettable,
+  type McpProfile,
+  type SettingDefinition,
+} from "../config/config.js";
 import {
   commandNotFoundError,
   findTomlLine,
@@ -73,7 +77,8 @@ export type RemoteUpstream = UpstreamBase & {
   takeDroppedStreamError: (err: unknown) => Error | undefined;
 };
 
-export type Upstream = LocalUpstream | RemoteUpstream;
+export type McpUpstream = LocalUpstream | RemoteUpstream;
+export type Upstream = McpUpstream;
 
 export type ConnectOptions = {
   signal?: AbortSignal;
@@ -534,7 +539,7 @@ export async function reapTrackedProcesses(
 }
 
 /** Update the tracked root PID and descendants, retaining live processes that were reparented. */
-export async function refreshTrackedProcesses(upstream: Upstream): Promise<TrackedProcess[]> {
+export async function refreshTrackedProcesses(upstream: McpUpstream): Promise<TrackedProcess[]> {
   if (upstream.kind !== "local") return [];
   const pid = upstream.pid ?? upstream.transport.pid;
   if (pid && !upstream.trackedProcesses.has(pid)) {
@@ -670,7 +675,7 @@ async function runWithTimeout(fn: () => Promise<void>, timeoutMs: number): Promi
   }
 }
 
-export async function terminateUpstream(upstream: Upstream, graceMs?: number): Promise<void> {
+export async function terminateUpstream(upstream: McpUpstream, graceMs?: number): Promise<void> {
   if (upstream.closed) return;
   upstream.closed = true;
   const effectiveGraceMs = graceMs ?? upstream.shutdownGraceMs;
@@ -716,9 +721,9 @@ async function connectClient(
 
 export async function connectUpstream(
   name: string,
-  profile: Profile,
+  profile: McpProfile,
   opts?: ConnectOptions,
-): Promise<Upstream> {
+): Promise<McpUpstream> {
   const expanded = expandProfileTemplates(profile, {
     env: opts?.env ?? process.env,
     ...(opts?.repoEnv ? { repoEnv: opts.repoEnv } : {}),

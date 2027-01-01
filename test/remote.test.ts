@@ -10,7 +10,7 @@ import {
 import { stringify as stringifyToml } from "smol-toml";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ServerConfig } from "../src/config/config.js";
-import { createServerSupervisor, type ServerSupervisor } from "../src/proxy/supervisor.js";
+import { McpServerActor } from "../src/proxy/mcp-server-actor.js";
 import { connectUpstream, terminateUpstream } from "../src/proxy/upstream.js";
 import { type HttpMcpFixture, startHttpMcpFixture } from "./fixtures/http-mcp-server.js";
 import { fixtureArgs } from "./fixtures/node-args.js";
@@ -20,7 +20,7 @@ const bin = join(root, "dist/cli/main.js");
 const profileFixture = join(root, "test/fixtures/profile-server.ts");
 
 const fixtures: HttpMcpFixture[] = [];
-const supervisors: ServerSupervisor[] = [];
+const supervisors: McpServerActor[] = [];
 const clients: Client[] = [];
 const tempDirs: string[] = [];
 
@@ -30,13 +30,13 @@ async function startFixture(opts?: Parameters<typeof startHttpMcpFixture>[0]) {
   return f;
 }
 
-function trackSupervisor(sup: ServerSupervisor) {
+function trackSupervisor(sup: McpServerActor) {
   supervisors.push(sup);
   return sup;
 }
 
 async function textOf(
-  sup: ServerSupervisor,
+  sup: McpServerActor,
   tool: string,
   args: Record<string, unknown> = {},
 ): Promise<string> {
@@ -78,7 +78,7 @@ describe("remote Streamable HTTP upstreams", () => {
     };
 
     const sup = trackSupervisor(
-      createServerSupervisor("rem", config, {
+      new McpServerActor("rem", config, {
         onTrackedProcessesChange: (tracked) => trackedEvents.push(tracked),
       }),
     );
@@ -201,7 +201,7 @@ describe("remote Streamable HTTP upstreams", () => {
 
     let now = 10_000;
     const sup = trackSupervisor(
-      createServerSupervisor(
+      new McpServerActor(
         "rem",
         {
           default: "main",
@@ -234,7 +234,7 @@ describe("remote Streamable HTTP upstreams", () => {
 
     let now = 10_000;
     const sup = trackSupervisor(
-      createServerSupervisor(
+      new McpServerActor(
         "rem",
         {
           default: "main",
@@ -257,7 +257,7 @@ describe("remote Streamable HTTP upstreams", () => {
 
     let now = 10_000;
     const sup = trackSupervisor(
-      createServerSupervisor(
+      new McpServerActor(
         "rem",
         {
           default: "main",
@@ -283,7 +283,7 @@ describe("remote Streamable HTTP upstreams", () => {
     const healthyFixture = await startFixture({ profileId: "alive" });
     let now = 10_000;
     const sup = trackSupervisor(
-      createServerSupervisor(
+      new McpServerActor(
         "rem",
         {
           default: "dead",
@@ -307,7 +307,7 @@ describe("remote Streamable HTTP upstreams", () => {
     const fixture = await startFixture({ profileId: "drop-ok" });
     let now = 10_000;
     const sup = trackSupervisor(
-      createServerSupervisor(
+      new McpServerActor(
         "rem",
         {
           default: "main",
@@ -344,7 +344,7 @@ describe("remote Streamable HTTP upstreams", () => {
     const fixture = await startFixture({ profileId: "session-ok" });
     let now = 10_000;
     const sup = trackSupervisor(
-      createServerSupervisor(
+      new McpServerActor(
         "rem",
         {
           default: "main",
@@ -379,7 +379,7 @@ describe("remote Streamable HTTP upstreams", () => {
     });
 
     const sup = trackSupervisor(
-      createServerSupervisor("rem", {
+      new McpServerActor("rem", {
         default: "main",
         profiles: { main: { url: fixture.url, agentSelectable: true } },
       }),
@@ -399,7 +399,7 @@ describe("remote Streamable HTTP upstreams", () => {
   it("disconnects an idle remote server after idleTimeout and reconnects on the next call", async () => {
     const fixture = await startFixture({ profileId: "idle-remote" });
     const sup = trackSupervisor(
-      createServerSupervisor("rem", {
+      new McpServerActor("rem", {
         default: "main",
         idleTimeout: 100,
         profiles: { main: { url: fixture.url, agentSelectable: true } },
@@ -444,7 +444,7 @@ describe("remote Streamable HTTP upstreams", () => {
       },
     };
 
-    const sup = trackSupervisor(createServerSupervisor("rem", baseConfig));
+    const sup = trackSupervisor(new McpServerActor("rem", baseConfig));
     expect(await textOf(sup, "whoami")).toBe("remote-1");
     expect(JSON.parse(await textOf(sup, "echo_headers"))["x-tag"]).toBe("v1");
     expect(JSON.parse(await textOf(sup, "echo_headers"))["x-mode"]).toBe("initial");
@@ -512,7 +512,7 @@ describe("remote Streamable HTTP upstreams", () => {
       },
     };
 
-    const sup = trackSupervisor(createServerSupervisor("mix", config));
+    const sup = trackSupervisor(new McpServerActor("mix", config));
 
     // Start on local.
     expect(await textOf(sup, "whoami")).toBe("local-p");
@@ -682,7 +682,7 @@ describe("remote Streamable HTTP upstreams", () => {
     });
 
     const sup = trackSupervisor(
-      createServerSupervisor("rem", {
+      new McpServerActor("rem", {
         default: "main",
         profiles: {
           main: {
@@ -711,7 +711,7 @@ describe("remote Streamable HTTP upstreams", () => {
     const fixture = await startFixture({ profileId: "sse-drop-ok" });
     let now = 10_000;
     const sup = trackSupervisor(
-      createServerSupervisor(
+      new McpServerActor(
         "rem",
         {
           default: "main",
@@ -774,7 +774,7 @@ describe("remote Streamable HTTP upstreams", () => {
     const fixture = await startFixture({ profileId: "parallel-ok" });
     let now = 10_000;
     const sup = trackSupervisor(
-      createServerSupervisor(
+      new McpServerActor(
         "rem",
         {
           default: "main",
@@ -809,7 +809,7 @@ describe("remote Streamable HTTP upstreams", () => {
   it("does not mistake a server JSON-RPC error containing 'terminated' or 'fetch failed' for a lost connection (problem 3)", async () => {
     const fixture = await startFixture({ profileId: "rpc-err-ok" });
     const sup = trackSupervisor(
-      createServerSupervisor("rem", {
+      new McpServerActor("rem", {
         default: "main",
         profiles: { main: { url: fixture.url, agentSelectable: true } },
       }),
@@ -857,7 +857,7 @@ describe("remote Streamable HTTP upstreams", () => {
     // Fixed clock: if backoff were applied, an immediate retry would fail with "retry in 1s".
     const fixedNow = 10_000;
     const sup = trackSupervisor(
-      createServerSupervisor(
+      new McpServerActor(
         "rem",
         {
           default: "main",
@@ -883,7 +883,7 @@ describe("remote Streamable HTTP upstreams", () => {
     // 403 error must not include query string in the URL.
     fixture.setFault({ kind: "status", status: 403, body: "Forbidden" });
     const sup1 = trackSupervisor(
-      createServerSupervisor("rem", {
+      new McpServerActor("rem", {
         default: "main",
         profiles: {
           main: {
@@ -913,7 +913,7 @@ describe("remote Streamable HTTP upstreams", () => {
       body: `bad key raw=${rawSecret} enc=${encodedSecret}`,
     });
     const sup2 = trackSupervisor(
-      createServerSupervisor("rem2", {
+      new McpServerActor("rem2", {
         default: "main",
         profiles: {
           main: {
@@ -939,7 +939,7 @@ describe("remote Streamable HTTP upstreams", () => {
     const fixture = await startFixture({ profileId: "resume-405" });
     let now = 10_000;
     const sup = trackSupervisor(
-      createServerSupervisor(
+      new McpServerActor(
         "rem",
         {
           default: "main",
@@ -992,7 +992,7 @@ describe("remote Streamable HTTP upstreams", () => {
   it("does not redact harmless URL query values like ?v=1 in tool errors", async () => {
     const fixture = await startFixture({ profileId: "harmless-query" });
     const sup = trackSupervisor(
-      createServerSupervisor("rem", {
+      new McpServerActor("rem", {
         default: "main",
         profiles: {
           main: {

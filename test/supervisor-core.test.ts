@@ -9,7 +9,7 @@ import {
   type Msg,
   serverState,
   step,
-} from "../src/proxy/supervisor-core.js";
+} from "../src/proxy/mcp-server-actor-core.js";
 
 const config: CoreConfig = {
   serverName: "fx",

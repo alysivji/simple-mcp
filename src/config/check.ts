@@ -5,7 +5,7 @@ import {
   type LoadConfigOptions,
   loadConfigLenient,
   loadLayeredConfig,
-  type Profile,
+  type McpProfile,
   type ResolveConfigOptions,
   type SettingDefinition,
 } from "./config.js";
@@ -67,7 +67,7 @@ export function checkProfileSetup(opts: {
   configPath: string;
   server: string;
   profileName: string;
-  profile: Profile;
+  profile: McpProfile;
   settings?: Record<string, SettingDefinition>;
   overrides?: Record<string, string>;
   rawText?: string;

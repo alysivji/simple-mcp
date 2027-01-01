@@ -27,8 +27,8 @@ flowchart LR
 
     subgraph Serve["simple-mcp serve (one per agent session)"]
         G["Gateway MCP server<br/>src/proxy/gateway.ts"]
-        S1["Supervisor: chrome<br/>src/proxy/supervisor.ts"]
-        S2["Supervisor: other server"]
+        S1["McpServerActor: chrome<br/>src/proxy/mcp-server-actor.ts"]
+        S2["McpServerActor: other server"]
         C["Control socket<br/>src/runtime/control.ts"]
         R["Session record<br/>src/runtime/sessions.ts"]
     end
@@ -80,8 +80,8 @@ flowchart LR
 | `src/catalog/catalog.ts` | Per-profile tool cache, keyed by a hash of unexpanded `{command, args, env}` (stdio) or `{url, headers}` (remote) so expanded secrets are never hashed. Minimal argument validation (required fields, basic types, enums). |
 | `src/search/` | Strategy-based tool search ([ADR 008](decisions/008-tool-search-architecture.md)): `ToolDocument` (indexing tool/server metadata and flattened input-schema parameter names/descriptions), `SearchStrategy` interface, `KeywordSearchStrategy` (baseline), `BM25SearchStrategy` (MiniSearch default), and `SearchService` (query normalization, exact-match prioritization, server filtering, bounded limits, deterministic tie-breaking, compact result formatting). |
 | `src/proxy/gateway.ts` | The 6 gateway tools, generated `instructions`, `server.tool` namespacing, per-server `source` and declared `settings` in `status`, runtime `configure` / `use_profile` overrides, and per-call live reload across both global/repo config and `.env` files (edits, additions, removals, and keeping last valid servers alive with an error prefix if either file becomes unparseable). |
-| `src/proxy/supervisor-core.ts` | The supervisor actor's brain ([ADR 004](decisions/004-actor-supervisor.md)): a pure `step(state, msg) → [state, effects]` that owns every lifecycle rule (lazy start, backoff, switch, live `configChanged`, `configBroken` preserving the active profile, idle stop, close, and combined tracked PIDs across all live upstreams). No I/O. |
-| `src/proxy/supervisor.ts` | The actor's runtime, built on Effect: a mailbox read one message at a time, with effects run as fibers. Validates target profile setup before switching (refusing switches to profiles with unset env vars or missing commands). Each upstream is acquired in its own scope, so closing always terminates its process tree. Opt-in `SIMPLE_MCP_DEBUG=1` logs secret-free `msg → effects` transitions to `stderr`. |
+| `src/proxy/mcp-server-actor-core.ts` | The `McpServerActor`'s pure functional core ([ADR 004](decisions/004-actor-supervisor.md)): a pure `step(state, msg) → [state, effects]` that owns every lifecycle rule (lazy start, backoff, switch, live `configChanged`, `configBroken` preserving the active profile, idle stop, close, and combined tracked PIDs across all live upstreams). No I/O. |
+| `src/proxy/mcp-server-actor.ts` | The `McpServerActor` class (imperative shell), built on Effect: encapsulates one logical server's mailbox, pending requests, live `McpUpstream` connections, and resource scopes. Feeds messages to `step` one at a time and runs returned effects as fibers. Validates target profile setup before switching (refusing switches to profiles with unset env vars or missing commands). Each upstream is acquired in its own scope, so closing always terminates its process tree. Opt-in `SIMPLE_MCP_DEBUG=1` logs secret-free `msg → effects` transitions to `stderr`. |
 | `src/proxy/upstream.ts` | Connecting to an upstream through the SDK's `StdioClientTransport` (local profiles, with process-tree tracking and bounded termination) or `StreamableHTTPClientTransport` (remote profiles, with header auth, secret redaction, and session termination on close). |
 | `src/proxy/proxy.ts` | The 0.2 single-server proxy (`serve <server>`), kept for comparison. |
 | `src/runtime/serve.ts` | Wires everything together. Background indexing on first run. Signal handling. |
@@ -330,7 +330,7 @@ Environment overrides: `SIMPLE_MCP_CONFIG` (config path; default `./simple-mcp.j
 ## State
 
 - **On disk:** config, which is user-owned and never written by simple-mcp yet. Tool catalog: one file per profile, mode 0600. Session records and sockets in the runtime directory, which is mode 0700.
-- **In memory, per session:** one supervisor actor per server. Its core state (active profile, upstreams by generation, queued calls and switches, backoff) is changed only by `step`. The runtime holds upstream handles, scopes and pending replies. Tracked PIDs.
+- **In memory, per session:** one `McpServerActor` instance per logical server. Its core state (active profile, upstreams by generation, queued calls and switches, backoff) is changed only by `step` in the functional core. The `McpServerActor` class encapsulates the Effect runtime (mailbox, loop fiber, root and per-upstream scopes), live `McpUpstream` handles, and pending replies. Tracked PIDs.
 - **Not persisted:** profile switches. Each session starts from `default`.
 - **Out of scope:** conversation state; migrating browser or session state between profiles.
 

@@ -5,9 +5,9 @@ import {
   ListToolsRequestSchema,
   ToolListChangedNotificationSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import type { Profile, ServerConfig } from "../config/config.js";
+import type { McpProfile, McpServerConfig } from "../config/config.js";
 import { version } from "../version.js";
-import { connectUpstream, terminateUpstream, type Upstream } from "./upstream.js";
+import { connectUpstream, type McpUpstream, terminateUpstream } from "./upstream.js";
 
 const log = (msg: string) => process.stderr.write(`[simple-mcp] ${msg}\n`);
 
@@ -16,17 +16,17 @@ const log = (msg: string) => process.stderr.write(`[simple-mcp] ${msg}\n`);
  * profile at a time. The upstream can be swapped without the client noticing
  * anything except a tools/list_changed notification.
  */
-export async function createProxy(serverName: string, config: ServerConfig) {
+export async function createProxy(serverName: string, config: McpServerConfig) {
   const defaultProfile = getProfile(config, config.default);
   let current = await connectUpstream(config.default, defaultProfile, {
     ...(config.shutdownGraceMs !== undefined ? { shutdownGraceMs: config.shutdownGraceMs } : {}),
   });
   let switching: Promise<unknown> = Promise.resolve();
   const shutdown = new AbortController();
-  const owned = new Map<Upstream, Promise<void> | null>([[current, null]]);
+  const owned = new Map<McpUpstream, Promise<void> | null>([[current, null]]);
   let closing: Promise<void> | undefined;
 
-  function stopUpstream(upstream: Upstream): Promise<void> {
+  function stopUpstream(upstream: McpUpstream): Promise<void> {
     const pending = owned.get(upstream);
     if (pending === undefined) return Promise.resolve();
     if (pending) return pending;
@@ -59,7 +59,7 @@ export async function createProxy(serverName: string, config: ServerConfig) {
     }
   });
 
-  function watchUpstreamTools(upstream: Upstream) {
+  function watchUpstreamTools(upstream: McpUpstream) {
     upstream.client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
       if (upstream === current) await server.sendToolListChanged();
     });
@@ -113,7 +113,7 @@ export async function createProxy(serverName: string, config: ServerConfig) {
   };
 }
 
-function getProfile(config: ServerConfig, name: string): Profile {
+function getProfile(config: McpServerConfig, name: string): McpProfile {
   const profile = config.profiles[name];
   if (!profile) {
     throw new Error(`Unknown profile "${name}". Known: ${Object.keys(config.profiles).join(", ")}`);

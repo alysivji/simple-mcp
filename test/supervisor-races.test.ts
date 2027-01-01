@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ServerConfig } from "../src/config/config.js";
-import { createServerSupervisor } from "../src/proxy/supervisor.js";
+import { McpServerActor } from "../src/proxy/mcp-server-actor.js";
 import { isPidAlive } from "../src/runtime/sessions.js";
 import { fixtureArgs } from "./fixtures/node-args.js";
 
@@ -40,7 +40,7 @@ describe("supervisor races", () => {
 
   it("close() during an in-progress switch does not leak the new upstream", async () => {
     const gcFile = join(dir, "b-grandchild.pid");
-    const sup = createServerSupervisor(
+    const sup = new McpServerActor(
       "fx",
       {
         default: "a",
@@ -64,7 +64,7 @@ describe("supervisor races", () => {
   });
 
   it("a switch requested right after close() is rejected", async () => {
-    const sup = createServerSupervisor("fx", {
+    const sup = new McpServerActor("fx", {
       default: "a",
       profiles: { a: makeProfile("A"), b: makeProfile("B") },
     });
