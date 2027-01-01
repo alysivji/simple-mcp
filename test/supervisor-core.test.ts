@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   type CoreConfig,
   type CoreState,
+  combinedTrackedProcesses,
   type Effect,
+  formatTransition,
   initialState,
   type Msg,
   serverState,
@@ -704,6 +706,105 @@ describe("supervisor core", () => {
       expect(main(a.send({ type: "call", id: "c2" }))).toEqual([
         { type: "spawn", gen: 2, profile: "a" },
       ]);
+    });
+  });
+
+  describe("multi-upstream tracked processes (ADR 004 follow-up)", () => {
+    it("tracks PIDs across switch overlap, retiring, and termination", () => {
+      const a = actor();
+      const p1 = { pid: 101, startTime: "Mon Jan  1 10:00:00 2027" };
+      const p1Child = { pid: 102, startTime: "Mon Jan  1 10:00:01 2027" };
+      const p2 = { pid: 201, startTime: "Mon Jan  1 10:00:05 2027" };
+      const p2Child = { pid: 202, startTime: "Mon Jan  1 10:00:06 2027" };
+
+      // Gen 1 starts and reports its root + grandchild PIDs.
+      a.send({ type: "call", id: "c1" });
+      expect(main(a.send({ type: "trackedProcesses", gen: 1, processes: [p1] }))).toEqual([
+        { type: "syncTrackedProcesses", processes: [p1] },
+      ]);
+      a.send({ type: "started", gen: 1 });
+      expect(main(a.send({ type: "trackedProcesses", gen: 1, processes: [p1, p1Child] }))).toEqual([
+        { type: "syncTrackedProcesses", processes: [p1, p1Child] },
+      ]);
+
+      // Switch to b while c1 is still in flight on gen 1: gen 2 spawns and reports its PIDs
+      // while gen 1 is still serving. Combined set must include both upstreams.
+      a.send({ type: "switch", id: "s1", profile: "b" });
+      expect(main(a.send({ type: "trackedProcesses", gen: 2, processes: [p2, p2Child] }))).toEqual([
+        { type: "syncTrackedProcesses", processes: [p1, p1Child, p2, p2Child] },
+      ]);
+
+      // Gen 2 becomes serving, gen 1 becomes retiring: both remain tracked.
+      a.send({ type: "started", gen: 2 });
+      expect(a.state.upstreams[1]?.status).toBe("retiring");
+      expect(combinedTrackedProcesses(a.state)).toEqual([p1, p1Child, p2, p2Child]);
+
+      // c1 finishes on gen 1 -> gen 1 enters terminating, still tracked until terminated.
+      expect(main(a.send({ type: "callDone", gen: 1, id: "c1", ok: true }))).toEqual([
+        { type: "terminate", gen: 1 },
+      ]);
+      expect(combinedTrackedProcesses(a.state)).toEqual([p1, p1Child, p2, p2Child]);
+
+      // Gen 1 finishes terminating -> only gen 2's PIDs remain.
+      expect(main(a.send({ type: "terminated", gen: 1 }))).toEqual([
+        { type: "syncTrackedProcesses", processes: [p2, p2Child] },
+      ]);
+
+      // Stale trackedProcesses update for already-terminated gen 1 is ignored.
+      expect(main(a.send({ type: "trackedProcesses", gen: 1, processes: [p1] }))).toEqual([]);
+      expect(combinedTrackedProcesses(a.state)).toEqual([p2, p2Child]);
+
+      // Closing and terminating gen 2 clears the tracked set.
+      a.send({ type: "close", id: "x" });
+      expect(main(a.send({ type: "terminated", gen: 2 }))).toEqual([
+        { type: "resolve", id: "x", value: undefined },
+        { type: "syncTrackedProcesses", processes: [] },
+      ]);
+    });
+
+    it("removes starting upstream PIDs when startFailed arrives", () => {
+      const a = actor();
+      const p1 = { pid: 101, startTime: "t1" };
+      const p2 = { pid: 201, startTime: "t2" };
+
+      a.send(
+        { type: "call", id: "c1" },
+        { type: "trackedProcesses", gen: 1, processes: [p1] },
+        { type: "started", gen: 1 },
+        { type: "callDone", gen: 1, id: "c1", ok: true },
+        { type: "switch", id: "s1", profile: "b" },
+        { type: "trackedProcesses", gen: 2, processes: [p2] },
+      );
+      expect(combinedTrackedProcesses(a.state)).toEqual([p1, p2]);
+
+      expect(main(a.send({ type: "startFailed", gen: 2, error: "boom" }))).toEqual([
+        { type: "reject", id: "s1", error: "boom" },
+        { type: "syncTrackedProcesses", processes: [p1] },
+      ]);
+    });
+  });
+
+  describe("formatTransition debug log", () => {
+    it("formats msg -> effects compactly without leaking setting values or error payloads", () => {
+      const secretVal = "super-secret-token-value-12345";
+      const line = formatTransition(
+        "fx",
+        {
+          type: "switch",
+          id: "r1",
+          profile: "b",
+          overridesPatch: { apiKey: secretVal, port: "8080" },
+        },
+        [
+          { type: "clearIdleTimer" },
+          { type: "spawn", gen: 2, profile: "b", overrides: { apiKey: secretVal, port: "8080" } },
+          { type: "reject", id: "r1", error: `failed with ${secretVal}` },
+        ],
+      );
+      expect(line).toBe(
+        "[simple-mcp:debug] fx: switch(id=r1, profile=b, overrides=[apiKey,port]) -> [clearIdleTimer, spawn(gen=2, profile=b, overrides=[apiKey,port]), reject(id=r1)]",
+      );
+      expect(line).not.toContain(secretVal);
     });
   });
 });

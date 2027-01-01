@@ -36,6 +36,11 @@ const BACKOFF_MAX_MS = 30_000;
  */
 export type UpstreamStatus = "starting" | "serving" | "retiring" | "terminating";
 
+export type CoreTrackedProcess = {
+  pid: number;
+  startTime: string;
+};
+
 export type UpstreamEntry = {
   profile: string;
   status: UpstreamStatus;
@@ -46,6 +51,8 @@ export type UpstreamEntry = {
   stale?: boolean;
   /** runtime overrides snapshot used to spawn this upstream */
   overrides?: Record<string, string>;
+  /** tracked OS processes (root + descendants) for this upstream */
+  trackedProcesses?: CoreTrackedProcess[];
 };
 
 export type PendingSwitch = {
@@ -164,7 +171,8 @@ export type Msg =
       noBackoff?: boolean;
     }
   | { type: "idleTimeout"; gen: number }
-  | { type: "terminated"; gen: number };
+  | { type: "terminated"; gen: number }
+  | { type: "trackedProcesses"; gen: number; processes: CoreTrackedProcess[] };
 
 // ---------------------------------------------------------------- effects
 
@@ -177,7 +185,29 @@ export type Effect =
   | { type: "reject"; id: string; error: string }
   | { type: "setIdleTimer"; gen: number; ms: number }
   | { type: "clearIdleTimer" }
-  | { type: "log"; message: string };
+  | { type: "log"; message: string }
+  | { type: "syncTrackedProcesses"; processes: CoreTrackedProcess[] };
+
+export function combinedTrackedProcesses(state: CoreState): CoreTrackedProcess[] {
+  const byPid = new Map<number, string>();
+  for (const up of Object.values(state.upstreams)) {
+    if (!up.trackedProcesses) continue;
+    for (const proc of up.trackedProcesses) {
+      byPid.set(proc.pid, proc.startTime);
+    }
+  }
+  return [...byPid.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([pid, startTime]) => ({ pid, startTime }));
+}
+
+function sameTrackedProcesses(a: CoreTrackedProcess[], b: CoreTrackedProcess[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]?.pid !== b[i]?.pid || a[i]?.startTime !== b[i]?.startTime) return false;
+  }
+  return true;
+}
 
 // ---------------------------------------------------------------- step
 
@@ -187,11 +217,16 @@ export function step(
   _config: CoreConfig,
   ctx: Ctx,
 ): [CoreState, Effect[]] {
+  const beforeTracked = combinedTrackedProcesses(state);
   // Work on a copy so callers can keep the previous state (snapshots, tests).
   const s = structuredClone(state);
   const fx: Effect[] = [];
   const t = new Transition(s, fx, ctx);
   t.handle(msg);
+  const afterTracked = combinedTrackedProcesses(s);
+  if (!sameTrackedProcesses(beforeTracked, afterTracked)) {
+    fx.push({ type: "syncTrackedProcesses", processes: afterTracked });
+  }
   return [s, fx];
 }
 
@@ -236,6 +271,8 @@ class Transition {
         return this.idleTimeout(msg.gen);
       case "terminated":
         return this.terminated(msg.gen);
+      case "trackedProcesses":
+        return this.trackedProcesses(msg.gen, msg.processes);
     }
   }
 
@@ -607,6 +644,12 @@ class Transition {
     this.maybeFinishClose();
   }
 
+  private trackedProcesses(gen: number, processes: CoreTrackedProcess[]) {
+    const up = this.s.upstreams[gen];
+    if (!up) return;
+    up.trackedProcesses = processes.map((p) => ({ pid: p.pid, startTime: p.startTime }));
+  }
+
   // ----- helpers
 
   private entries(): [number, UpstreamEntry][] {
@@ -751,4 +794,85 @@ export function serverState(s: CoreState): CoreServerState {
   if (s.failureReason !== undefined) return "failed";
   if (ups.some((u) => u.status === "terminating")) return "stopping";
   return "stopped";
+}
+
+// ---------------------------------------------------------------- debug formatting
+
+function formatMsg(msg: Msg): string {
+  switch (msg.type) {
+    case "call":
+      return `call(id=${msg.id})`;
+    case "switch": {
+      const parts = [`id=${msg.id}`];
+      if (msg.profile !== undefined) parts.push(`profile=${msg.profile}`);
+      if (msg.fromAgent) parts.push("fromAgent=true");
+      if (msg.overridesPatch !== undefined) {
+        parts.push(`overrides=[${Object.keys(msg.overridesPatch).sort().join(",")}]`);
+      }
+      if (msg.launchChanged !== undefined) parts.push(`launchChanged=${msg.launchChanged}`);
+      return `switch(${parts.join(", ")})`;
+    }
+    case "configChanged":
+      return `configChanged(id=${msg.id}, changed=[${msg.changedProfiles.join(",")}])`;
+    case "configBroken":
+      return `configBroken(id=${msg.id})`;
+    case "close":
+      return `close(id=${msg.id})`;
+    case "started":
+      return `started(gen=${msg.gen})`;
+    case "startFailed":
+      return `startFailed(gen=${msg.gen})`;
+    case "exited":
+      return `exited(gen=${msg.gen})`;
+    case "callDone": {
+      const parts = [`gen=${msg.gen}`, `id=${msg.id}`, `ok=${msg.ok}`];
+      if (msg.connectionLost !== undefined) parts.push("connectionLost=true");
+      if (msg.noBackoff) parts.push("noBackoff=true");
+      return `callDone(${parts.join(", ")})`;
+    }
+    case "idleTimeout":
+      return `idleTimeout(gen=${msg.gen})`;
+    case "terminated":
+      return `terminated(gen=${msg.gen})`;
+    case "trackedProcesses":
+      return `trackedProcesses(gen=${msg.gen}, pids=[${msg.processes.map((p) => p.pid).join(",")}])`;
+  }
+}
+
+function formatEffect(e: Effect): string {
+  switch (e.type) {
+    case "spawn": {
+      const parts = [`gen=${e.gen}`, `profile=${e.profile}`];
+      if (e.overrides !== undefined) {
+        parts.push(`overrides=[${Object.keys(e.overrides).sort().join(",")}]`);
+      }
+      return `spawn(${parts.join(", ")})`;
+    }
+    case "terminate":
+      return `terminate(gen=${e.gen})`;
+    case "forward":
+      return `forward(id=${e.id}, gen=${e.gen})`;
+    case "resolve":
+      return `resolve(id=${e.id})`;
+    case "reject":
+      return `reject(id=${e.id})`;
+    case "setIdleTimer":
+      return `setIdleTimer(gen=${e.gen}, ms=${e.ms})`;
+    case "clearIdleTimer":
+      return "clearIdleTimer";
+    case "log":
+      return "log";
+    case "syncTrackedProcesses":
+      return `syncTrackedProcesses(pids=[${e.processes.map((p) => p.pid).join(",")}])`;
+  }
+}
+
+/**
+ * Format a single actor transition for opt-in stderr debug logging.
+ * Intentionally omits setting/override values, error payloads, and resolve
+ * values so secrets can never leak into debug logs.
+ */
+export function formatTransition(serverName: string, msg: Msg, effects: Effect[]): string {
+  const fxList = effects.map(formatEffect).join(", ");
+  return `[simple-mcp:debug] ${serverName}: ${formatMsg(msg)} -> [${fxList}]`;
 }

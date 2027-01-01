@@ -85,6 +85,8 @@ export type ConnectOptions = {
   serverName?: string;
   configPath?: string;
   rawText?: string;
+  /** Called as soon as a local child process is spawned, before MCP initialize finishes. */
+  onTrackedProcesses?: (processes: TrackedProcess[]) => void;
 };
 
 /** Replace any values read from environment variables with [REDACTED]. */
@@ -527,6 +529,19 @@ export async function reapTrackedProcesses(
 
   await signalVerifiedProcesses(alive, "SIGKILL", deps);
   await waitForTrackedExit(alive, 250, deps?.lookupStartTime);
+}
+
+async function snapshotPidTree(pid: number): Promise<TrackedProcess[]> {
+  const tracked = new Map<number, string>();
+  const startTime = await getProcessStartTime(pid);
+  if (startTime) tracked.set(pid, startTime);
+  if (isPidAlive(pid)) {
+    const descendants = await listDescendantProcesses(pid);
+    for (const proc of descendants) {
+      tracked.set(proc.pid, proc.startTime);
+    }
+  }
+  return [...tracked.entries()].map(([p, st]) => ({ pid: p, startTime: st }));
 }
 
 /** Snapshot root PID and (in tree mode) its current descendants into upstream.trackedProcesses. */
@@ -995,12 +1010,29 @@ export async function connectUpstream(
     );
   };
 
+  const reportEarlyTracked = () => {
+    if (!opts?.onTrackedProcesses) return;
+    const report = () => {
+      const pid = transport.pid;
+      if (!pid) return;
+      void snapshotPidTree(pid)
+        .then((procs) => {
+          if (procs.length > 0) opts.onTrackedProcesses?.(procs);
+        })
+        .catch(() => {});
+    };
+    if (transport.pid) report();
+    else setImmediate(report);
+  };
+
   let timedOut = false;
   if (opts?.startTimeoutMs !== undefined && opts.startTimeoutMs > 0) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
+      const connectPromise = client.connect(transport);
+      reportEarlyTracked();
       await Promise.race([
-        client.connect(transport),
+        connectPromise,
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
             timedOut = true;
@@ -1017,7 +1049,9 @@ export async function connectUpstream(
     }
   } else {
     try {
-      await client.connect(transport);
+      const connectPromise = client.connect(transport);
+      reportEarlyTracked();
+      await connectPromise;
     } catch (err) {
       await terminateProcessTree(transport.pid, () => client.close(), graceMs);
       throw await formatLaunchFailure(err, false);

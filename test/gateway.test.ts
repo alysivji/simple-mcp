@@ -471,4 +471,202 @@ args = ${JSON.stringify(otherProfile.args)}
     expect(st.servers.chrome.state).toBe("stopped");
     expect(st.servers.math.state).toBe("stopped");
   }, 20_000);
+
+  it("reaps both retiring and starting/new process trees on SIGKILL during a profile switch", async () => {
+    const gcAFile = join(dir, "gc-a.pid");
+    const gcBFile = join(dir, "gc-b.pid");
+    const switchKillConfig = join(dir, "switch-kill-config.toml");
+    const external = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], {
+      stdio: "ignore",
+    });
+    const externalPid = external.pid ?? 0;
+
+    await writeFile(
+      switchKillConfig,
+      stringifyToml({
+        version: 1,
+        servers: {
+          srv: {
+            default: "a",
+            // Keep A in terminating state long enough to SIGKILL serve while both A and B are live.
+            shutdownGraceMs: 10_000,
+            profiles: {
+              a: {
+                command: process.execPath,
+                args: fixtureArgs(
+                  profileFixture,
+                  "A",
+                  "--ignore-sigterm",
+                  `--spawn-grandchild=${gcAFile}`,
+                  `--attach-pid=${externalPid}`,
+                ),
+              },
+              b: {
+                command: process.execPath,
+                args: fixtureArgs(
+                  profileFixture,
+                  "B",
+                  "--ignore-sigterm",
+                  `--spawn-grandchild=${gcBFile}`,
+                  `--attach-pid=${externalPid}`,
+                ),
+              },
+            },
+          },
+        },
+      }),
+    );
+
+    await cli("index", "--config", switchKillConfig);
+    await rm(gcAFile, { force: true });
+    await rm(gcBFile, { force: true });
+
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [bin, "serve", "--config", switchKillConfig],
+      env,
+      stderr: "pipe",
+    });
+    const client = new Client({ name: "sigkill-switch-agent", version: "1.0.0" });
+    await client.connect(transport);
+    const servePid = transport.pid;
+    expect(servePid).toBeGreaterThan(0);
+
+    let childAPid = 0;
+    let gcAPid = 0;
+    let childBPid = 0;
+    let gcBPid = 0;
+
+    const forceKill = (pid: number) => {
+      if (!pid) return;
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    };
+
+    try {
+      childAPid = Number((await callGateway(client, "call_tool", { name: "srv.pid" })).text);
+      gcAPid = Number((await readFile(gcAFile, "utf8")).trim());
+
+      // Switch to B: B starts and becomes active while A stays alive in terminating
+      // (because A ignores SIGTERM and has a 10s shutdownGraceMs).
+      await callGateway(client, "use_profile", { server: "srv", profile: "b" });
+      childBPid = Number((await callGateway(client, "call_tool", { name: "srv.pid" })).text);
+      gcBPid = Number((await readFile(gcBFile, "utf8")).trim());
+
+      expect(isPidAlive(childAPid)).toBe(true);
+      expect(isPidAlive(gcAPid)).toBe(true);
+      expect(isPidAlive(childBPid)).toBe(true);
+      expect(isPidAlive(gcBPid)).toBe(true);
+
+      // Verify the session record tracks BOTH A's and B's process trees simultaneously.
+      let lastTracked = "";
+      await expect
+        .poll(
+          async () => {
+            const sessions = JSON.parse((await cli("sessions")).stdout) as {
+              trackedUpstreams?: Record<string, unknown>;
+            }[];
+            lastTracked = JSON.stringify(sessions[0]?.trackedUpstreams ?? {});
+            return (
+              lastTracked.includes(`"pid":${childAPid}`) &&
+              lastTracked.includes(`"pid":${gcAPid}`) &&
+              lastTracked.includes(`"pid":${childBPid}`) &&
+              lastTracked.includes(`"pid":${gcBPid}`)
+            );
+          },
+          { timeout: 10_000, interval: 100 },
+        )
+        .toBe(true)
+        .catch((err: unknown) => {
+          throw new Error(
+            `expected both A (${childAPid},${gcAPid}) and B (${childBPid},${gcBPid}) tracked; last record: ${lastTracked}`,
+            { cause: err },
+          );
+        });
+      expect(lastTracked).not.toContain(`"pid":${externalPid}`);
+
+      // Hard-kill serve mid-overlap.
+      if (servePid) process.kill(servePid, "SIGKILL");
+      await expect.poll(() => (servePid ? isPidAlive(servePid) : false)).toBe(false);
+
+      // Running `sessions` prunes the dead session and reaps BOTH process trees.
+      const remaining = JSON.parse((await cli("sessions")).stdout) as unknown[];
+      expect(remaining).toEqual([]);
+      expect(isPidAlive(childAPid)).toBe(false);
+      expect(isPidAlive(gcAPid)).toBe(false);
+      expect(isPidAlive(childBPid)).toBe(false);
+      expect(isPidAlive(gcBPid)).toBe(false);
+      expect(isPidAlive(externalPid)).toBe(true);
+    } finally {
+      await client.close().catch(() => {});
+      forceKill(childAPid);
+      forceKill(gcAPid);
+      forceKill(childBPid);
+      forceKill(gcBPid);
+      external.kill("SIGKILL");
+    }
+  }, 25_000);
+
+  it("logs msg -> effects transitions to stderr when SIMPLE_MCP_DEBUG=1 without polluting stdout or leaking secrets", async () => {
+    const secretValue = "sk-super-secret-debug-token-99999";
+    const debugConfig = join(dir, "debug-config.toml");
+    await writeFile(
+      debugConfig,
+      stringifyToml({
+        version: 1,
+        servers: {
+          srv: {
+            default: "a",
+            settings: {
+              token: { env: "DEBUG_TEST_TOKEN", secret: true },
+              label: { default: "hello" },
+            },
+            profiles: {
+              a: {
+                command: process.execPath,
+                args: fixtureArgs(profileFixture, "A"),
+                env: { TOKEN: "${settings.token}", LABEL: "${settings.label}" },
+              },
+            },
+          },
+        },
+      }),
+    );
+
+    const debugEnv = { ...env, SIMPLE_MCP_DEBUG: "1", DEBUG_TEST_TOKEN: secretValue };
+    await run(process.execPath, [bin, "index", "--config", debugConfig], {
+      env: debugEnv,
+    });
+
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [bin, "serve", "--config", debugConfig],
+      env: debugEnv,
+      stderr: "pipe",
+    });
+    let stderrOutput = "";
+    transport.stderr?.on("data", (chunk: Buffer | string) => {
+      stderrOutput += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    });
+
+    const client = new Client({ name: "debug-agent", version: "1.0.0" });
+    try {
+      await client.connect(transport);
+      // JSON-RPC over stdout works cleanly even with SIMPLE_MCP_DEBUG=1.
+      const res = await callGateway(client, "call_tool", { name: "srv.whoami" });
+      expect(res.text).toBe("A");
+
+      await expect
+        .poll(() => stderrOutput, { timeout: 5_000 })
+        .toContain("[simple-mcp:debug] srv: call(");
+      expect(stderrOutput).toContain("-> [spawn(gen=1, profile=a)]");
+      expect(stderrOutput).toContain("[simple-mcp:debug] srv: started(gen=1) -> [");
+      expect(stderrOutput).not.toContain(secretValue);
+    } finally {
+      await client.close().catch(() => {});
+    }
+  }, 20_000);
 });
