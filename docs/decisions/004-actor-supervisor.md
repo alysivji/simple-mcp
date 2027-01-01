@@ -1,6 +1,6 @@
 # ADR 004: Each server supervisor is an actor
 
-**Status:** accepted and built. Layer 1 (pure core) is `src/proxy/supervisor-core.ts`. Layer 2 (runtime) uses Effect and is `src/proxy/supervisor.ts`. Both race tests pass against real processes.
+**Status:** accepted and built. Layer 1 (pure functional core) is `src/proxy/mcp-server-actor-core.ts`. Layer 2 (class-based actor runtime) uses Effect and is `McpServerActor` in `src/proxy/mcp-server-actor.ts`. Both race tests pass against real processes.
 
 ## Context
 
@@ -29,20 +29,26 @@ Model each server supervisor as an **actor**, the part of goroutines-and-channel
 - **Strict: the core is a pure transition function** `(state, msg, now) → [state, effects]`, plus a small interpreter that runs effects (spawn, call, terminate, set timer, reply). Transitions are tested without processes or real time. Every reordering we care about is a sequence of messages.
 - **`status()` reads a snapshot** of the last state. It doesn't go through the mailbox.
 
-The public `ServerSupervisor` interface (`callTool`, `switchProfile`, `status`, `close`, `getActiveProfile`) stays the same, so the gateway, control socket and existing tests are unchanged. The existing supervisor tests are the behavioural contract. The race tests flip from `it.fails` to `it`.
+The public `McpServerActor` interface (`callTool`, `switchProfile`, `configure`, `updateConfig`, `markConfigBroken`, `status`, `close`, `getActiveProfile`) is owned by an explicit class per logical server, so the gateway instantiates and manages `McpServerActor` instances while the control socket and existing tests keep the same behavioral contract. The race tests flip from `it.fails` to `it`.
 
-### Scope
+### Domain model and class representation
 
-- **In:** the server supervisor.
-- **Maybe later:** the session-record writer, which is already serialized and could reuse the mailbox.
-- **Out:** the gateway and the control socket. They are stateless routers that send messages to supervisors.
+The runtime uses explicit domain vocabulary:
 
-### Two layers
+- **`McpServerConfig`**: configuration of one logical MCP server.
+- **`McpServerActor`**: runtime actor class representing that logical server. It is **not** an individual OS process; it owns the lifecycle of upstream connections and may temporarily manage multiple upstreams during a profile switch.
+- **`McpProfile`**: one connection or launch configuration (local stdio or remote Streamable HTTP).
+- **`McpUpstream`**: one live upstream connection (local or remote).
 
-1. **The pure actor core (the brain)**, `src/proxy/supervisor-core.ts`: `step(state, msg, config, {now}) → [state, effects]`. It owns every rule: backoff, queuing, switch serialization, generations, close. It has no I/O and no promises. Races are unit tests in `test/supervisor-core.test.ts`.
-2. **The runtime (the hands)**: owns the mailbox, feeds messages to `step` one at a time, and runs the effects (`spawn`, `terminate`, `forward`, `resolve`/`reject`, idle timer). The runtime guarantees cleanup. The core guarantees correct decisions.
+Representing the actor as a class (`McpServerActor`) rather than a large factory closure makes instance ownership explicit: private fields encapsulate the actor's core state, Effect mailbox, loop fiber, root scope, live `McpUpstream` map, pending request replies, and idle timer. Every `McpServerActor` instance is isolated from every other instance.
 
-These are two independent protections against leaks. The core never adopts an upstream after `close`, and the runtime ties every spawned process to a scope that is always released.
+### Two layers and the Effect runtime
+
+1. **The pure functional core (the brain)**, `src/proxy/mcp-server-actor-core.ts`: `step(state, msg, config, {now}) → [state, effects]`. It owns every lifecycle rule: backoff, queuing, switch serialization, generations, config reload, and close. It has no I/O, no Effect imports, and no promises. Races are unit tests in `test/supervisor-core.test.ts`.
+2. **The `McpServerActor` class (the imperative shell)**, `src/proxy/mcp-server-actor.ts`: encapsulates the actor's private runtime state and public request methods, feeding messages from the mailbox to `step` one at a time and interpreting the returned effects.
+3. **The Effect concurrency runtime** (inside `McpServerActor`): provides structured concurrency (`Queue` for the mailbox, `Fiber` for the loop and forked effects, `Scope` and `Effect.acquireRelease` for per-upstream resource ownership). Closing an upstream's scope always terminates its process tree or HTTP session, and closing the actor's root scope closes every upstream scope and interrupts every fiber.
+
+These layers provide two independent protections against leaks: the functional core never adopts an upstream after `close`, and the Effect runtime ties every spawned `McpUpstream` to a scope that is always released.
 
 ## Options
 

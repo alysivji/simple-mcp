@@ -73,7 +73,8 @@ export type RemoteUpstream = UpstreamBase & {
   takeDroppedStreamError: (err: unknown) => Error | undefined;
 };
 
-export type Upstream = LocalUpstream | RemoteUpstream;
+export type McpUpstream = LocalUpstream | RemoteUpstream;
+export type Upstream = McpUpstream;
 
 export type ConnectOptions = {
   signal?: AbortSignal;

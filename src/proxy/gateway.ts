@@ -31,7 +31,7 @@ import {
   toToolDocument,
 } from "../search/index.js";
 import { version } from "../version.js";
-import { createServerSupervisor, type ServerSupervisor } from "./supervisor.js";
+import { McpServerActor } from "./mcp-server-actor.js";
 
 const GATEWAY_TOOLS: Tool[] = [
   {
@@ -348,7 +348,7 @@ export function createGateway(
     opts.onTrackedProcessesChange(combined);
   }
 
-  const supervisors = new Map<string, ServerSupervisor>();
+  const actors = new Map<string, McpServerActor>();
 
   function rawTextForServer(name: string): string | undefined {
     const src = serverSources[name];
@@ -357,12 +357,12 @@ export function createGateway(
     return rawText;
   }
 
-  function addSupervisor(name: string, srvConfig: Config["servers"][string]) {
+  function addActor(name: string, srvConfig: Config["servers"][string]) {
     const srvConfigPath = serverSources[name]?.configPath ?? configPath;
     const srvRawText = rawTextForServer(name);
-    supervisors.set(
+    actors.set(
       name,
-      createServerSupervisor(name, srvConfig, {
+      new McpServerActor(name, srvConfig, {
         ...(srvConfigPath ? { configPath: srvConfigPath } : {}),
         ...(srvRawText !== undefined ? { rawText: srvRawText } : {}),
         repoEnv,
@@ -380,7 +380,7 @@ export function createGateway(
   }
 
   for (const [name, srvConfig] of Object.entries(config.servers)) {
-    addSupervisor(name, srvConfig);
+    addActor(name, srvConfig);
   }
 
   const indexing = new Set<string>();
@@ -459,7 +459,7 @@ export function createGateway(
     if (
       (globalKeptStale || repoKeptStale) &&
       !envChanged &&
-      supervisors.size > 0 &&
+      actors.size > 0 &&
       JSON.stringify(merged.config) === JSON.stringify(config) &&
       JSON.stringify(merged.serverErrors) === JSON.stringify(serverErrors)
     ) {
@@ -494,10 +494,10 @@ export function createGateway(
 
     const profileFallbacks: { server: string; from: string; to: string }[] = [];
 
-    for (const [name, sup] of [...supervisors.entries()]) {
+    for (const [name, actor] of [...actors.entries()]) {
       const nextSrv = merged.config.servers[name];
       if (nextSrv) {
-        const res = await sup.updateConfig(nextSrv, rawTextForServer(name), {
+        const res = await actor.updateConfig(nextSrv, rawTextForServer(name), {
           repoEnv,
           globalEnv,
         });
@@ -505,16 +505,16 @@ export function createGateway(
           profileFallbacks.push({ server: name, ...res.profileFallback });
         }
       } else if (merged.serverErrors[name]) {
-        await sup.markConfigBroken();
+        await actor.markConfigBroken();
       } else {
-        supervisors.delete(name);
-        await sup.close();
+        actors.delete(name);
+        await actor.close();
       }
     }
 
     for (const [name, srvConfig] of Object.entries(merged.config.servers)) {
-      if (!supervisors.has(name)) {
-        addSupervisor(name, srvConfig);
+      if (!actors.has(name)) {
+        addActor(name, srvConfig);
       }
     }
 
@@ -570,7 +570,7 @@ export function createGateway(
       Object.keys(loaded.serverErrors).length === 0;
     if (unparseable) {
       fileErrors = loaded.fileErrors;
-      if (supervisors.size > 0) {
+      if (actors.size > 0) {
         staleFileErrors = loaded.fileErrors;
       }
       return null;
@@ -588,24 +588,24 @@ export function createGateway(
 
     const profileFallbacks: { server: string; from: string; to: string }[] = [];
 
-    for (const [name, sup] of [...supervisors.entries()]) {
+    for (const [name, actor] of [...actors.entries()]) {
       const nextSrv = loaded.config.servers[name];
       if (nextSrv) {
-        const res = await sup.updateConfig(nextSrv, rawText, { repoEnv, globalEnv });
+        const res = await actor.updateConfig(nextSrv, rawText, { repoEnv, globalEnv });
         if (res.profileFallback) {
           profileFallbacks.push({ server: name, ...res.profileFallback });
         }
       } else if (loaded.serverErrors[name]) {
-        await sup.markConfigBroken();
+        await actor.markConfigBroken();
       } else {
-        supervisors.delete(name);
-        await sup.close();
+        actors.delete(name);
+        await actor.close();
       }
     }
 
     for (const [name, srvConfig] of Object.entries(loaded.config.servers)) {
-      if (!supervisors.has(name)) {
-        addSupervisor(name, srvConfig);
+      if (!actors.has(name)) {
+        addActor(name, srvConfig);
       }
     }
 
@@ -622,20 +622,20 @@ export function createGateway(
     return reloadInFlight;
   }
 
-  function getSupervisor(name: string): ServerSupervisor {
+  function getActor(name: string): McpServerActor {
     const srvErrs = serverErrors[name];
     if (srvErrs && srvErrs.length > 0) {
       throw new Error(formatSetupErrors(srvErrs));
     }
-    const sup = supervisors.get(name);
-    if (!sup) {
+    const actor = actors.get(name);
+    if (!actor) {
       if (fileErrors.length > 0) {
         throw new Error(formatSetupErrors(fileErrors));
       }
-      const known = [...supervisors.keys()].join(", ") || "(none)";
+      const known = [...actors.keys()].join(", ") || "(none)";
       throw new Error(`Unknown server "${name}". Known servers: ${known}`);
     }
-    return sup;
+    return actor;
   }
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
@@ -693,7 +693,7 @@ export function createGateway(
     try {
       switch (name) {
         case "search_tools": {
-          if (fileErrors.length > 0 && supervisors.size === 0) {
+          if (fileErrors.length > 0 && actors.size === 0) {
             return decorate(errorText(formatSetupErrors(fileErrors)));
           }
           const query = typeof args.query === "string" ? args.query : "";
@@ -705,10 +705,10 @@ export function createGateway(
           const uncached: string[] = [];
           const stillIndexing: string[] = [];
 
-          for (const [srvName, sup] of supervisors) {
+          for (const [srvName, actor] of actors) {
             if (serverErrors[srvName]?.length) continue;
             if (serverFilter && srvName !== serverFilter) continue;
-            const { name: profName, profile } = sup.getActiveProfile();
+            const { name: profName, profile } = actor.getActiveProfile();
             const key = `${srvName}:${profName}`;
             const tools = await readCachedTools(profile);
             if (!tools) {
@@ -719,13 +719,16 @@ export function createGateway(
               }
               continue;
             }
-            const usage = [sup.config.usage, profile.usage].filter(Boolean).join(" ") || undefined;
+            const usage =
+              [actor.config.usage, profile.usage].filter(Boolean).join(" ") || undefined;
             for (const tool of tools) {
               documents.push(
                 toToolDocument({
                   server: srvName,
                   profile: profName,
-                  ...(sup.config.description ? { serverDescription: sup.config.description } : {}),
+                  ...(actor.config.description
+                    ? { serverDescription: actor.config.description }
+                    : {}),
                   ...(usage ? { usage } : {}),
                   tool,
                 }),
@@ -761,8 +764,8 @@ export function createGateway(
         case "describe_tool": {
           const fullName = typeof args.name === "string" ? args.name : "";
           const { serverName, toolName } = parseNamespacedTool(fullName);
-          const sup = getSupervisor(serverName);
-          const { name: profName, profile } = sup.getActiveProfile();
+          const actor = getActor(serverName);
+          const { name: profName, profile } = actor.getActiveProfile();
           const tools = await readCachedTools(profile);
           if (!tools) {
             const key = `${serverName}:${profName}`;
@@ -783,7 +786,7 @@ export function createGateway(
               errorText(`Tool "${fullName}" not found on active profile "${profName}".`),
             );
           }
-          const usage = [sup.config.usage, profile.usage].filter(Boolean).join(" ") || undefined;
+          const usage = [actor.config.usage, profile.usage].filter(Boolean).join(" ") || undefined;
           return decorate(
             jsonText({
               name: fullName,
@@ -799,20 +802,20 @@ export function createGateway(
         case "call_tool": {
           const fullName = typeof args.name === "string" ? args.name : "";
           const { serverName, toolName } = parseNamespacedTool(fullName);
-          const sup = getSupervisor(serverName);
+          const actor = getActor(serverName);
           const toolArgs = (args.arguments ?? {}) as Record<string, unknown>;
           if (typeof toolArgs !== "object" || toolArgs === null || Array.isArray(toolArgs)) {
             return decorate(errorText(`"arguments" must be an object`));
           }
 
-          const { profile } = sup.getActiveProfile();
+          const { profile } = actor.getActiveProfile();
           const cached = await readCachedTools(profile);
           if (cached) {
             const tool = cached.find((t) => t.name === toolName);
             if (!tool) {
               return decorate(
                 errorText(
-                  `Tool "${fullName}" not found in catalog for active profile "${sup.getActiveProfile().name}".`,
+                  `Tool "${fullName}" not found in catalog for active profile "${actor.getActiveProfile().name}".`,
                 ),
               );
             }
@@ -824,7 +827,7 @@ export function createGateway(
             }
           }
 
-          return decorate(await sup.callTool(toolName, toolArgs, extra.signal));
+          return decorate(await actor.callTool(toolName, toolArgs, extra.signal));
         }
 
         case "use_profile": {
@@ -832,8 +835,8 @@ export function createGateway(
           const profileName = typeof args.profile === "string" ? args.profile : "";
           const settingsPatch =
             args.settings !== undefined ? parseSettingsPatch(args.settings) : undefined;
-          const sup = getSupervisor(serverName);
-          const result = await sup.switchProfile(profileName, {
+          const actor = getActor(serverName);
+          const result = await actor.switchProfile(profileName, {
             fromAgent: true,
             ...(settingsPatch !== undefined ? { settings: settingsPatch } : {}),
           });
@@ -843,8 +846,8 @@ export function createGateway(
         case "configure": {
           const serverName = typeof args.server === "string" ? args.server : "";
           const settingsPatch = parseSettingsPatch(args.settings);
-          const sup = getSupervisor(serverName);
-          const result = await sup.configure(settingsPatch, { fromAgent: true });
+          const actor = getActor(serverName);
+          const result = await actor.configure(settingsPatch, { fromAgent: true });
           return decorate(jsonText(result));
         }
 
@@ -873,15 +876,15 @@ export function createGateway(
         };
       }
       return {
-        ...getSupervisor(serverName).status(),
+        ...getActor(serverName).status(),
         ...(source ? { source } : {}),
       };
     }
     const servers: Record<string, unknown> = {};
-    for (const [name, sup] of supervisors) {
+    for (const [name, actor] of actors) {
       const source = serverSources[name];
       servers[name] = {
-        ...sup.status(),
+        ...actor.status(),
         ...(source ? { source } : {}),
       };
     }
@@ -915,8 +918,8 @@ export function createGateway(
     settings?: Record<string, string | null>,
   ) {
     await checkConfigReload();
-    const sup = getSupervisor(serverName);
-    return sup.switchProfile(profileName, {
+    const actor = getActor(serverName);
+    return actor.switchProfile(profileName, {
       fromAgent: false,
       ...(settings !== undefined ? { settings } : {}),
     });
@@ -924,8 +927,8 @@ export function createGateway(
 
   async function configureServer(serverName: string, settings: Record<string, string | null>) {
     await checkConfigReload();
-    const sup = getSupervisor(serverName);
-    return sup.configure(settings, { fromAgent: false });
+    const actor = getActor(serverName);
+    return actor.configure(settings, { fromAgent: false });
   }
 
   function indexProfiles(targetConfig: Config): void {
@@ -1005,10 +1008,8 @@ export function createGateway(
       for (const controller of activeIndexers.values()) controller.abort();
       await server.close().catch(() => {});
       await reloadInFlight?.catch(() => {});
-      const supervisorClosures = Array.from(supervisors.values(), (supervisor) =>
-        supervisor.close(),
-      );
-      await Promise.all([...indexJobs, ...supervisorClosures]);
+      const actorClosures = Array.from(actors.values(), (actor) => actor.close());
+      await Promise.all([...indexJobs, ...actorClosures]);
     },
   };
 }

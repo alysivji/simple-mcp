@@ -412,6 +412,7 @@ export const ConfigSchema = z
   .describe("Root configuration for .simple-mcp/config.toml.");
 
 export type Profile = z.infer<typeof ProfileSchema>;
+export type McpProfile = Profile;
 export type LocalProfile = Profile & { command: string; url?: undefined };
 export type RemoteProfile = Profile & { url: string; command?: undefined };
 
@@ -420,6 +421,7 @@ export function isRemoteProfile(profile: Profile): profile is RemoteProfile {
 }
 
 export type ServerConfig = z.infer<typeof ServerSchema>;
+export type McpServerConfig = ServerConfig;
 export type Config = z.infer<typeof ConfigSchema>;
 
 export type ResolveConfigOptions = {

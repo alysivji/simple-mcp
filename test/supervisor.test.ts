@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ServerConfig } from "../src/config/config.js";
-import { createServerSupervisor, type ServerSupervisor } from "../src/proxy/supervisor.js";
+import { McpServerActor } from "../src/proxy/mcp-server-actor.js";
 import { reapTrackedProcesses, signalVerifiedProcesses } from "../src/proxy/upstream.js";
 import { isPidAlive } from "../src/runtime/sessions.js";
 import { fixtureArgs } from "./fixtures/node-args.js";
@@ -28,7 +28,7 @@ function toolText(res: unknown): string {
 
 describe("server supervisor", () => {
   let dir: string;
-  const supervisors: ServerSupervisor[] = [];
+  const supervisors: McpServerActor[] = [];
 
   beforeEach(async () => {
     dir = await mkdtemp(join(tmpdir(), "smcp-sup-"));
@@ -51,7 +51,7 @@ describe("server supervisor", () => {
         a: makeProfile("A", "--crash-after=2"),
       },
     };
-    const sup = createServerSupervisor("fx", config, {
+    const sup = new McpServerActor("fx", config, {
       now: () => clock,
       shutdownGraceMs: 150,
     });
@@ -88,7 +88,7 @@ describe("server supervisor", () => {
         good: makeProfile("GOOD"),
       },
     };
-    const sup = createServerSupervisor("fx", config, {
+    const sup = new McpServerActor("fx", config, {
       now: () => clock,
       shutdownGraceMs: 150,
     });
@@ -130,7 +130,7 @@ describe("server supervisor", () => {
         hang: makeProfile("HANG", "--hang-on-start"),
       },
     };
-    const sup = createServerSupervisor("fx", config, { shutdownGraceMs: 150 });
+    const sup = new McpServerActor("fx", config, { shutdownGraceMs: 150 });
     supervisors.push(sup);
 
     await expect(sup.callTool("whoami", {})).rejects.toThrow(/Start timed out after 250ms/);
@@ -147,7 +147,7 @@ describe("server supervisor", () => {
         a: makeProfile("A", "--crash-after=4"),
       },
     };
-    const sup = createServerSupervisor("fx", config, {
+    const sup = new McpServerActor("fx", config, {
       now: () => clock,
       shutdownGraceMs: 150,
     });
@@ -180,7 +180,7 @@ describe("server supervisor", () => {
         b: makeProfile("B"),
       },
     };
-    const sup = createServerSupervisor("fx", config, {
+    const sup = new McpServerActor("fx", config, {
       now: () => clock,
       shutdownGraceMs: 150,
     });
@@ -206,7 +206,7 @@ describe("server supervisor", () => {
         a: makeProfile("A"),
       },
     };
-    const sup = createServerSupervisor("fx", config, { shutdownGraceMs: 150 });
+    const sup = new McpServerActor("fx", config, { shutdownGraceMs: 150 });
     supervisors.push(sup);
 
     const pid1 = Number(toolText(await sup.callTool("pid", {})));
@@ -228,7 +228,7 @@ describe("server supervisor", () => {
         stubborn: makeProfile("STUBBORN", "--ignore-sigterm"),
       },
     };
-    const sup = createServerSupervisor("fx", config, { shutdownGraceMs: 150 });
+    const sup = new McpServerActor("fx", config, { shutdownGraceMs: 150 });
     supervisors.push(sup);
 
     const pid = Number(toolText(await sup.callTool("pid", {})));
@@ -250,7 +250,7 @@ describe("server supervisor", () => {
         a: makeProfile("A", `--spawn-grandchild=${gcPidFile}`),
       },
     };
-    const sup = createServerSupervisor("fx", config, { shutdownGraceMs: 150 });
+    const sup = new McpServerActor("fx", config, { shutdownGraceMs: 150 });
     supervisors.push(sup);
 
     const childPid = Number(toolText(await sup.callTool("pid", {})));
@@ -273,7 +273,7 @@ describe("server supervisor", () => {
         a: makeProfile("A", `--spawn-grandchild=${gcPidFile}`, "--crash-after=2"),
       },
     };
-    const sup = createServerSupervisor("fx", config, { shutdownGraceMs: 150 });
+    const sup = new McpServerActor("fx", config, { shutdownGraceMs: 150 });
     supervisors.push(sup);
 
     const childPid = Number(toolText(await sup.callTool("pid", {})));
@@ -301,7 +301,7 @@ describe("server supervisor", () => {
     try {
       // 1. Normal close: our grandchild is cleaned up, the external process is not.
       const gcCloseFile = join(dir, "grandchild-external-close.pid");
-      const supClose = createServerSupervisor(
+      const supClose = new McpServerActor(
         "fx",
         {
           default: "a",
@@ -320,7 +320,7 @@ describe("server supervisor", () => {
 
       // 2. Crash: same guarantee.
       const gcCrashFile = join(dir, "grandchild-external-crash.pid");
-      const supCrash = createServerSupervisor(
+      const supCrash = new McpServerActor(
         "fx",
         {
           default: "a",
@@ -386,7 +386,7 @@ describe("server supervisor", () => {
         },
       },
     };
-    const sup = createServerSupervisor("fx", config, { shutdownGraceMs: 100 });
+    const sup = new McpServerActor("fx", config, { shutdownGraceMs: 100 });
     supervisors.push(sup);
 
     const pid = Number(toolText(await sup.callTool("pid", {})));
@@ -399,5 +399,62 @@ describe("server supervisor", () => {
     expect(isPidAlive(pid)).toBe(false);
     // Must wait at least the profile's 600ms grace period before SIGKILL.
     expect(elapsed).toBeGreaterThanOrEqual(550);
+  });
+
+  it("isolates state, upstreams, and lifecycle across McpServerActor instances", async () => {
+    const config: ServerConfig = {
+      default: "a",
+      profiles: {
+        a: makeProfile("A"),
+        b: makeProfile("B"),
+      },
+    };
+    const actor1 = new McpServerActor("fx", config, { shutdownGraceMs: 150 });
+    const actor2 = new McpServerActor("fx", config, { shutdownGraceMs: 150 });
+    supervisors.push(actor1, actor2);
+
+    const pid1 = Number(toolText(await actor1.callTool("pid", {})));
+    const pid2 = Number(toolText(await actor2.callTool("pid", {})));
+    expect(pid1).toBeGreaterThan(0);
+    expect(pid2).toBeGreaterThan(0);
+    expect(pid1).not.toBe(pid2);
+
+    // Switching actor1 does not affect actor2's active profile or upstream.
+    await actor1.switchProfile("b");
+    expect(actor1.status().active).toBe("b");
+    expect(actor2.status().active).toBe("a");
+    expect(toolText(await actor1.callTool("whoami", {}))).toBe("B");
+    expect(toolText(await actor2.callTool("whoami", {}))).toBe("A");
+
+    // Closing actor1 does not affect actor2.
+    await actor1.close();
+    expect(actor1.status().state).toBe("stopped");
+    expect(actor2.status().state).toBe("ready");
+    expect(isPidAlive(pid2)).toBe(true);
+    expect(toolText(await actor2.callTool("pid", {}))).toBe(String(pid2));
+  });
+
+  it("treats concurrent and repeated close() calls as idempotent and rejects later requests", async () => {
+    const config: ServerConfig = {
+      default: "a",
+      profiles: {
+        a: makeProfile("A"),
+        b: makeProfile("B"),
+      },
+    };
+    const actor = new McpServerActor("fx", config, { shutdownGraceMs: 150 });
+    supervisors.push(actor);
+
+    const pid = Number(toolText(await actor.callTool("pid", {})));
+    expect(isPidAlive(pid)).toBe(true);
+
+    await Promise.all([actor.close(), actor.close()]);
+    await actor.close();
+
+    expect(actor.status().state).toBe("stopped");
+    expect(isPidAlive(pid)).toBe(false);
+    await expect(actor.callTool("whoami", {})).rejects.toThrow(/closed/);
+    await expect(actor.switchProfile("b")).rejects.toThrow(/closed/);
+    await expect(actor.updateConfig(config)).rejects.toThrow(/closed/);
   });
 });
