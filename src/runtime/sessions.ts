@@ -73,9 +73,12 @@ export async function registerSession(opts: {
   // Serialize writes and replace the file atomically, so concurrent updates
   // can't land out of order and readers never see a half-written record.
   let writes: Promise<void> = Promise.resolve();
+  let closed = false;
   const save = () => {
+    if (closed) return Promise.resolve();
     const snapshot = `${JSON.stringify(record, null, 2)}\n`;
     const run = writes.then(async () => {
+      if (closed) return;
       const tmp = `${metaPath}.${process.pid}.tmp`;
       await writeFile(tmp, snapshot, { mode: 0o600 });
       await rename(tmp, metaPath);
@@ -101,7 +104,10 @@ export async function registerSession(opts: {
       await save().catch(() => {});
     },
     cleanup: async () => {
+      closed = true;
+      await writes.catch(() => {});
       await rm(metaPath, { force: true }).catch(() => {});
+      await rm(`${metaPath}.${process.pid}.tmp`, { force: true }).catch(() => {});
       await rm(record.socketPath, { force: true }).catch(() => {});
     },
   };
