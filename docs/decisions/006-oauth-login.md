@@ -1,6 +1,8 @@
 # ADR 006: OAuth browser login for remote MCP servers
 
-**Status:** proposed.
+**Status:** accepted (2027-01-01). Not implemented yet; see the [implementation plan](#implementation-plan).
+
+Accepted with two changes to the proposal: a corrected lock takeover (Decision 6), and no support for several accounts on one URL for now (Decision 7).
 
 ## Context
 
@@ -81,24 +83,23 @@ All references below are to `@modelcontextprotocol/sdk` version `1.32.3` (`dist/
 
 #### Storage layout and logout
 
-Each login key is derived from the normalized server URL (lowercase scheme and host, default port stripped, trailing slash normalized; plus optional `authAccount`, see Decision 6) and hashed to a filename-safe SHA-256 hex prefix:
+Each login key is derived from the normalized server URL (lowercase scheme and host, default port stripped, trailing slash normalized) and hashed to a filename-safe SHA-256 hex prefix:
 
 ```text
 ~/.simple-mcp/auth/                        # mode 0700
   <key>.json                               # mode 0600: persistent OAuth record
   <key>.pending.json                       # mode 0600: short-lived PKCE/state during login
-  <key>.lock                               # mode 0600: cross-process lockfile
+  <key>.lock.<n>                           # mode 0600: cross-process lock; the highest <n> is current
 ```
 
 - **`<key>.json`** stores:
-  - `serverUrl`: normalized URL (for inspection in `check`/`status` without leaking secrets).
-  - `authAccount`: optional account label if configured.
+  - `serverUrl`: origin and path only, for display in `check`/`status`. Never the query, which may hold a secret.
   - `tokens`: `OAuthTokens` (including `issuer`, `access_token`, `refresh_token`, `expires_in`, `scope`) plus `obtainedAt` (ISO timestamp).
   - `clientInformation`: `OAuthClientInformationMixed` (including `issuer`, `client_id`, `client_secret`) plus `callbackPort` (the localhost port registered in `redirect_uris`, see Callback port reuse below).
   - `discoveryState`: `OAuthDiscoveryState` (`authorizationServerUrl`, `resourceMetadataUrl`, `resourceMetadata`, `authorizationServerMetadata`).
-  - `cooldownUntil`: optional ISO timestamp set on disk when a login is abandoned or denied (see Decision 4).
+  - `cooldownUntil`: optional ISO timestamp set on disk when a login is abandoned or denied (see Decision 5).
 - **`<key>.pending.json`** stores short-lived login state (`codeVerifier`, `state`, `redirectUri`, `authorizationUrl`, `expectedIssuer`, `createdAt`, `pid`, `port`). It is deleted immediately after code exchange, on timeout, or on logout.
-- **Logout (`simple-mcp logout <server> [--profile <name>]`):** Resolves the server's active (or specified) profile URL and `authAccount`, computes `<key>`, and deletes `<key>.json`, `<key>.pending.json`, and any stale `<key>.lock`. `simple-mcp check` and `status` read only non-secret metadata (`serverUrl`, `obtainedAt`, whether tokens exist) without making network requests.
+- **Logout (`simple-mcp logout <server> [--profile <name>]`):** Resolves the server's active (or specified) profile URL and computes `<key>`. It deletes `<key>.pending.json` first, which cancels a login in progress: the callback must find its own pending record before it saves tokens. It then takes the lock, so a refresh in progress cannot write tokens back afterwards, and deletes `<key>.json`. Lock files stay; they hold no tokens. `simple-mcp check` and `status` read only non-secret metadata (`serverUrl`, `obtainedAt`, whether tokens exist) without making network requests.
 
 #### Callback port and client registration
 
@@ -125,9 +126,10 @@ RFC 7591 Dynamic Client Registration fixes `redirect_uris` when the client is re
 A server that has never been logged in has no cached tool list, so `search_tools` initially finds no tools for it. To prevent a dead end while ensuring background indexing and broad searches never unexpectedly open a browser:
 
 - **Background indexing:** Never opens a browser. When indexing hits `401` on a profile with no stored tokens, it marks the profile `needsLogin` and stops.
-- **`search_tools`:** Never opens a browser. Returns a `needsLogin` array alongside `results` listing each unauthenticated server/profile with a clear action hint: `"Server '<name>' requires OAuth login before its tools can be indexed. Call use_profile(server='<name>', profile='<profile>') to start browser login (or ask the user to run 'simple-mcp login <name>')."`
+- **`search_tools`:** Never opens a browser. Returns a `needsLogin` array alongside `results` listing each unauthenticated server/profile with an action hint. The hint offers `use_profile` only for global servers; for repo servers it names only `simple-mcp login` (Decision 4): `"Server '<name>' requires OAuth login before its tools can be indexed. Call use_profile(server='<name>', profile='<profile>') to start browser login (or ask the user to run 'simple-mcp login <name>')."`
 - **`describe_tool`:** Never opens a browser. If the target server needs login, returns the same actionable error.
 - **`use_profile` and `call_tool`:** Either tool may start the OAuth login (for global servers; repo servers still require `simple-mcp login <name>`, see Decision 4). `use_profile(server, profile)` already activates and connects the profile, so calling it on an unauthenticated global server starts the browser login and returns promptly with `"Login started in browser; retry after completing login"`. Calling `call_tool` directly (if the agent already knows a tool name) behaves the same way.
+- **`simple-mcp test`:** Never opens a browser. Reports that the server needs login and names `simple-mcp login <server>`.
 - **`status`:** Never opens a browser. Reports `auth: "needs_login"` (or `"logged_in"` / `"login_in_progress"` / `"cooldown"`) for OAuth-eligible remote profiles.
 - **Indexing after login (including from another process):**
   - When the current `simple-mcp serve` process completes the callback itself, it immediately triggers `indexProfile()` for that server's active profile once `<key>.json` is written.
@@ -145,7 +147,7 @@ A server that has never been logged in has no cached tool list, so `search_tools
 - `simple-mcp` already tracks server provenance (`global` vs. `repo`, ADR 005).
 - When `use_profile` or `call_tool` hits a repo-sourced server that needs login, `simple-mcp` returns promptly with: `"Server '<name>' is configured in <repo-config-path> and requires OAuth login. Run 'simple-mcp login <name>' to log in."`
 - `simple-mcp login <name>` prints the server URL and discovered authorization server origin before opening the browser.
-- **Shared logins across repos:** Because tokens are keyed by normalized server URL, a cloned repo's `.simple-mcp/config.toml` that names the same URL as a server you are already logged in to **will reuse that existing login**. This is an accepted trade-off — consistent with ADR 005's trust model for cloned repos and required for "log in once, use in every repo and agent". Users who want a separate login for a specific profile can set `authAccount` (Decision 7).
+- **Shared logins across repos:** Because tokens are keyed by normalized server URL, a cloned repo's `.simple-mcp/config.toml` that names the same URL as a server you are already logged in to **will reuse that existing login**. This is an accepted trade-off — consistent with ADR 005's trust model for cloned repos and required for "log in once, use in every repo and agent".
 
 ### 5. Repeat prompts: abandoned or denied login
 
@@ -156,15 +158,15 @@ A server that has never been logged in has no cached tool list, so `search_tools
 - *Store cooldown in process memory:* Fails across separate `simple-mcp serve` processes (each agent session is its own process).
 
 **Rationale:**
-- While a login is **in progress** (within 2 minutes), other calls see `<key>.lock` (`kind: "login"`) and return promptly with the existing `authorizationUrl` without opening another tab.
-- On timeout (2 minutes) or explicit denial (`?error=access_denied`), the callback server shuts down, deletes `<key>.pending.json`, releases `<key>.lock`, and atomically writes `cooldownUntil = now + 5m` to `<key>.json`.
+- While a login is **in progress** (within 2 minutes), other calls see the live lock (`kind: "login"`) and return promptly with the existing `authorizationUrl` without opening another tab.
+- On timeout (2 minutes) or explicit denial (`?error=access_denied`), the callback server shuts down, deletes `<key>.pending.json`, atomically writes `cooldownUntil = now + 5m` to `<key>.json`, and then releases the lock.
 - During the 5-minute cooldown, any `simple-mcp serve` process sees `cooldownUntil` on disk and returns promptly telling the agent to ask the user to run `simple-mcp login <server>`.
 
 ### 6. Several processes: where the lock goes, refresh errors, and lock safety
 
 #### Where the refresh lock goes: `fetch` wrapper vs. locking inside `OAuthClientProvider`
 
-**Recommendation:** Do **not** pass `authProvider` to `StreamableHTTPClientTransport`. Instead, wrap `StreamableHTTPClientTransport`'s `fetch` option with an OAuth-aware `fetch` wrapper that attaches `Authorization: Bearer <access_token>` and delegates `401` (and `403` `insufficient_scope`) to our OAuth coordinator, which acquires `<key>.lock` and calls the SDK's exported functions (`extractWWWAuthenticateParams`, `discoverOAuthServerInfo`, `selectResourceURL`, `registerClient`, `startAuthorization`, `exchangeAuthorization`, `refreshAuthorization`) directly.
+**Recommendation:** Do **not** pass `authProvider` to `StreamableHTTPClientTransport`. Instead, wrap `StreamableHTTPClientTransport`'s `fetch` option with an OAuth-aware `fetch` wrapper that attaches `Authorization: Bearer <access_token>` and delegates `401` (and `403` `insufficient_scope`) to our OAuth coordinator, which acquires the `<key>` lock and calls the SDK's exported functions (`extractWWWAuthenticateParams`, `discoverOAuthServerInfo`, `selectResourceURL`, `registerClient`, `startAuthorization`, `exchangeAuthorization`, `refreshAuthorization`) directly.
 
 **Comparison with locking inside `OAuthClientProvider`:**
 - Passing `authProvider` to `StreamableHTTPClientTransport` puts `authInternal()` in control of the read -> refresh -> save -> invalidate sequence with no hook around the whole transaction, swallows transient network/`ServerError` failures into `startAuthorization()`, and passes `_fetchWithInit` (carrying profile headers) to `auth()`.
@@ -173,44 +175,49 @@ A server that has never been logged in has no cached tool list, so `search_tools
 #### Transient refresh failures must not start a login
 
 When our OAuth coordinator calls `refreshAuthorization()` (with an explicit **15-second** `AbortSignal.timeout(15_000)`):
-- **Network error, timeout, or HTTP 5xx (`ServerError`):** Keep the stored tokens untouched, release `<key>.lock`, and return a transient error (`"Could not refresh OAuth token (authorization server unavailable); try again."`). Never open a browser.
+- **Network error, timeout, or HTTP 5xx (`ServerError`):** Keep the stored tokens untouched, release the lock, and return a transient error (`"Could not refresh OAuth token (authorization server unavailable); try again."`). Never open a browser.
 - **Explicit rejection (`InvalidGrantError`, `InvalidClientError`, `UnauthorizedClientError`):** Invalidate stored tokens (or client + tokens for client errors) and proceed to start a new login flow (respecting repo-config and cooldown rules).
 
 #### Cross-process lock safety
 
-Lockfile `~/.simple-mcp/auth/<key>.lock` is created atomically with `fs.open(lockPath, 'wx', 0o600)` and contains:
+Each lock is a numbered file, `~/.simple-mcp/auth/<key>.lock.<n>`. The file with the highest number is the current lock. It contains:
 
 ```json
 {
   "ownerId": "<random-uuid>",
   "pid": 12345,
-  "kind": "login | refresh",
+  "kind": "login | refresh | logout",
   "startedAt": "2026-12-31T00:00:00.000Z",
+  "released": false,
   "port": 54321,
   "authorizationUrl": "https://..."
 }
 ```
 
-- **Owner-verified release:** A process only unlinks `<key>.lock` when releasing if reading `<key>.lock` still matches its own `ownerId`.
-- **Safe stale-lock takeover (no double-delete race):** A lock is stale if `process.kill(pid, 0)` throws `ESRCH` or `now - startedAt > ttl` (**30 seconds** for `refresh`, **2 minutes** for `login`). To prevent two processes from both judging a lock stale and the second deleting the first's newly created lock, a process never calls `unlink(<key>.lock)` directly on a stale lock. Instead it atomically renames `<key>.lock` to `<key>.lock.stale.<myOwnerId>`:
-  - Only one process wins the `rename`; it unlinks `<key>.lock.stale.<myOwnerId>` and retries `open(<key>.lock, 'wx', 0o600)`.
-  - Any concurrent process gets `ENOENT` on `rename` and simply retries `open(<key>.lock, 'wx', 0o600)` (or waits on the new live lock).
+- **Acquire:** Find the highest number `n`. If there is no lock file, or lock `n` is released or stale, create `<key>.lock.<n+1>` with `fs.open(path, 'wx', 0o600)`. Only one process can create a given number. Then list the files again: if a higher number exists, this process worked from an old listing, so it deletes the file it just created and starts again.
+- **Stale:** A lock is stale if its process is gone (`process.kill(pid, 0)` throws `ESRCH`) or it is older than its limit: **30 seconds** for `refresh` and `logout`, **3 minutes** for `login`. The login limit is longer than the 2-minute login window, so a login always ends before its lock can be taken. A file that is empty or unreadable, because its owner has only just created it, counts as held until its modification time passes 30 seconds.
+- **Release:** The owner atomically rewrites its own file with `released: true`. Nobody releases another process's lock.
+- **Clean-up:** After acquiring, the owner deletes lower-numbered files. The highest-numbered file is never deleted, not even by logout, so a slow process can always tell that it is behind.
+- **Before saving tokens:** The owner checks that its lock is still the highest. If not, it discards its result and re-reads `<key>.json`.
+
+**Why not one lock file that is renamed or deleted when stale:** the proposal renamed a stale `<key>.lock` out of the way. Two processes can both read the same stale lock; one takes over and creates a new lock, then the other renames that *new* lock, because `rename` acts on whatever is at the path. Numbered files avoid this, because taking over never touches an existing lock.
+
+**Remaining risk:** a process suspended between its last check and its save could still overwrite newer tokens. The worst result is one extra login, which is acceptable here.
+
 - **Timeouts:**
   - Refresh HTTP request timeout is **15 seconds**, strictly shorter than the **30-second** refresh lock TTL, so a hung refresh aborts and releases its own lock before another process can treat it as stale.
   - Processes waiting on a refresh lock poll every 100 ms up to **10 seconds**. If the lock is still held and live after 10 seconds, the waiter does not steal the lock; it returns a clear transient error (`"OAuth token refresh in progress in another process timed out; retry the call."`).
   - Once the lock clears, the waiter re-reads `<key>.json`; if `obtainedAt` / `access_token` changed, it skips refresh and retries the MCP request with the fresh token.
 
-### 7. Accounts: multiple profiles with the same URL
+### 7. Accounts: one login per server URL
 
-**Recommendation:** Default to **one shared login per normalized server URL**, and add an optional profile field **`authAccount`** (a short label such as `"work"` or `"personal"`) for users who want two profiles with the same URL to use different accounts.
+**Decision:** One shared login per normalized server URL. Two profiles with the same URL use the same account.
 
 **Alternatives considered:**
-- *Always key by URL only:* Cannot support two accounts (e.g., `work` and `personal`) on the same hosted MCP server URL.
-- *Always key by `(serverName, profileName)`:* Breaks sharing across repos and agents.
+- *Optional `authAccount` profile field (`"work"`, `"personal"`):* Deferred until someone needs it. It can be added later by including the label in `<key>`, without changing existing logins.
+- *Always key by `(serverName, profileName)`:* Breaks sharing one login across repos and agents.
 
-**Rationale:**
-- Keying by `normalizedUrl` by default preserves "log in once, use everywhere".
-- Optional `authAccount?: string` on remote profiles (keying by `normalizedUrl + "\0" + authAccount` when set) cleanly supports multi-account setups and opt-in isolation.
+Until then, a second account on the same server can use a static token in a header, where the server supports one.
 
 ### 8. No local browser: SSH and cloud machines
 
@@ -235,7 +242,7 @@ In `simple-mcp serve` (non-interactive stdio), headless environments never spawn
 - **Malicious repo config threat model:**
   - *Phishing / forced browser navigation:* Mitigated by Decision 4 (repo-sourced servers never open the browser automatically; `simple-mcp login` displays the server URL and authorization server origin first).
   - *Token exfiltration by editing `url`:* Mitigated by URL-bound storage keys and SDK `issuer` binding.
-  - *Shared login reuse by a cloned repo:* Explicitly documented as an accepted trade-off (Decision 4), with `authAccount` available for opt-in isolation.
+  - *Shared login reuse by a cloned repo:* Explicitly documented as an accepted trade-off (Decision 4).
 
 ## Sequence diagrams
 
@@ -257,7 +264,7 @@ sequenceDiagram
     Agent->>Serve: use_profile("sentry", "login")
     Serve->>MCP: POST /mcp (initialize, no token)
     MCP-->>Serve: 401 Unauthorized (WWW-Authenticate)
-    Serve->>Store: open(<key>.lock, "wx") (ownerId, kind=login)
+    Serve->>Store: acquire lock (kind=login)
     Serve->>AS: RFC 9728 / 8414 discovery + DCR (clean fetch, HTTPS only)
     AS-->>Serve: metadata + client_id
     Serve->>Callback: listen on 127.0.0.1:<port>
@@ -270,7 +277,7 @@ sequenceDiagram
     Callback->>Store: verify state (timingSafeEqual) & iss (RFC 9207)
     Callback->>AS: POST /token (code + code_verifier, clean fetch)
     AS-->>Callback: access_token + refresh_token
-    Callback->>Store: atomic write <key>.json, delete <key>.pending.json, owner-checked unlink <key>.lock
+    Callback->>Store: atomic write <key>.json, delete <key>.pending.json, release lock
     Callback-->>Browser: 200 OK ("Logged in; you may close this tab")
     Callback->>Callback: close HTTP server
     Serve->>MCP: indexProfile (with Bearer access_token)
@@ -297,17 +304,17 @@ sequenceDiagram
         MCP-->>B: 401 Unauthorized
     end
 
-    A->>Store: open(<key>.lock, "wx") (ownerId=A, kind=refresh)
+    A->>Store: acquire lock (kind=refresh)
     Store-->>A: lock acquired
-    B->>Store: open(<key>.lock, "wx")
-    Store-->>B: EEXIST (poll up to 10s)
+    B->>Store: acquire lock
+    Store-->>B: held by A (poll up to 10s)
 
     A->>Store: re-read <key>.json (still A1)
     A->>AS: POST /token (refresh_token=R1, 15s timeout, clean fetch)
     alt Refresh succeeds
         AS-->>A: new tokens (A2, R2)
         A->>Store: atomic write <key>.json (A2, R2)
-        A->>Store: owner-checked unlink <key>.lock
+        A->>Store: release lock
         B->>Store: lock cleared; re-read <key>.json (now A2, skip refresh)
         par Both retry with A2
             A->>MCP: POST /mcp (Bearer A2)
@@ -318,7 +325,7 @@ sequenceDiagram
         end
     else Transient 5xx or network timeout
         AS-->>A: 503 / timeout
-        A->>Store: keep A1/R1 untouched; owner-checked unlink <key>.lock
+        A->>Store: keep A1/R1 untouched; release lock
         Note over A,B: Return "could not refresh, try again" (never open browser)
     end
 ```
@@ -334,37 +341,101 @@ sequenceDiagram
     participant Browser
 
     Agent->>Serve: use_profile("sentry", "login")
-    Serve->>Store: open(<key>.lock, "wx") (kind=login)
+    Serve->>Store: acquire lock (kind=login)
     Serve->>Callback: listen on 127.0.0.1:<port> (2m timer)
     Serve->>Browser: spawn opener (shell: false)
     Serve-->>Agent: Error: Login started in browser; retry after completing login
 
     Agent->>Serve: use_profile("sentry", "login") (while still pending)
-    Serve->>Store: read <key>.lock (active)
+    Serve->>Store: read lock (held, login in progress)
     Serve-->>Agent: Error: Login already in progress (does not open second tab)
 
     Note over Browser: User closes browser tab without logging in
     Callback->>Callback: 2m timeout fires; close HTTP server
-    Callback->>Store: delete <key>.pending.json, write cooldownUntil (now+5m) to <key>.json, owner-checked unlink <key>.lock
+    Callback->>Store: delete <key>.pending.json, write cooldownUntil (now+5m) to <key>.json, release lock
 
     Agent->>Serve: use_profile("sentry", "login") (during 5m cooldown, any serve process)
     Serve->>Store: read cooldownUntil from <key>.json
     Serve-->>Agent: Error: Previous login timed out; run "simple-mcp login sentry"
 ```
 
-## Follow-up PRs and test plan
+## Implementation plan
 
-Each PR is small, independently mergeable, and tested against a local fake OAuth + MCP server with no real browser or external network calls.
+Four small PRs, in order. Each is tested against a local fake OAuth and MCP server, with no real browser or external network calls, and passes `npm run check`. Tick a box here in the PR that finishes it.
 
-1. **PR 1: OAuth storage, lockfile, and redaction (`src/auth/store.ts`, `src/auth/lock.ts`)**
-   - `0700`/`0600` file store under `~/.simple-mcp/auth/`, URL normalization, optional `authAccount` config field + schema regeneration, atomic writes, `callbackPort` and on-disk `cooldownUntil`, logout deletion, owner-ID lock release, atomic `rename` stale-lock takeover, and secret redaction.
-   - *Tests:* `0600` permissions, atomic writes, logout cleanup, stale-lock takeover race (two processes taking over the same stale lock never delete the winner's new lock), owner-verified release, 10-second waiter timeout result, on-disk cooldown across instances, and redaction checks.
-2. **PR 2: Localhost callback server, browser launcher, and OAuth `fetch` coordinator (`src/auth/callback.ts`, `src/auth/oauth.ts`)**
-   - `127.0.0.1`-only `node:http` callback server with `timingSafeEqual` `state` check, RFC 9207 `iss` check, 2-minute timeout, denied-consent handling, `callbackPort` reuse + re-registration on `EADDRINUSE`/`--port`, HTTPS-only endpoint & browser URL validation, `shell: false` browser launcher, headless detection, and the OAuth `fetch` wrapper (calling SDK `1.32.3` functions under `<key>.lock` with a clean `fetch` and 15-second refresh timeout).
-   - *Tests:* local fake OAuth server fixture covering DCR, PKCE `S256`, happy-path callback, wrong `state` (400), wrong/missing `iss` when advertised (400), denied consent, abandoned timeout, `callbackPort` reuse and re-registration when port is busy, concurrent refresh with rotating refresh tokens across two instances, transient 5xx/timeout during refresh (keeps tokens, does not open browser), and verifying profile headers are never sent to the authorization server.
-3. **PR 3: Gateway and supervisor integration (`src/proxy/upstream.ts`, `src/proxy/supervisor-core.ts`, `src/proxy/gateway.ts`)**
-   - Wire the OAuth `fetch` wrapper into `StreamableHTTPClientTransport` (no `authProvider`) when no credential headers (`Authorization`, `X-Api-Key`, secret-backed headers, etc.) are configured; prompt return on login start; repo-config no-auto-browser gate; on-disk 5-minute cooldown; background indexing skips login; `search_tools` reports `needsLogin` without opening a browser; `use_profile` and `call_tool` trigger login; cross-process post-login detection triggers `indexProfile()` without restart.
-   - *Tests:* supervisor-core message-sequence tests, gateway integration tests against the fake OAuth MCP server (`search_tools` -> `needsLogin` -> `use_profile` starts login -> post-login indexing makes tools searchable; cross-process login detected on next `search_tools` without restart; blocked auto-browser on repo server; credential headers like `X-Api-Key` do not trigger OAuth; cooldown on abandoned login; background indexing never opens a browser; no token leakage).
-4. **PR 4: CLI commands and docs (`simple-mcp login`, `simple-mcp logout`, `add`, `check`, `status`)**
-   - Implement `simple-mcp login <server>` (including `--port` and `--manual` paste-back for SSH/headless), `simple-mcp logout <server>`, automatic login from `simple-mcp add` in a terminal, offline login status in `simple-mcp check`, and updates to README, architecture doc, example config, and `simple-mcp-config` skill.
-   - *Tests:* CLI tests against the fake OAuth server (interactive, `--port`, `--manual`, logout, `check` offline status) plus a recorded opt-in manual smoke test against a real OAuth MCP server.
+**Until PR 4, the README must keep saying that OAuth login is not supported.** Do not publish a release between PR 3 and PR 4: agents would be told to run `simple-mcp login` before it exists.
+
+### PR 1: Storage, lock and redaction
+
+Files: `src/auth/store.ts`, `src/auth/lock.ts`. Nothing uses them yet.
+
+- [ ] Private file store under `~/.simple-mcp/auth/` (`0700` folder, `0600` files, atomic writes), keyed by normalized URL.
+- [ ] Saved fields for tokens, client registration, `callbackPort`, discovery and `cooldownUntil`.
+- [ ] Numbered cross-process lock, as in Decision 6.
+- [ ] Delete a login, including while a refresh is running.
+- [ ] Redact tokens, codes, verifiers and client secrets.
+
+**Done when** tests cover:
+- file permissions, and a URL query that never appears in display fields;
+- many real processes competing for one stale lock, with never more than one owner at a time;
+- a process with an old listing that backs off after creating a lower number;
+- a crashed owner, an expired owner, an empty lock file, and the 10-second wait limit;
+- a logout during a refresh, after which no tokens are left on disk.
+
+### PR 2: Login and refresh
+
+Files: `src/auth/callback.ts`, `src/auth/oauth.ts`, and a fake OAuth server in `test/fixtures/`. Depends on PR 1.
+
+- [ ] Callback server on `127.0.0.1` with `state` and `iss` checks and a 2-minute limit.
+- [ ] Discovery, client registration and PKCE through the SDK's exported functions, with HTTPS-only endpoints.
+- [ ] Reuse the saved callback port, and register again when it changes.
+- [ ] Open the browser without a shell, and detect machines with no browser.
+- [ ] `fetch` wrapper that adds the token and refreshes it under the lock.
+
+**Done when** tests cover:
+- a successful login, denied consent, an abandoned login, and a wrong `state` or `iss`;
+- two processes refreshing at once with single-use refresh tokens: one refresh request, and both calls succeed;
+- a network error, timeout or 5xx during refresh: tokens are kept and no browser opens;
+- a rejected refresh token, which does start a login;
+- profile headers that never reach the authorization server;
+- an authorization URL with an unsafe scheme or shell characters.
+
+### PR 3: Connect it to the agent tools
+
+Files: `src/proxy/upstream.ts`, `src/proxy/supervisor-core.ts`, `src/proxy/supervisor.ts`, `src/proxy/gateway.ts`. Depends on PR 2.
+
+- [ ] Use OAuth for remote profiles with no credential header.
+- [ ] `search_tools` and `describe_tool` report that login is needed, without opening a browser.
+- [ ] `use_profile` and `call_tool` start the login for global servers and return promptly.
+- [ ] Servers from a repo config never open a browser.
+- [ ] Index the server's tools after login, including a login completed by another process.
+
+Lifecycle changes go through `step` in `supervisor-core.ts` (ADR 004).
+
+**Done when** tests cover:
+- search, then `use_profile`, then login, then the tools appearing in search without a restart;
+- a login from another process being noticed on the next call;
+- a repo server and background indexing never opening a browser;
+- a failing `X-Api-Key` profile that shows the normal header error and does not start OAuth;
+- a tool call that is sent again only when the first attempt was rejected with 401 or 403, never after a dropped connection;
+- no token in errors, logs, `status`, cache files or session files.
+
+### PR 4: Commands and docs
+
+Files: `src/cli/`, README, architecture doc, example config and the `simple-mcp-config` skill. Depends on PR 3.
+
+- [ ] `simple-mcp login <server>`, with `--port`, `--manual` and `--no-browser`.
+- [ ] `simple-mcp logout <server>`.
+- [ ] Start the login from `simple-mcp add --url` in a terminal, but not in a non-interactive run.
+- [ ] Show login state in `check`, `status` and `test`, without network requests from `check` or `status`.
+- [ ] Update the docs, including that a cloned repo can use an existing login for the same URL.
+
+**Done when**
+- CLI tests cover login, `--port`, `--manual`, logout and offline status;
+- a manual Sentry login is recorded in `docs/agent-validation.md`, including use from a second agent without logging in again.
+
+### Later, if needed
+
+- Several accounts on one server URL.
+- Servers that need a pre-registered OAuth app, such as GitHub.
+- System keychain storage.
