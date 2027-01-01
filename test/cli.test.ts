@@ -31,11 +31,16 @@ describe("simple-mcp CLI (built executable)", () => {
     expect(stdout.trim()).toBe(pkgVersion);
   });
 
-  it("prints usage with --help", async () => {
+  it("prints usage with --help without leaking the script path", async () => {
     const { stdout } = await run(process.execPath, [bin, "--help"]);
     expect(stdout).toContain("simple-mcp");
     expect(stdout).toContain("version");
     expect(stdout).toContain("list");
+    expect(stdout).not.toContain("main.js");
+
+    const sub = await run(process.execPath, [bin, "add", "--help"]);
+    expect(sub.stdout).toContain("simple-mcp add");
+    expect(sub.stdout).not.toContain("main.js");
   });
 
   it("init --global creates ~/.simple-mcp/config.toml without overwriting", async () => {

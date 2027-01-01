@@ -1043,7 +1043,10 @@ async function control(
  * Print errors as plain messages rather than Node stack traces: CLI errors are
  * written for the person at the terminal. Set SIMPLE_MCP_DEBUG=1 to see stacks.
  */
-function withPlainErrors(cmd: CommandLike): void {
+function withPlainErrors(cmd: CommandLike, name?: string): void {
+  if (name && cmd.meta && !cmd.meta.name) {
+    cmd.meta.name = name;
+  }
   if (cmd.run) {
     const run = cmd.run;
     cmd.run = async (ctx) => {
@@ -1056,12 +1059,13 @@ function withPlainErrors(cmd: CommandLike): void {
       }
     };
   }
-  for (const sub of Object.values(cmd.subCommands ?? {})) {
-    withPlainErrors(sub as CommandLike);
+  for (const [subName, sub] of Object.entries(cmd.subCommands ?? {})) {
+    withPlainErrors(sub as CommandLike, subName);
   }
 }
 
 type CommandLike = {
+  meta?: { name?: string };
   // biome-ignore lint/suspicious/noExplicitAny: citty's run context differs per command.
   run?: (ctx: any) => unknown;
   subCommands?: Record<string, unknown>;
