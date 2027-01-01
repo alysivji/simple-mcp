@@ -350,7 +350,7 @@ If `.simple-mcp/config.toml` is missing or broken, `simple-mcp serve` still star
 
 Instead of loading dozens of upstream tools into context up front, the agent sees six gateway tools:
 
-- `search_tools` — find tools across configured servers using everyday phrases or exact names (e.g. `"open a web page"` -> `chrome.new_page`)
+- `search_tools` — BM25 search across configured servers using everyday phrases, parameter terms, or exact names (e.g. `"open a web page"` -> `chrome.new_page`), with optional `server` filtering and bounded results (default 5, max 20)
 - `describe_tool` — fetch the input schema for a tool
 - `call_tool` — lazily starts the active profile on first use and forwards the call
 - `use_profile` — switch a server's active profile (when `agentSelectable` is not `false`), optionally overriding declared settings in the same call

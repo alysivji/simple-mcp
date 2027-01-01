@@ -103,6 +103,11 @@ Read `AGENTS.md` first for the project rules. Read `docs/architecture.md` for ho
 - **The gateway's own tool list never changes,** so don't send `tools/list_changed` from gateway switches. Only the 0.2 single-server proxy sends it.
 - **Upstreams get `getDefaultEnvironment()` plus the profile's `env`,** never the whole `process.env`.
 
+### Tool search & evaluations
+
+- **Search architecture ([ADR 008](docs/decisions/008-tool-search-architecture.md)):** `src/search/` is decoupled from the gateway, supervisors, filesystem, and transports. `SearchService` composes a `SearchStrategy` (`BM25SearchStrategy` via `minisearch` is the default; `KeywordSearchStrategy` is the baseline). `SearchService` owns query normalization, `server` filtering, exact-match prioritization, deterministic tie-breaking, limits (default 5, max 20), and compact result formatting; strategies own relevance ranking.
+- **Run the search eval suite:** `npx vitest run test/search-eval.test.ts` benchmarks both strategies deterministically on committed fixtures (`test/eval/search-fixtures.ts`, `test/eval/search-eval.ts`) and prints Recall@1, Recall@5, MRR, no-match accuracy, latency, and serialized byte size. Always run it before changing ranking weights, tokenization, or strategies.
+
 ### Tooling
 - **Biome also formats Markdown,** except in `docs/`, `.agents/` and `.claude/` (Biome follows the symlink), which `biome.json` excludes. It would insert a blank line inside skill frontmatter and break it. Run `npm run format` after editing README or other root-level Markdown.
 
