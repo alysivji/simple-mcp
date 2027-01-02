@@ -7,6 +7,7 @@ import { confirmAction } from "../src/cli/confirm.js";
 import {
   applyPlannedChange,
   applyPlannedChanges,
+  applyPlannedChangesWithBackup,
   formatChangePreview,
   hasChanges,
   type PlannedFileChange,
@@ -173,5 +174,51 @@ describe("safe-write helpers", () => {
       applyPlannedChange({ path: dangling, before: null, after: "nope\n" }),
     ).rejects.toThrow(/dangling symlink/);
     expect((await lstat(dangling)).isSymbolicLink()).toBe(true);
+  });
+
+  it("invokes beforeWrite and beforeRollback hooks deterministically", async () => {
+    const fileA = join(dir, "a.toml");
+    const fileB = join(dir, "b.toml");
+    await writeFile(fileA, "a1\n", "utf8");
+    await writeFile(fileB, "b1\n", "utf8");
+
+    const batchOrder: string[] = [];
+    await applyPlannedChanges(
+      [
+        { path: fileA, before: "a1\n", after: "a2\n" },
+        { path: fileB, before: "b1\n", after: "b2\n" },
+      ],
+      {
+        beforeWrite: (change) => {
+          batchOrder.push(change.path);
+        },
+      },
+    );
+    expect(batchOrder).toEqual([fileA, fileB]);
+
+    const backupOrder: string[] = [];
+    const rollbackOrder: string[] = [];
+    await expect(
+      applyPlannedChangesWithBackup(
+        [
+          { path: fileA, before: "a2\n", after: "a3\n" },
+          { path: fileB, before: "b2\n", after: "b3\n" },
+        ],
+        {
+          backupDir: join(dir, "backups"),
+          beforeWrite: (change) => {
+            backupOrder.push(change.path);
+            if (change.path === fileB) {
+              throw new Error("simulated failure");
+            }
+          },
+          beforeRollback: (change) => {
+            rollbackOrder.push(change.path);
+          },
+        },
+      ),
+    ).rejects.toThrow(/simulated failure/);
+    expect(backupOrder).toEqual([fileA, fileB]);
+    expect(rollbackOrder).toEqual([fileA]);
   });
 });

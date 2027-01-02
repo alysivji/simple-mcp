@@ -181,11 +181,19 @@ export async function applyPlannedChange(change: PlannedFileChange): Promise<voi
   await atomicWrite(change.path, change.after, change.newFileMode);
 }
 
+export interface ApplyPlannedChangesOptions {
+  /** Optional hook invoked immediately before each file write (used in tests). */
+  beforeWrite?: (change: PlannedFileChange) => Promise<void> | void;
+}
+
 /**
  * Safely apply multiple planned changes. Verifies all files match their previewed
  * contents before writing any file.
  */
-export async function applyPlannedChanges(changes: PlannedFileChange[]): Promise<void> {
+export async function applyPlannedChanges(
+  changes: PlannedFileChange[],
+  options: ApplyPlannedChangesOptions = {},
+): Promise<void> {
   const actionable = changes.filter(hasChanges);
   for (const change of actionable) {
     const current = await readIfExists(change.path);
@@ -196,6 +204,9 @@ export async function applyPlannedChanges(changes: PlannedFileChange[]): Promise
     }
   }
   for (const change of actionable) {
+    if (options.beforeWrite) {
+      await options.beforeWrite(change);
+    }
     await atomicWrite(change.path, change.after, change.newFileMode);
   }
 }
@@ -246,8 +257,10 @@ export async function applyPlannedChangesWithBackup(
   changes: PlannedFileChange[],
   options: {
     backupDir: string;
-    /** Optional hook invoked before each write (used in tests to simulate mid-write failures). */
+    /** Optional hook invoked before each write (used in tests to simulate mid-write edits or failures). */
     beforeWrite?: (change: PlannedFileChange) => Promise<void> | void;
+    /** Optional hook invoked before rolling back each already-written file (used in tests). */
+    beforeRollback?: (change: PlannedFileChange) => Promise<void> | void;
   },
 ): Promise<ApplyWithBackupResult> {
   const actionable = changes.filter(hasChanges);
@@ -295,6 +308,9 @@ export async function applyPlannedChangesWithBackup(
       const prev = applied[i];
       if (!prev) continue;
       try {
+        if (options.beforeRollback) {
+          await options.beforeRollback(prev);
+        }
         if (prev.before === null) {
           await rm(prev.path, { force: true });
         } else {
