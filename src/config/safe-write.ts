@@ -166,36 +166,47 @@ async function readIfExists(path: string): Promise<string | null> {
   }
 }
 
-/**
- * Safely apply a planned change: re-verifies the file has not changed since preview,
- * preserves symlinks and file permissions, and writes atomically via a temporary file.
- */
-export async function applyPlannedChange(change: PlannedFileChange): Promise<void> {
-  if (!hasChanges(change)) return;
+async function assertUnchangedSincePreview(change: PlannedFileChange): Promise<void> {
   const current = await readIfExists(change.path);
   if (current !== change.before) {
     throw new Error(
       `Refusing to write ${change.path}: file changed after preview. Re-run the command to review the latest contents.`,
     );
   }
+}
+
+/**
+ * Safely apply a planned change: re-verifies the file has not changed since preview,
+ * preserves symlinks and file permissions, and writes atomically via a temporary file.
+ */
+export async function applyPlannedChange(change: PlannedFileChange): Promise<void> {
+  if (!hasChanges(change)) return;
+  await assertUnchangedSincePreview(change);
   await atomicWrite(change.path, change.after, change.newFileMode);
+}
+
+export interface ApplyPlannedChangesOptions {
+  /** Optional hook invoked immediately before each file write (used in tests). */
+  beforeWrite?: (change: PlannedFileChange) => Promise<void> | void;
 }
 
 /**
  * Safely apply multiple planned changes. Verifies all files match their previewed
- * contents before writing any file.
+ * contents before writing any file, and rechecks each target immediately before replacing it.
  */
-export async function applyPlannedChanges(changes: PlannedFileChange[]): Promise<void> {
+export async function applyPlannedChanges(
+  changes: PlannedFileChange[],
+  options: ApplyPlannedChangesOptions = {},
+): Promise<void> {
   const actionable = changes.filter(hasChanges);
   for (const change of actionable) {
-    const current = await readIfExists(change.path);
-    if (current !== change.before) {
-      throw new Error(
-        `Refusing to write ${change.path}: file changed after preview. Re-run the command to review the latest contents.`,
-      );
-    }
+    await assertUnchangedSincePreview(change);
   }
   for (const change of actionable) {
+    if (options.beforeWrite) {
+      await options.beforeWrite(change);
+    }
+    await assertUnchangedSincePreview(change);
     await atomicWrite(change.path, change.after, change.newFileMode);
   }
 }
@@ -246,8 +257,10 @@ export async function applyPlannedChangesWithBackup(
   changes: PlannedFileChange[],
   options: {
     backupDir: string;
-    /** Optional hook invoked before each write (used in tests to simulate mid-write failures). */
+    /** Optional hook invoked before each write (used in tests to simulate mid-write edits or failures). */
     beforeWrite?: (change: PlannedFileChange) => Promise<void> | void;
+    /** Optional hook invoked before rolling back each already-written file (used in tests). */
+    beforeRollback?: (change: PlannedFileChange) => Promise<void> | void;
   },
 ): Promise<ApplyWithBackupResult> {
   const actionable = changes.filter(hasChanges);
@@ -256,16 +269,12 @@ export async function applyPlannedChangesWithBackup(
   }
 
   for (const change of actionable) {
-    const current = await readIfExists(change.path);
-    if (current !== change.before) {
-      throw new Error(
-        `Refusing to write ${change.path}: file changed after preview. Re-run the command to review the latest contents.`,
-      );
-    }
+    await assertUnchangedSincePreview(change);
   }
 
   // Create user-only backup directory and write 0600 backups before any change
   const backups: BackupEntry[] = [];
+  const backupPathByOriginal = new Map<string, string>();
   let createdBackupDir = false;
   for (let i = 0; i < actionable.length; i++) {
     const change = actionable[i];
@@ -279,6 +288,7 @@ export async function applyPlannedChangesWithBackup(
     await writeFile(backupPath, change.before, { encoding: "utf8", mode: 0o600 });
     await chmod(backupPath, 0o600);
     backups.push({ originalPath: change.path, backupPath });
+    backupPathByOriginal.set(change.path, backupPath);
   }
 
   const applied: PlannedFileChange[] = [];
@@ -287,26 +297,68 @@ export async function applyPlannedChangesWithBackup(
       if (options.beforeWrite) {
         await options.beforeWrite(change);
       }
+      await assertUnchangedSincePreview(change);
       await atomicWrite(change.path, change.after, change.newFileMode);
       applied.push(change);
     }
   } catch (err) {
+    const restored: string[] = [];
+    const manualRecovery: { path: string; reason: string; backupPath?: string }[] = [];
+
     for (let i = applied.length - 1; i >= 0; i--) {
       const prev = applied[i];
       if (!prev) continue;
+      const backupPath = backupPathByOriginal.get(prev.path);
       try {
+        if (options.beforeRollback) {
+          await options.beforeRollback(prev);
+        }
+        const current = await readIfExists(prev.path);
+        if (current !== prev.after) {
+          manualRecovery.push({
+            path: prev.path,
+            reason: "changed after write",
+            ...(backupPath ? { backupPath } : {}),
+          });
+          continue;
+        }
         if (prev.before === null) {
           await rm(prev.path, { force: true });
         } else {
           await atomicWrite(prev.path, prev.before, prev.newFileMode);
         }
-      } catch {
-        // Best-effort rollback; backups remain intact.
+        restored.push(prev.path);
+      } catch (rollbackErr) {
+        const reason = rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
+        manualRecovery.push({
+          path: prev.path,
+          reason: `rollback failed: ${reason}`,
+          ...(backupPath ? { backupPath } : {}),
+        });
       }
     }
+
     const msg = err instanceof Error ? err.message : String(err);
-    const backupNote = createdBackupDir ? ` Backups are kept at ${options.backupDir}.` : "";
-    throw new Error(`Write failed (${msg}). Restored original files.${backupNote}`);
+    const parts: string[] = [`Write failed (${msg}).`];
+    if (applied.length === 0) {
+      parts.push("No files were modified.");
+    } else {
+      if (restored.length > 0) {
+        parts.push(`Restored original files: ${restored.join(", ")}.`);
+      }
+      if (manualRecovery.length > 0) {
+        const details = manualRecovery.map((item) =>
+          item.backupPath
+            ? `${item.path} (${item.reason}; backup: ${item.backupPath})`
+            : `${item.path} (${item.reason}; newly created file)`,
+        );
+        parts.push(`Needs manual recovery: ${details.join(", ")}.`);
+      }
+    }
+    if (createdBackupDir) {
+      parts.push(`Backups are kept at ${options.backupDir}.`);
+    }
+    throw new Error(parts.join(" "));
   }
 
   return {
