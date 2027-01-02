@@ -273,4 +273,85 @@ describe("safe-write helpers", () => {
     expect(await readFile(fileA, "utf8")).toBe("a1\n");
     expect(await readFile(fileB, "utf8")).toBe("b-edited-after-preflight\n");
   });
+
+  it("restores only unchanged files on rollback and reports manual recovery with backup paths", async () => {
+    const fileA = join(dir, "a.toml");
+    const fileB = join(dir, "b.toml");
+    const fileC = join(dir, "c.toml");
+    const backupDir = join(dir, "backups");
+    await writeFile(fileA, "a1\n", "utf8");
+    await writeFile(fileB, "b1\n", "utf8");
+    await writeFile(fileC, "c1\n", "utf8");
+
+    let caught: Error | undefined;
+    try {
+      await applyPlannedChangesWithBackup(
+        [
+          { path: fileA, before: "a1\n", after: "a2\n" },
+          { path: fileB, before: "b1\n", after: "b2\n" },
+          { path: fileC, before: "c1\n", after: "c2\n" },
+        ],
+        {
+          backupDir,
+          beforeWrite: (change) => {
+            if (change.path === fileC) {
+              throw new Error("disk full");
+            }
+          },
+          beforeRollback: async (change) => {
+            if (change.path === fileA) {
+              // Simulate an external edit to fileA after simple-mcp wrote it
+              await writeFile(fileA, "a-external-edit\n", "utf8");
+            }
+          },
+        },
+      );
+    } catch (err) {
+      caught = err as Error;
+    }
+
+    expect(caught).toBeDefined();
+    const message = caught?.message ?? "";
+    expect(message).toContain("Write failed (disk full).");
+    expect(message).toContain(`Restored original files: ${fileB}.`);
+    expect(message).toContain(`Needs manual recovery: ${fileA} (changed after write; backup: ${backupDir}/`);
+    expect(message).toContain(`Backups are kept at ${backupDir}.`);
+
+    // fileB was untouched after simple-mcp wrote it, so it was restored
+    expect(await readFile(fileB, "utf8")).toBe("b1\n");
+    // fileA was edited externally after simple-mcp wrote it, so rollback left it alone
+    expect(await readFile(fileA, "utf8")).toBe("a-external-edit\n");
+    // fileC was never written
+    expect(await readFile(fileC, "utf8")).toBe("c1\n");
+  });
+
+  it("does not delete a newly created file during rollback if it was edited after write", async () => {
+    const newFile = join(dir, "new.toml");
+    const fileB = join(dir, "b.toml");
+    await writeFile(fileB, "b1\n", "utf8");
+
+    await expect(
+      applyPlannedChangesWithBackup(
+        [
+          { path: newFile, before: null, after: "created\n" },
+          { path: fileB, before: "b1\n", after: "b2\n" },
+        ],
+        {
+          backupDir: join(dir, "backups"),
+          beforeWrite: (change) => {
+            if (change.path === fileB) {
+              throw new Error("simulated failure");
+            }
+          },
+          beforeRollback: async (change) => {
+            if (change.path === newFile) {
+              await writeFile(newFile, "edited-new-file\n", "utf8");
+            }
+          },
+        },
+      ),
+    ).rejects.toThrow(/Needs manual recovery: .*new\.toml \(changed after write; newly created file\)/);
+
+    expect(await readFile(newFile, "utf8")).toBe("edited-new-file\n");
+  });
 });
