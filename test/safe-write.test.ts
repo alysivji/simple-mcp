@@ -314,7 +314,9 @@ describe("safe-write helpers", () => {
     const message = caught?.message ?? "";
     expect(message).toContain("Write failed (disk full).");
     expect(message).toContain(`Restored original files: ${fileB}.`);
-    expect(message).toContain(`Needs manual recovery: ${fileA} (changed after write; backup: ${backupDir}/`);
+    expect(message).toContain(
+      `Needs manual recovery: ${fileA} (changed after write; backup: ${backupDir}/`,
+    );
     expect(message).toContain(`Backups are kept at ${backupDir}.`);
 
     // fileB was untouched after simple-mcp wrote it, so it was restored
@@ -350,7 +352,9 @@ describe("safe-write helpers", () => {
           },
         },
       ),
-    ).rejects.toThrow(/Needs manual recovery: .*new\.toml \(changed after write; newly created file\)/);
+    ).rejects.toThrow(
+      /Needs manual recovery: .*new\.toml \(changed after write; newly created file\)/,
+    );
 
     expect(await readFile(newFile, "utf8")).toBe("edited-new-file\n");
   });
