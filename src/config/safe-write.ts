@@ -166,18 +166,22 @@ async function readIfExists(path: string): Promise<string | null> {
   }
 }
 
-/**
- * Safely apply a planned change: re-verifies the file has not changed since preview,
- * preserves symlinks and file permissions, and writes atomically via a temporary file.
- */
-export async function applyPlannedChange(change: PlannedFileChange): Promise<void> {
-  if (!hasChanges(change)) return;
+async function assertUnchangedSincePreview(change: PlannedFileChange): Promise<void> {
   const current = await readIfExists(change.path);
   if (current !== change.before) {
     throw new Error(
       `Refusing to write ${change.path}: file changed after preview. Re-run the command to review the latest contents.`,
     );
   }
+}
+
+/**
+ * Safely apply a planned change: re-verifies the file has not changed since preview,
+ * preserves symlinks and file permissions, and writes atomically via a temporary file.
+ */
+export async function applyPlannedChange(change: PlannedFileChange): Promise<void> {
+  if (!hasChanges(change)) return;
+  await assertUnchangedSincePreview(change);
   await atomicWrite(change.path, change.after, change.newFileMode);
 }
 
@@ -188,7 +192,7 @@ export interface ApplyPlannedChangesOptions {
 
 /**
  * Safely apply multiple planned changes. Verifies all files match their previewed
- * contents before writing any file.
+ * contents before writing any file, and rechecks each target immediately before replacing it.
  */
 export async function applyPlannedChanges(
   changes: PlannedFileChange[],
@@ -196,17 +200,13 @@ export async function applyPlannedChanges(
 ): Promise<void> {
   const actionable = changes.filter(hasChanges);
   for (const change of actionable) {
-    const current = await readIfExists(change.path);
-    if (current !== change.before) {
-      throw new Error(
-        `Refusing to write ${change.path}: file changed after preview. Re-run the command to review the latest contents.`,
-      );
-    }
+    await assertUnchangedSincePreview(change);
   }
   for (const change of actionable) {
     if (options.beforeWrite) {
       await options.beforeWrite(change);
     }
+    await assertUnchangedSincePreview(change);
     await atomicWrite(change.path, change.after, change.newFileMode);
   }
 }
@@ -269,12 +269,7 @@ export async function applyPlannedChangesWithBackup(
   }
 
   for (const change of actionable) {
-    const current = await readIfExists(change.path);
-    if (current !== change.before) {
-      throw new Error(
-        `Refusing to write ${change.path}: file changed after preview. Re-run the command to review the latest contents.`,
-      );
-    }
+    await assertUnchangedSincePreview(change);
   }
 
   // Create user-only backup directory and write 0600 backups before any change
@@ -300,6 +295,7 @@ export async function applyPlannedChangesWithBackup(
       if (options.beforeWrite) {
         await options.beforeWrite(change);
       }
+      await assertUnchangedSincePreview(change);
       await atomicWrite(change.path, change.after, change.newFileMode);
       applied.push(change);
     }

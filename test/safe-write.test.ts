@@ -221,4 +221,56 @@ describe("safe-write helpers", () => {
     expect(backupOrder).toEqual([fileA, fileB]);
     expect(rollbackOrder).toEqual([fileA]);
   });
+
+  it("aborts if a target changes between preflight and write in applyPlannedChanges", async () => {
+    const fileA = join(dir, "a.toml");
+    const fileB = join(dir, "b.toml");
+    await writeFile(fileA, "a1\n", "utf8");
+    await writeFile(fileB, "b1\n", "utf8");
+
+    await expect(
+      applyPlannedChanges(
+        [
+          { path: fileA, before: "a1\n", after: "a2\n" },
+          { path: fileB, before: "b1\n", after: "b2\n" },
+        ],
+        {
+          beforeWrite: async (change) => {
+            if (change.path === fileB) {
+              await writeFile(fileB, "b-edited-after-preflight\n", "utf8");
+            }
+          },
+        },
+      ),
+    ).rejects.toThrow(/changed after preview/);
+
+    expect(await readFile(fileB, "utf8")).toBe("b-edited-after-preflight\n");
+  });
+
+  it("rechecks each target before replacing in applyPlannedChangesWithBackup and rolls back earlier writes", async () => {
+    const fileA = join(dir, "a.toml");
+    const fileB = join(dir, "b.toml");
+    await writeFile(fileA, "a1\n", "utf8");
+    await writeFile(fileB, "b1\n", "utf8");
+
+    await expect(
+      applyPlannedChangesWithBackup(
+        [
+          { path: fileA, before: "a1\n", after: "a2\n" },
+          { path: fileB, before: "b1\n", after: "b2\n" },
+        ],
+        {
+          backupDir: join(dir, "backups"),
+          beforeWrite: async (change) => {
+            if (change.path === fileB) {
+              await writeFile(fileB, "b-edited-after-preflight\n", "utf8");
+            }
+          },
+        },
+      ),
+    ).rejects.toThrow(/changed after preview/);
+
+    expect(await readFile(fileA, "utf8")).toBe("a1\n");
+    expect(await readFile(fileB, "utf8")).toBe("b-edited-after-preflight\n");
+  });
 });
